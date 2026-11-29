@@ -258,7 +258,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         float px = ctx.ScreenScale, depth = Saturate(s.Depth), radius = look.Radius, reveal = cut.Reveal, total = cut.Total, visibleLen = cut.VisibleLen;
         bool closed = cut.Closed;
 
-        int cups = tier.SuckerSegs > 0 ? BuildSuckers(path, tier, in look, px) : 0;
+        int cups = tier.SuckerSegs > 0 ? BuildSuckers(path, tier, in look) : 0;
         Vector2 cupUv = MeshDraw.WhiteUv(ctx.Time);
 
         DrawShadow(dl, n, depth, alpha, in ctx);
@@ -444,7 +444,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         _chartRows[s.Seed] = R;
         var ch = charts.Add(1, R, V);
         if (ch == null) return;
-        ch.SeamU = closed; ch.SeamV = true; ch.Live = R; ch.SupplyScale = 1f;
+        ch.SeamU = closed; ch.SeamV = true; ch.Live = R; ch.SupplyScale = 1f; ch.Sourced = true;
 
         Span<Row> rows = stackalloc Row[R];
         Span<Vector2> axis = stackalloc Vector2[R];
@@ -502,7 +502,77 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
                 q.Slick = CoatAdhesion.Slick(hold);
             }
         }
+        SupplyMap(in rp, ch, R, V, s.Seed, stackalloc float[R * V]);
         CoatDraw.Slopes(ch, R, V, closed, axis);
+    }
+
+    // Supply map: where liquid wells up
+    const float SuckerSource = 1f, GlandSource = 2f;  // strength of a sucker's base and of a gland (only the ratios matter: the coat keeps the chart's total supply what an even spread gives)
+    const float GlandSpacing = 2.4f;  // diameters of arm per gland
+    const float SkinShare = 0.15f;  // share of the chart's supply that weeps evenly from all the skin, so the back is never left dry (0 = sources only); small enough that a cast still starts bare
+    const int MaxGlands = 64, MaxSources = 512;
+
+    /// Liquid wells up at every sucker's base (the same list the cups are built from) and at glands scattered over the skin; each is spread over the cells round it.
+    void SupplyMap(in RowParams rp, CoatChart ch, int R, int V, int seed, Span<float> w)
+    {
+        w.Clear();
+        float total = rp.Total;
+        int count = 0;
+        float given = 0f;  // strength handed out to sites so far
+        var sites = new SuckerSites(_profileN, in rp);
+        while (count < MaxSources && sites.Next(out float u, out int belt))
+        {
+            float k = CupScale(in rp, u, out _);
+            if (k < 0.02f) continue;
+            count++; given += SuckerSource * k;
+            Splat(ch, R, V, rp.Closed, total, u * total, belt == 0 ? SuckerRowAngle : -SuckerRowAngle, SuckerSource * k, w);
+        }
+
+        // glands sit at fixed places in the arm's own coordinates (spacing from its full length), so they appear one by one as it grows
+        int glands = Math.Clamp((int)Round(total / (GlandSpacing * rp.Diameter)), 2, MaxGlands);
+        for (int j = 0; j < glands; j++)
+        {
+            float u = (j + 0.15f + 0.7f * Hash01(seed * 131 + j * 17 + 5)) / glands;
+            float k = CupScale(in rp, u, out _);
+            if (k < 0.02f) continue;
+            given += GlandSource * k;
+            Splat(ch, R, V, rp.Closed, total, u * total, Hash01(seed * 977 + j * 31 + 11) * Tau, GlandSource * k, w);
+        }
+
+        float weep = given > 0f ? SkinShare / (1f - SkinShare) * given / (R * V) : 1f;  // each cell's own: SkinShare of the whole
+        for (int r = 0; r < R; r++)
+            for (int v = 0; v < V; v++) ch.S[r * V + v].Source = (w[r * V + v] + weep) / ch.UStep[r];  // strength per area: rows are not all one length
+    }
+
+    /// Spreads strength at arc and body angle phi over the two rows and two sectors that enclose it, smoothly, so none is lost.
+    static void Splat(CoatChart ch, int R, int V, bool closed, float total, float arc, float phi, float strength, Span<float> w)
+    {
+        float first = ch.UPos[0], last = ch.UPos[R - 1];
+        int ra, rb; float t;
+        if (closed)
+        {
+            float gap = first + total - last;  // from the last row round to the first
+            arc = first + (arc - first - total * Floor((arc - first) / total));
+            if (arc >= last) { ra = R - 1; rb = 0; t = (arc - last) / gap; }
+            else { (ra, rb, t) = Between(ch, R, arc); }
+        }
+        else (ra, rb, t) = Between(ch, R, Math.Clamp(arc, first, last));
+
+        float q = phi / (Tau / V);
+        q -= Floor(q / V) * V;
+        int v0 = Math.Min((int)q, V - 1), v1 = v0 + 1 == V ? 0 : v0 + 1;
+        float f = q - v0, a = Smooth(1f - t) * strength, b = Smooth(t) * strength, fa = Smooth(1f - f), fb = Smooth(f);
+        w[ra * V + v0] += a * fa; w[ra * V + v1] += a * fb;
+        w[rb * V + v0] += b * fa; w[rb * V + v1] += b * fb;
+    }
+
+    /// The chart rows either side of arc (inside the first and last), and how far between them it lies, 0..1.
+    static (int, int, float) Between(CoatChart ch, int R, float arc)
+    {
+        int lo = 0, hi = R - 1;
+        while (hi - lo > 1) { int mid = (lo + hi) >> 1; if (ch.UPos[mid] <= arc) lo = mid; else hi = mid; }
+        float span = ch.UPos[hi] - ch.UPos[lo];
+        return (lo, hi, span > 1e-4f ? Saturate((arc - ch.UPos[lo]) / span) : 0f);
     }
 
     /// The coat's film as a mesh over the body's own columns, thickness lerped from the chart by arc and body angle (false = no chart for it: the generic band is drawn instead).
@@ -1081,75 +1151,98 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     readonly float[] _profileN = new float[ProfileSteps + 1];
     readonly MeshBuilder _cupMeshBack = new(), _cupMeshFront = new();
 
-    /// Builds every sucker.
-    int BuildSuckers(StrandPath path, Tier tier, in Look look, float px)
+    /// n(u) for an open arm: how many cups fit before fraction u of it, given that they shrink as it tapers (scaleN: cups per row if it did not).
+    static void FillProfile(float[] table, float scaleN)
     {
-        _cupVerts = 0; _nBack = 0; _nFront = 0;
-        ref readonly RowParams p = ref _rp;
-        int pn = Math.Min(path.Count, MaxPathPoints);
-        float total = p.Total, diameter = p.Diameter;
-        bool closed = p.Closed;
-        float scaleN = total / (SuckerPitch * diameter);  // cups per row along the whole arm, if it did not taper
-
-        int cups = 0;
-        if (closed)
-        {
-            // A whole number of cups round the loop, so the pattern closes on itself.
-            int n = Math.Max(6, (int)Round(scaleN / Taper(0f, true)));
-            for (int m = 0; m < n && cups < MaxCups; m++)
-                for (int r = 0; r < 2 && cups < MaxCups; r++)
-                    cups += AddSucker((m + 0.5f * r) / n, r, path, pn, tier, in look, px) ? 1 : 0;
-            return cups;
-        }
-
-        // n(u): how many cups fit before fraction u of the arm, given that they shrink as it tapers.
-        _profileN[0] = 0f;
+        table[0] = 0f;
         for (int i = 0; i < ProfileSteps; i++)
         {
             float uMid = (i + 0.5f) / ProfileSteps;
             float openUp = 1f + TipThinExtra * Smooth((uMid - TipThinStart) / (1f - TipThinStart));
-            _profileN[i + 1] = _profileN[i] + scaleN / (ProfileSteps * Taper(uMid, false) * openUp);
+            table[i + 1] = table[i] + scaleN / (ProfileSteps * Taper(uMid, false) * openUp);
         }
-        float nTotal = _profileN[ProfileSteps];
-
-        for (int m = 0; cups < MaxCups; m++)
-        {
-            for (int r = 0; r < 2; r++)
-            {
-                float n = SuckerFirst + m + 0.5f * r;  // the second row sits half a pitch behind the first
-                if (n >= nTotal - 0.6f) return cups;
-                float u = UFromN(n);
-                if (u * total > p.VisibleLen) return cups;  // beyond the growing tip; later ones are further still
-                cups += AddSucker(u, r, path, pn, tier, in look, px) ? 1 : 0;
-            }
-        }
-        return cups;
     }
 
-    float UFromN(float n)
+    static float UFromN(float[] table, float n)
     {
         int lo = 0, hi = ProfileSteps;
         while (hi - lo > 1)
         {
             int mid = (lo + hi) >> 1;
-            if (_profileN[mid] <= n) lo = mid; else hi = mid;
+            if (table[mid] <= n) lo = mid; else hi = mid;
         }
-        float span = _profileN[hi] - _profileN[lo];
-        float f = span > 1e-6f ? (n - _profileN[lo]) / span : 0f;
+        float span = table[hi] - table[lo];
+        float f = span > 1e-6f ? (n - table[lo]) / span : 0f;
         return (lo + f) / ProfileSteps;
     }
 
+    /// The suckers' places in order, each a fraction of the arm and the belt (0 or 1) it sits in: drawing and the coat's supply map walk this one list. table is scratch for an open arm.
+    ref struct SuckerSites
+    {
+        readonly float[] _table;
+        readonly float _total, _visible, _nTotal;
+        readonly int _round;  // cups round a closed loop (a whole number, so the pattern closes on itself); 0 for an open arm
+        int _m, _r;
+
+        public SuckerSites(float[] table, in RowParams p)
+        {
+            _table = table; _total = p.Total; _visible = p.VisibleLen; _m = _r = 0;
+            float scaleN = p.Total / (SuckerPitch * p.Diameter);  // cups per row along the whole arm, if it did not taper
+            _round = p.Closed ? Math.Max(6, (int)Round(scaleN / Taper(0f, true))) : 0;
+            if (_round == 0) FillProfile(table, scaleN);
+            _nTotal = _round == 0 ? table[ProfileSteps] : 0f;
+        }
+
+        public bool Next(out float u, out int belt)
+        {
+            u = 0f; belt = _r;
+            if (_round > 0)
+            {
+                if (_m >= _round) return false;
+                u = (_m + 0.5f * _r) / _round;
+            }
+            else
+            {
+                float n = SuckerFirst + _m + 0.5f * _r;  // the second row sits half a pitch behind the first
+                if (n >= _nTotal - 0.6f) return false;
+                u = UFromN(_table, n);
+                if (u * _total > _visible) return false;  // beyond the growing tip; later ones are further still
+            }
+            if (++_r == 2) { _r = 0; _m++; }
+            return true;
+        }
+    }
+
+    /// Builds every sucker.
+    int BuildSuckers(StrandPath path, Tier tier, in Look look)
+    {
+        _cupVerts = 0; _nBack = 0; _nFront = 0;
+        ref readonly RowParams p = ref _rp;
+        int pn = Math.Min(path.Count, MaxPathPoints);
+        var sites = new SuckerSites(_profileN, in p);
+        int cups = 0;
+        while (sites.Next(out float u, out int belt) && (cups < MaxCups || (!p.Closed && belt == 1)))  // an open arm checks the count once per pair
+            cups += AddSucker(u, belt, path, pn, tier, in look) ? 1 : 0;
+        return cups;
+    }
+
+    /// How much of a full cup fits at fraction u of the arm (0 past the growing tip or where the arm thins to nothing); refR is the static profile's radius there.
+    static float CupScale(in RowParams p, float u, out float refR)
+    {
+        refR = 0.5f * p.Diameter * Taper(u, p.Closed);
+        float grow = p.Closed ? 1f : Smooth((p.VisibleLen - u * p.Total) / (1.7f * refR + 1f));
+        float small = Smooth((2f * refR - 6f * p.Px) / (7f * p.Px));  // fades out smoothly as the arm thins to nothing
+        return grow * small;
+    }
+
     /// Builds one cup at fraction u of the way along the arm, in belt rowIndex (0 or 1).
-    bool AddSucker(float u, int rowIndex, StrandPath path, int pn, Tier tier, in Look look, float px)
+    bool AddSucker(float u, int rowIndex, StrandPath path, int pn, Tier tier, in Look look)
     {
         ref readonly RowParams p = ref _rp;
         float sArc = u * p.Total;
 
         // Size comes from the static profile, so a cup doesn't pulse with the swell.
-        float refR = 0.5f * p.Diameter * Taper(u, p.Closed);
-        float grow = p.Closed ? 1f : Smooth((p.VisibleLen - sArc) / (1.7f * refR + 1f));
-        float small = Smooth((2f * refR - 6f * px) / (7f * px));  // fades out smoothly as the arm thins to nothing
-        float k = grow * small;
+        float k = CupScale(in p, u, out float refR);
         if (k < 0.02f) return false;
         float rc = SuckerRadiusFrac * refR * k;
         if (rc < 1f) return false;

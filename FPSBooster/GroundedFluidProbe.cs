@@ -9,9 +9,9 @@ namespace FPSBooster;
 
 /// <summary>
 /// Displays FluidSimulationProbe's plugin-owned water texture over a terrain-sampled world patch.
-/// BGCollision supplies the patch vertices; the validated Scene.ViewMatrix × Render.ProjectionMatrix
-/// projects each textured cell into the ImGui background draw list. When a scene-depth SRV is
-/// available, a plugin-owned D3D11 composite shader rejects liquid fragments hidden by foreground geometry.
+/// BGCollision supplies patch vertices; the selected DSV-bound Control.ViewProjection matrix
+/// projects both screen coordinates and reversed-Z device depth. When a scene-depth SRV is available,
+/// a plugin-owned D3D11 composite shader rejects liquid fragments hidden by foreground geometry.
 /// </summary>
 public sealed class GroundedFluidProbe : IDisposable
 {
@@ -19,6 +19,65 @@ public sealed class GroundedFluidProbe : IDisposable
     {
         public bool Found;
         public Vector3 Position;
+    }
+
+    private struct ScreenProjectionDeltaStats
+    {
+        public int Count;
+        public float Maximum;
+        private double _sum;
+
+        public void Add(float pixels)
+        {
+            if (!float.IsFinite(pixels))
+                return;
+            Count++;
+            Maximum = Math.Max(Maximum, pixels);
+            _sum += pixels;
+        }
+
+        public string Format() => Count == 0
+            ? "no comparable points"
+            : $"{Count} points · mean {_sum / Count:0.000} px · max {Maximum:0.000} px";
+    }
+
+    private struct DepthProjectionStats
+    {
+        public int Count;
+        public int InDeviceRange;
+        public float Minimum;
+        public float Maximum;
+        public float MinimumClipW;
+        public float MaximumClipW;
+        private double _sum;
+
+        public void Add(float depth, float clipW)
+        {
+            if (Count == 0)
+            {
+                Minimum = Maximum = depth;
+                MinimumClipW = MaximumClipW = clipW;
+            }
+            else
+            {
+                Minimum = Math.Min(Minimum, depth);
+                Maximum = Math.Max(Maximum, depth);
+                MinimumClipW = Math.Min(MinimumClipW, clipW);
+                MaximumClipW = Math.Max(MaximumClipW, clipW);
+            }
+            Count++;
+            if (depth >= 0f && depth <= 1f)
+                InDeviceRange++;
+            _sum += depth;
+        }
+
+        public string Format()
+        {
+            if (Count == 0)
+                return "0/0 · no finite depths";
+            double mean = _sum / Count;
+            return $"{InDeviceRange}/{Count} · {Minimum:0.00000000E+00}/{Maximum:0.00000000E+00}/{mean:0.00000000E+00} · W {MinimumClipW:0.000}/{MaximumClipW:0.000}";
+        }
     }
 
     private readonly FluidSimulationProbe _fluid;
@@ -32,6 +91,10 @@ public sealed class GroundedFluidProbe : IDisposable
     private float _depthBias = 0.0000001f;
     private int _depthDebugMode;
     private int _depthSampleMode;
+    // The user's in-client A/B test validated the full DSV-bound Control.ViewProjection
+    // matrix for both screen placement and reversed-Z device depth. No alternate sources
+    // are exposed: screen XY and depth must come from the same captured camera transform.
+    private string _depthProjectionDiagnostics = "Depth projection candidates have not been sampled yet.";
     private bool _hasAnchor;
     private bool _followPlayer;
     private bool _showMeshLines;
@@ -57,7 +120,11 @@ public sealed class GroundedFluidProbe : IDisposable
     private int _rejectedCells;
     private string _status = "No grounded patch placed.";
     private string _projectionStatus = "Not sampled.";
+    private string _depthCompositeStatus = "Not active.";
     private double _lastSampleMilliseconds;
+
+    internal SceneDepthCaptureProbe SceneDepth => _sceneDepth;
+    internal bool IsOverlayActive => _enabled && _hasAnchor;
 
     public GroundedFluidProbe(FluidSimulationProbe fluid, IObjectTable objectTable, IGameInteropProvider interop)
     {
@@ -130,17 +197,21 @@ public sealed class GroundedFluidProbe : IDisposable
             string[] depthModes =
             {
                 "Composite liquid",
-                "Projected liquid depth",
+                "Projected liquid depth (auto contrast)",
                 "Scene depth at liquid pixels",
                 "Occlusion mask (green visible / red hidden)",
                 "Raw depth difference (red scene-front / blue liquid-front)",
                 "Fluid texture RGB",
                 "Fluid texture alpha",
+                "Projected liquid depth (raw)",
             };
             ImGui.Combo("Depth diagnostic view", ref _depthDebugMode, depthModes, depthModes.Length);
+            ImGui.TextDisabled("Depth projection: DSV-bound Control.ViewProjection. This validated full matrix supplies both screen placement and reversed-Z device depth.");
+            ImGui.TextWrapped(_depthProjectionDiagnostics);
             string[] sampleModes = { "Exact pixel sample", "2x2 maximum (conservative)" };
             ImGui.Combo("Depth sampling", ref _depthSampleMode, sampleModes, sampleModes.Length);
             ImGui.TextDisabled("Exact-pixel sampling is the default. The 2x2 maximum can hide liquid near character/terrain silhouettes. Diagnostic views bypass normal depth rejection so the comparison can be inspected.");
+            ImGui.TextDisabled("The full DSV-bound Control matrix is used for both screen X/Y and device depth. Alternate projection modes were removed after in-client testing showed this source gives the correct occlusion.");
             ImGui.TextDisabled("Requires Scene Depth Capture to remain running with a selected single-sample SRV. If unavailable, the current depthless overlay is used as a fallback.");
         }
         if (ImGui.Checkbox("Follow player after placement", ref _followPlayer))
@@ -163,6 +234,7 @@ public sealed class GroundedFluidProbe : IDisposable
         ImGui.TextWrapped(_status);
         ImGui.TextDisabled($"Ground samples: {_sampleHits}/{_vertices.Length} · textured cells: {_drawnCells} · rejected cells: {_rejectedCells}");
         ImGui.TextDisabled($"Ground sampling: {_lastSampleMilliseconds:F2} ms CPU · projection: {_projectionStatus}");
+        ImGui.TextDisabled($"Depth composite: {_depthCompositeStatus}");
         ImGui.TextDisabled($"Anchor: {Format(_anchor)} · surface normal: {Format(_surfaceNormal)} · downhill: {Format(_downhill)}");
         ImGui.TextDisabled($"Slope: {MathF.Asin(Math.Clamp(_surfaceGravityScale, 0f, 1f)) * (180f / MathF.PI):0.0}° · tangential gravity scale: {_surfaceGravityScale:0.000}");
         ImGui.TextDisabled("The overlay is drawn from the plugin draw hook and remains visible when the FPSBooster window is closed, as long as it is enabled and a patch is placed. Fixed patches sample once at placement (or manual refresh); follow-player patches resample at the configured interval.");
@@ -273,11 +345,15 @@ public sealed class GroundedFluidProbe : IDisposable
     private void DrawOverlayCore()
     {
         if (!_enabled || !_hasAnchor)
+        {
+            _depthCompositeStatus = "Inactive; enable the grounded overlay and place a patch.";
             return;
+        }
 
         if (!_fluid.IsCreated)
         {
             _projectionStatus = "Waiting for the Fluid Lab GPU field to be created.";
+            _depthCompositeStatus = "Inactive; create the shared Fluid Lab simulation.";
             return;
         }
 
@@ -296,30 +372,32 @@ public sealed class GroundedFluidProbe : IDisposable
         ID3D11ShaderResourceView? sceneDepthSrv = null;
         uint depthWidth = 0;
         uint depthHeight = 0;
-        Matrix4x4 viewProjection = default;
         string depthProjectionStatus = "Depth capture is not being used.";
-        bool hasSynchronizedDepth = _depthOcclusionEnabled
+        Matrix4x4 dsvSceneViewProjection = default;
+        Matrix4x4 dsvRenderViewProjection = default;
+        Matrix4x4 dsvControlViewProjection = default;
+        bool hasDsvProjectionSnapshot = false;
+        bool hasDepthSrv = _depthOcclusionEnabled
             && _sceneDepth.TryAcquireSelectedDepthSrv(out sceneDepthSrv, out depthWidth, out depthHeight,
-                out viewProjection, out depthProjectionStatus);
+                out dsvSceneViewProjection, out dsvRenderViewProjection, out dsvControlViewProjection,
+                out hasDsvProjectionSnapshot, out depthProjectionStatus);
 
-        if (hasSynchronizedDepth)
-        {
-            _projectionStatus = "Depth projection synchronized to the selected DSV bind; raw reversed-Z comparison. " + depthProjectionStatus;
-        }
-        else if (!CollisionProbe.TryCaptureWorldProjection(out viewProjection, out string projectionStatus))
+        if (!CollisionProbe.TryCaptureDepthProjectionCandidates(
+                out Matrix4x4 screenViewProjection,
+                out Matrix4x4 liveSceneDepthViewProjection,
+                out Matrix4x4 liveRenderDepthViewProjection,
+                out Matrix4x4 liveControlDepthViewProjection,
+                out string cameraStatus))
         {
             sceneDepthSrv?.Dispose();
-            _projectionStatus = _depthOcclusionEnabled
-                ? "No depth-matched camera snapshot is available. " + projectionStatus + " " + depthProjectionStatus
-                : projectionStatus;
+            _projectionStatus = "Camera projection candidates unavailable: " + cameraStatus;
+            _depthProjectionDiagnostics = cameraStatus;
             return;
         }
-        else
-        {
-            _projectionStatus = _depthOcclusionEnabled
-                ? "Using live camera projection for depthless fallback; waiting for a DSV-bound camera snapshot. " + depthProjectionStatus
-                : "Validated Scene.ViewMatrix × Render.ProjectionMatrix; depthless projection.";
-        }
+
+        const string selectedDepthSourceName = "DSV-bound Control full matrix";
+        bool selectedDsvMatricesAvailable = hasDepthSrv && hasDsvProjectionSnapshot;
+        _projectionStatus = $"Ground projection: {selectedDepthSourceName}; DSV snapshot {(selectedDsvMatricesAvailable ? "available" : "unavailable")}. {depthProjectionStatus} {cameraStatus}";
 
         var viewport = ImGui.GetMainViewport();
         Vector2 viewportPos = viewport.Pos;
@@ -339,6 +417,27 @@ public sealed class GroundedFluidProbe : IDisposable
         if (_projectedVertices.Length != _vertices.Length)
             _projectedVertices = new ProjectedFluidVertex[_vertices.Length];
 
+        var dsvSceneDepthStats = new DepthProjectionStats();
+        var dsvRenderDepthStats = new DepthProjectionStats();
+        var dsvControlDepthStats = new DepthProjectionStats();
+        var liveSceneDepthStats = new DepthProjectionStats();
+        var liveRenderDepthStats = new DepthProjectionStats();
+        var liveControlDepthStats = new DepthProjectionStats();
+        var dsvSceneScreenDelta = new ScreenProjectionDeltaStats();
+        var dsvControlScreenDelta = new ScreenProjectionDeltaStats();
+        var liveControlScreenDelta = new ScreenProjectionDeltaStats();
+        int offscreenProjectedVertices = 0;
+        // Use the full DSV-bound Control matrix for both screen coordinates and device depth.
+        // If its matching snapshot is unavailable, keep the depthless overlay on the validated
+        // live Scene projection; the depth compositor will correctly fall back.
+        Matrix4x4 selectedDepthViewProjection = selectedDsvMatricesAvailable
+            ? dsvControlViewProjection
+            : default;
+        Matrix4x4 screenProjectionForPatch = selectedDsvMatricesAvailable
+            ? dsvControlViewProjection
+            : screenViewProjection;
+        bool selectedDepthMatrixAvailable = selectedDsvMatricesAvailable;
+
         for (int y = 0; y < side; y++)
         {
             for (int x = 0; x < side; x++)
@@ -347,24 +446,76 @@ public sealed class GroundedFluidProbe : IDisposable
                 SurfaceVertex vertex = _vertices[index];
                 float u = (float)x / _subdivisions;
                 float v = (float)y / _subdivisions;
-                if (vertex.Found && CollisionProbe.TryProjectWorldPoint(vertex.Position, viewProjection,
-                        viewportPos, viewportSize, out Vector2 screen, out float depth))
-                {
-                    _projectedVertices[index] = new ProjectedFluidVertex
-                    {
-                        Valid = true,
-                        Screen = screen - viewportPos,
-                        Uv = new Vector2(u, v),
-                        Depth = depth,
-                        WorldY = vertex.Position.Y,
-                    };
-                }
-                else
+                if (!vertex.Found)
                 {
                     _projectedVertices[index] = default;
+                    continue;
                 }
+
+                // Compare camera matrices captured at the exact selected DSV bind against
+                // live UI-stage matrices. The DSV-bound set is the one temporally associated
+                // with the depth texture; the live set is diagnostic only unless selected.
+                if (hasDsvProjectionSnapshot)
+                {
+                    if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, dsvSceneViewProjection, out float depth, out float w)) dsvSceneDepthStats.Add(depth, w);
+                    if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, dsvRenderViewProjection, out depth, out w)) dsvRenderDepthStats.Add(depth, w);
+                    if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, dsvControlViewProjection, out depth, out w)) dsvControlDepthStats.Add(depth, w);
+                }
+                if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, liveSceneDepthViewProjection, out float liveDepth, out float liveW)) liveSceneDepthStats.Add(liveDepth, liveW);
+                if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, liveRenderDepthViewProjection, out liveDepth, out liveW)) liveRenderDepthStats.Add(liveDepth, liveW);
+                if (CollisionProbe.TryProjectDeviceDepth(vertex.Position, liveControlDepthViewProjection, out liveDepth, out liveW)) liveControlDepthStats.Add(liveDepth, liveW);
+
+                if (hasDsvProjectionSnapshot
+                    && CollisionProbe.TryProjectWorldScreen(vertex.Position, dsvSceneViewProjection,
+                        viewportPos, viewportSize, out Vector2 dsvSceneScreen))
+                {
+                    if (CollisionProbe.TryProjectWorldScreen(vertex.Position, screenViewProjection,
+                            viewportPos, viewportSize, out Vector2 liveSceneScreen))
+                        dsvSceneScreenDelta.Add(Vector2.Distance(dsvSceneScreen, liveSceneScreen));
+
+                    if (CollisionProbe.TryProjectWorldScreen(vertex.Position, dsvControlViewProjection,
+                            viewportPos, viewportSize, out Vector2 dsvControlScreen))
+                        dsvControlScreenDelta.Add(Vector2.Distance(dsvSceneScreen, dsvControlScreen));
+                }
+                if (CollisionProbe.TryProjectWorldScreen(vertex.Position, liveSceneDepthViewProjection,
+                        viewportPos, viewportSize, out Vector2 liveSceneForDepth)
+                    && CollisionProbe.TryProjectWorldScreen(vertex.Position, liveControlDepthViewProjection,
+                        viewportPos, viewportSize, out Vector2 liveControlForDepth))
+                    liveControlScreenDelta.Add(Vector2.Distance(liveSceneForDepth, liveControlForDepth));
+
+                if (!CollisionProbe.TryProjectWorldScreenAllowOffscreen(vertex.Position, screenProjectionForPatch,
+                        viewportPos, viewportSize, out Vector2 screen))
+                {
+                    _projectedVertices[index] = default;
+                    continue;
+                }
+                if (screen.X < viewportPos.X || screen.X > viewportPos.X + viewportSize.X
+                    || screen.Y < viewportPos.Y || screen.Y > viewportPos.Y + viewportSize.Y)
+                    offscreenProjectedVertices++;
+
+                float selectedDepth = 0f;
+                bool selectedDepthCalculated = selectedDepthMatrixAvailable
+                    && CollisionProbe.TryProjectDeviceDepth(vertex.Position, selectedDepthViewProjection,
+                        out selectedDepth, out _);
+                bool selectedDepthInRange = selectedDepthCalculated && selectedDepth >= 0f && selectedDepth <= 1f;
+
+                _projectedVertices[index] = new ProjectedFluidVertex
+                {
+                    Valid = true,
+                    DepthValid = selectedDepthInRange,
+                    Screen = screen - viewportPos,
+                    Uv = new Vector2(u, v),
+                    Depth = selectedDepthInRange ? selectedDepth : 0f,
+                    WorldY = vertex.Position.Y,
+                };
             }
         }
+        _depthProjectionDiagnostics =
+            $"DSV-bound matrices {(hasDsvProjectionSnapshot ? "captured" : "unavailable")}: Scene {dsvSceneDepthStats.Format()} · Render {dsvRenderDepthStats.Format()} · Control {dsvControlDepthStats.Format()} || " +
+            $"Live UI-stage: Scene {liveSceneDepthStats.Format()} · Render {liveRenderDepthStats.Format()} · Control {liveControlDepthStats.Format()} || " +
+            $"DSV Scene XY vs live Scene XY: {dsvSceneScreenDelta.Format()} · DSV Control XY vs DSV Scene XY: {dsvControlScreenDelta.Format()} · Live Control XY vs live Scene XY: {liveControlScreenDelta.Format()} || " +
+            $"screen/depth {selectedDepthSourceName}; live Scene is used only for depthless fallback. " +
+            $"Off-viewport vertices retained for triangle clipping: {offscreenProjectedVertices}.";
 
         var drawList = ImGui.GetBackgroundDrawList();
         _drawnCells = 0;
@@ -373,7 +524,7 @@ public sealed class GroundedFluidProbe : IDisposable
         // Preferred path: map the grounded mesh into a plugin-owned patch texture, then
         // sample FFXIV's scene depth in a shader. The scene depth SRV is read-only and
         // is never used as an output target.
-        if (hasSynchronizedDepth && sceneDepthSrv != null)
+        if (hasDepthSrv && sceneDepthSrv != null)
         {
             using (sceneDepthSrv)
             {
@@ -386,23 +537,23 @@ public sealed class GroundedFluidProbe : IDisposable
                         Vector2.Zero, Vector2.One, 0xFFFFFFFF);
                     _drawnCells = _depthRenderer.DrawnCells;
                     _rejectedCells = _depthRenderer.RejectedCells;
-                    _projectionStatus = "Depth-aware composite active · " + _depthRenderer.Status;
+                    _depthCompositeStatus = "Active · " + _depthRenderer.Status;
                     return;
                 }
 
-                _projectionStatus = "Depth compositor unavailable; using depthless fallback. " + _depthRenderer.Status;
+                _depthCompositeStatus = "Unavailable; using depthless fallback. " + _depthRenderer.Status;
             }
         }
         else if (_depthOcclusionEnabled)
         {
             sceneDepthSrv?.Dispose();
-            _projectionStatus = _sceneDepth.IsCapturing
-                ? "Waiting for a single-sample SRV with a matching DSV camera snapshot; using depthless fallback."
+            _depthCompositeStatus = _sceneDepth.IsCapturing
+                ? "Waiting for a compatible single-sample scene-depth SRV; using depthless fallback."
                 : "Start Scene Depth Capture and leave it running to enable scene occlusion; using depthless fallback.";
         }
         else
         {
-            _projectionStatus = "Depthless ImGui fallback selected.";
+            _depthCompositeStatus = "Depth occlusion disabled; depthless ImGui fallback selected.";
         }
 
         // Compatibility path: keep the original ImGui mesh visible if scene-depth capture

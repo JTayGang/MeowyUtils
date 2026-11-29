@@ -140,7 +140,10 @@ public sealed class ConfigWindow : Window
         _plugin.NativeTextureLifecycle.StopCapture();
         _plugin.NativeTextureLifecycle.CancelNativeMipPayloadCapture();
         _plugin.NativeProgressiveTexturePreview.Reset();
-        _plugin.FluidSimulation.Reset();
+        // The 2D Fluid Lab owns the shared borrowed D3D11 device/context used by both
+        // grounded-fluid overlays. Keep it alive while either world-space experiment is active.
+        if (!_plugin.GroundedFluid.IsOverlayActive && !_plugin.Fluid3D.IsActive)
+            _plugin.FluidSimulation.Reset();
         _plugin.Collision.StopLiveSampling();
         _plugin.NativeTextureHandle.Release();
         _plugin.PenumbraTextureSource.Clear();
@@ -247,6 +250,12 @@ public sealed class ConfigWindow : Window
                 ImGui.EndTabItem();
             }
 
+            if (ImGui.BeginTabItem("3D Fluid"))
+            {
+                _plugin.Fluid3D.Draw();
+                ImGui.EndTabItem();
+            }
+
             if (ImGui.BeginTabItem("Grounded Fluid"))
             {
                 _plugin.GroundedFluid.Draw();
@@ -256,6 +265,18 @@ public sealed class ConfigWindow : Window
             if (ImGui.BeginTabItem("Collision Lab"))
             {
                 _plugin.Collision.Draw();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("RD Research"))
+            {
+                _plugin.Research.Draw();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("W0 Liquid Lab"))
+            {
+                _plugin.Liquid.Draw();
                 ImGui.EndTabItem();
             }
 

@@ -1,3 +1,155 @@
+# FPSBooster 0.3.0.79
+
+## 0.3.0.79 — W0 Liquid Lab live skeleton anchors
+
+- Replaced fixed body-relative anchor estimates with live Havok pose lookups from the local player's `CharacterBase -> Skeleton -> PartialSkeletons -> GetHavokPose(0)`. Each anchor reads its bone's current model-space transform through `AccessBoneModelSpace(..., Propagate)` and converts it through the character draw object's world transform.
+- Automatically resolves standard FFXIV body bones by name across the character's loaded partial skeletons, preferring the primary body partial: `j_kao` for head, `j_sebo_c/b/a` for chest, `j_te_l/r` for hands (with wrist/elbow/arm fallbacks), and `j_kosi` for the waist/hem. The same lookup can use standard bones exposed by YAS/IVCS2-backed skeletons; any name/layout differences are reported rather than silently assumed.
+- The marker positions and spawned drops now use the same resolved bone positions. If a particular bone is missing or a pose is not ready, that anchor alone retains its previous body-relative fallback rather than breaking dripping entirely.
+- Added live mapping diagnostics and a **Rescan character skeleton** button. The diagnostics report the resolved bone names, partial-skeleton indices and bone indices; incomplete scans retry periodically while the character skeleton is loading. The current per-frame pose snapshot is reused by the anchor overlay, avoiding a second set of native pose propagations during drawing.
+- Uses the character draw object's position, rotation and scale for model-to-world conversion, rather than `GameObject.Rotation` and guessed offsets. The old **Flip facing** option now applies only to fallback anchors.
+- Read-only: the plugin only reads the character skeleton and pose; it does not modify animation, bones, physics or game memory. Build and in-game validation are required. The renderer, depth compositor, drop ballistic path, raycast landing and pool simulation are otherwise unchanged. The Rue+ page documents a YAS issue affecting attachment-based VFX/reticles; this implementation deliberately reads Havok pose bones instead of using attachment-based VFX anchors.
+
+## 0.3.0.78 — Liquid Lab depth-renderer stability fix
+
+- Fixed first-frame GPU resource initialization order: the depth renderer now initializes device-dependent pipeline resources before allocating frame-sized textures, preventing the first `EnsurePipeline` call from disposing the targets immediately before upload.
+- Fixed target resizing by tracking allocated texture dimensions separately from the current requested raster dimensions. This prevents `UpdateSubresource` from reading beyond CPU upload buffers when the projected liquid bounds change size between frames.
+- Added upload-buffer/resource consistency checks before native D3D11 uploads.
+
+## 0.3.0.77 — W0 Liquid Lab scene-depth occlusion
+
+- Wired Liquid Lab's puddle mesh, falling drops, splashes and short trails into a plugin-owned D3D11 depth compositor. Per-pixel liquid color and reversed-Z depth are rasterized into bounded scratch textures, then compared against the selected read-only scene-depth SRV.
+- Uses the exact DSV-bound `Control.ViewProjection` snapshot for both screen XY and device depth, matching the validated Grounded Fluid / 3D Fluid path. Larger reversed-Z values are closer; a foreground wall, character or terrain surface can now hide the liquid.
+- Added a depth-occlusion toggle, a small reversed-Z bias control and an optional conservative 2×2 maximum sample. Exact-pixel sampling remains the default so thin drips are less likely to be over-occluded.
+- Keeps the original ImGui rendering as a fallback when capture, the DSV projection snapshot, or the shared Fluid Lab D3D11 device is unavailable. The game depth texture is read-only; all temporary textures and the composite target are plugin-owned.
+- Build and in-game validation are required. For the depth path, start Scene Depth Capture in Grounded Fluid and initialize the shared Fluid Lab GPU simulation.
+
+## 0.3.0.76 — W0 Liquid Lab (prototype for RealDebuffs plan phase W0)
+
+- New **W0 Liquid Lab** tab (`LiquidLab.cs`): liquid shed by your character (blood, water, slime) drips from body anchors, falls on analytic ballistic paths, lands on the BGCollision ground and feeds persistent, world-anchored ground pools that spread, thin, dry and fade. The original fallback is CPU/ImGui; scene-depth occlusion was added in 0.3.0.77.
+- Landing prediction uses two collision raycasts and an analytic path/plane intersection (exact on planar slopes in the tests). Pools are 40×40 thin-film tiles (2.4 yalms) with a conservative flux step, contact thickness, evaporation, a rim drain, and an exact mass ledger shown in the tab.
+- Modes: manual, or auto from statuses (same keywords RealDebuffs uses for Bleeding and Dropsy). Optional bursts on your DoT ticks use the `ProcessHotDot` hook, shared with the RD Research tab (one hook only).
+- Projection matrix source is switchable (live / previous frame / depth-bind snapshot) to judge the E2 question visually; light direction can follow the game's shadow camera (E4) or manual sliders.
+- `RealDebuffsResearch` gains small public accessors for this (local tick queue, shadow-camera axis, hook toggle, local-player notify); its detour records ticks that hit the local player.
+- The shipping source was exercised outside the game with test doubles that replicate the real projection maths (mass ledger exact to ~1e-8 relative, landing error ~0 on a 0.3 slope, raycast budget, eviction and zone-change accounting, mesh validity, worst-case render 0.36 ms for 8 grown pools on a slow core). Not compiled against the real Dalamud SDK; first build may need small fixes. In-game behaviour is untested.
+
+## 0.3.0.75 — RD Research tab (read-only experiments for the RealDebuffs plan)
+
+- New **RD Research** tab (`RealDebuffsResearch.cs`) implementing plan experiments E1–E7, E10, E11 and E13–E16 (see `RESEARCH_BUILD.md`). Nothing writes to game memory; native reads are range-checked; the two hooks (`UIModule.Draw2D`, `StatusManager.ProcessHotDot`), the screen capture and the blur are opt-in and log-only.
+- `SceneDepthCaptureProbe` gains three read-only accessors (selected depth SRV pointer, last depth-bind managed/native thread id) and records the thread ids in the bind detour (two volatile stores). No behaviour change.
+- `Plugin` now also takes `ITextureProvider` (Dalamud service) for the capture test.
+- Not compiled against the real Dalamud SDK by the author (stub-compiled only); first build may need small fixes.
+
+## 0.3.0.74 — local-player height fallback
+
+- Reads both `GameObject.GetHeight()` and the raw `GameObject.Height` field before falling back to a user-adjustable 1.8-yalm estimate. This handles local-player objects for which the virtual height accessor reports zero.
+- Reads the raw `HitboxRadius` field if the transformed radius accessor is unavailable.
+- Displays the selected height source in the live player-collider status.
+
+
+## 0.3.0.73
+
+- Corrected the player-fluid collider's vertical origin: it now learns the local player's transform-to-ground offset from BGCollision, instead of assuming `GameObject.Position.Y` is exactly the feet contact point. The collider follows vertical movement using that calibrated offset.
+- Ground sampling is rate-limited to 10 Hz; the collider's X/Z follows the player every frame. If BGCollision cannot provide a sample, the collider falls back to the transform origin and reports that in the status line.
+- Increased the default player collider radius scale to 1.5× and widened the adjustment range to 0.65×–2.5× so the effect is easier to see and tune.
+- Added real solver-contact diagnostics (contacts this step, total contacts, and maximum push distance) so the UI can distinguish a working collider from one that never intersects particles.
+- Particles exactly on the player centerline now receive deterministic radial separation directions, avoiding a pile-up pushed in one arbitrary direction.
+- No renderer, particle count, scene-depth, or BGCollision ground-field behavior was changed. Build and in-game validation are required.
+
+
+## 0.3.0.72
+
+- Added experimental local-player collision to the 3D PBF liquid solver. The collider follows the local player's live world position and reads the native `GameObject.GetHeight()` and transformation-aware `GameObject.GetRadius(true)` accessors from FFXIVClientStructs.
+- Fluid particles are projected out of an upright player-body approximation during the existing solver constraint passes. The body uses a vertical cylindrical side with a rounded upper cap and a flat lower edge, helping keep particles from being pushed below the sampled ground at the character's feet.
+- Added **Collide with local player** and **Player collider radius scale** controls, plus a live status readout. The feature only moves the plugin's fluid particles; it does not write to the player object or alter FFXIV's own collision/physics.
+- Existing BGCollision ground constraints, particle limits, surface reconstruction, camera projection, and scene-depth occlusion remain unchanged.
+- Native hitbox dimensions are used as an approximation, not asserted to be the exact character physics capsule. Build and in-game validation are required.
+
+## 0.3.0.71
+
+- Fixed the 3D liquid surface HLSL compile failure: the bilateral filter was constructing a `float4` from five components (depth, normal.xyz, and an extra alpha). The filtered surface field correctly stores depth in R and the three normal components in GBA, so the constructor now supplies exactly four components.
+- No simulation, particle, projection, scene-depth, filtering, or shading behavior was otherwise changed.
+- Build and in-game render validation are required on the user's client.
+
+## 0.3.0.70
+
+- Reworked the 3D liquid surface reconstruction so it no longer shades the raw union of particle spheres directly. The CPU ray/sphere pass still writes the nearest reversed-Z depth and sphere normal, but two separable GPU bilateral passes now smooth both depth and normals before final shading.
+- Added conservative tiny-gap filling: an uncovered pixel is filled only when at least two neighbors along the current filter axis agree within a narrow reversed-Z depth cluster. This bridges small pinholes between nearby particle surfaces without broadly connecting unrelated depth layers.
+- Added **Surface merge** control (default 0.68) to adjust bilateral radius and depth tolerance, and **Visual surface radius** (default 1.18×) to make nearby particle caps overlap more naturally without changing the physical particle radius or solver.
+- Added **Water roughness** control to vary specular highlight width/intensity. This is still an approximate glossy water material; true refraction, environment reflection, thickness absorption, and a GPU particle solver remain future work.
+- The filter executes as two low-resolution D3D11 fullscreen passes (horizontal then vertical), reusing the existing deferred context and plugin-owned textures. It adds no per-particle CPU neighbor loops and does not increase the PBF particle cap.
+- Kept scene-depth occlusion, the DSV-bound Control ViewProjection, collision-grounded particles, and the original 2D Fluid Lab unchanged.
+- Build and in-game performance/visual validation are required on the user's client.
+
+## Previous release history
+
+### 0.3.0.69
+
+- Fixed the 3D fluid renderer build errors by making `ExpandProjectedRadius` an instance method. It calls the instance `TryProject` helper, which depends on the renderer's active viewport dimensions. Both call sites are already instance methods; no rendering behavior or projection math changed.
+- Build and in-game 3D fluid validation are still required on the user's client.
+
+
+## 0.3.0.68
+
+- Added a separate **3D Fluid** research tab without changing the proven 2D Fluid Lab or Grounded Fluid path.
+- Added a bounded 3D Position-Based Fluids (PBF) particle prototype. Particles have world-space positions and velocities, use an SPH-style density kernel with a spatial-hash neighbor grid, solve density constraints over four iterations at a 60 Hz fixed step, and apply XSPH viscosity plus an adjustable artificial-pressure/cohesion term. Particle count is capped at 900 for this first CPU research implementation.
+- Tightened the first CPU solver pass before handoff: neighbor traversal is now allocation-free in the per-particle density/correction/viscosity loops, XSPH uses a reusable velocity scratch buffer, the ground-frame basis is orthogonalized defensively, and near-contact gravity uses only the tangential component instead of adding it on top of full gravity.
+- Added a 9×9 BGCollision ground height/normal field around the placement anchor. The particle volume is constrained against that sampled floor and a bounded test region, so it follows actual floor elevation and moderate slopes rather than using a flat screen-space plane.
+- Added droplet injection and a continuous pour emitter for testing falling 3D volume, impact, particle merging, and pool formation.
+- Added a screen-space surface reconstruction pass: CPU camera rays intersect the world-space particle spheres and write the nearest reversed-Z surface depth plus normals into a plugin-owned texture; a D3D11 pixel shader smooths neighboring normals and shades a glossy water-like surface. It samples the existing selected single-sample scene-depth SRV when available, using the validated DSV-bound Control.ViewProjection so walls, characters, and terrain can occlude the 3D liquid.
+- The 3D experiment shares the existing FPSBooster D3D11 device and Scene Depth Capture service. It does not modify FFXIV-owned render targets. It is independent of the existing 2D simulation state, except that the shared Fluid Lab must be initialized once to provide the borrowed device/context.
+- Initial renderer is a screen-space particle-surface reconstruction with simple directional/specular/Fresnel shading, not full 3D Navier–Stokes, GPU SPH, physical refraction, environment reflections, or a production photo-realistic renderer. CPU sphere rasterization is intentionally low-resolution and capped; the next research step is moving particle solve/raster work to GPU compute or instanced hardware rendering, then adding thickness/refraction and more physically grounded surface forces.
+- First-run test: open **3D Fluid**, click **Initialize shared D3D11 resources**, click **Place / refresh 3D volume at player**, then **Seed 3D pool (9×4×9)** and enable **Render 3D liquid in world**. For foreground occlusion, open **Grounded Fluid**, start **Scene Depth Capture**, leave it running, then return to **3D Fluid**. Use **Inject falling droplet** and **Start pour** to test impacts and merging.
+- The renderer uses DSV-bound Control.ViewProjection and the same auto-selected single-sample scene-depth SRV as Grounded Fluid. Without a valid capture, it renders a depthless preview and reports that occlusion is unavailable.
+- Build and in-game performance/visual validation are required on the user's client.
+
+## 0.3.0.67
+
+- Removed the two alternate Grounded Fluid depth projection modes. The validated DSV-bound `Control.ViewProjection` full matrix is now the only depth-aware projection source and supplies both screen XY and reversed-Z device depth. The validated live Scene projection remains only as a depthless-overlay fallback when no synchronized DSV snapshot is available.
+- Removed the projection-mode selector and hybrid matrix composition code. Retained passive candidate statistics for troubleshooting, but they no longer influence rendering.
+- Added an off-viewport projection path for Grounded Fluid vertices. Vertices outside the screen are retained (within a generous NDC safety bound) so partially visible triangles can be rasterized; the patch rasterizer clips their pixel bounds to the viewport rather than discarding an entire cell because one corner crossed the screen edge. Added a count of retained off-viewport vertices to the projection diagnostics.
+- Kept the existing abrupt-ground-step rejection and all depth-comparison behavior unchanged.
+- Build and in-game verification are still required on the user's client.
+
+
+## 0.3.0.66
+
+- Changed Grounded Fluid's default depth projection to one synchronized hybrid matrix. It starts with the selected DSV's captured `Scene.ViewMatrix × Render.ProjectionMatrix` and replaces its Z column (System.Numerics row-vector convention) with the Z column from that same DSV bind's captured `Control.ViewProjectionMatrix`. The resulting single matrix supplies screen X/Y/W and valid reversed-Z device depth.
+- This matches the observed client data: DSV-bound Scene projection produces valid screen coordinates but device-Z is exactly zero; DSV-bound Render produces denormal Z; DSV-bound Control produces finite, in-range reversed-Z depth. The prior default Scene-only source therefore generated a black liquid-depth diagnostic and an all-red occlusion mask.
+- Screen X/Y is no longer taken from the live UI-stage camera in the default mode. Both screen placement and depth values now use camera snapshots captured alongside the selected DSV, avoiding the frame mismatch that caused opposite-edge flicker while panning. Keeping the values in one composed matrix also guarantees a shared clip-W denominator.
+- Added a DSV Control XY-versus-Scene XY pixel-delta diagnostic and a live Control-versus-live Scene XY comparison to validate whether the hybrid's screen and depth matrices share the same projection plane. The hybrid matrix retains Scene W, so the Control Z values use the same clip-W denominator as the screen transform.
+- Retained two explicit A/B diagnostics: DSV-bound Control full matrix, and live Scene XY + live Control Z. The default is the synchronized DSV hybrid.
+- When a DSV snapshot is unavailable, the default hybrid falls back to live Scene screen projection but marks depth invalid, so the depth compositor fails closed rather than comparing unsynchronized depth.
+- No changes to scene-depth resource selection, SRV creation, fluid simulation, BGCollision sampling, or shader depth ordering.
+- Build and in-game panning/zoom correspondence require validation on the user's client.
+
+## 0.3.0.65
+
+- Kept Grounded Fluid screen X/Y on the validated live `Scene.ViewMatrix × Render.ProjectionMatrix` path.
+- Connected the camera matrices already captured by the scene-depth hook at the selected DSV bind to Grounded Fluid's depth-projection pipeline. The selected SRV and its DSV-bound Scene, Render, and Control matrices are now acquired together.
+- Added independent depth-Z choices for DSV-bound Scene, Render, and Control matrices, plus live UI-stage equivalents for A/B comparison. Render/Control selection changes only depth Z, never screen X/Y.
+- Added per-candidate finite/in-range counts, NDC depth min/max/mean in scientific notation, and clip-W ranges for both DSV-bound and live matrix sets. Added a screen-space pixel-delta measurement between the live Scene projection and the DSV-bound Scene projection to reveal whether the matrices disagree in X/Y as well as Z.
+- The default depth source is the DSV-bound Scene matrix; this is the same matrix family used by the validated screen projection, captured at the moment the selected DSV is bound. The live Scene, Render, and Control candidates remain available for comparison.
+- If the selected DSV has no valid camera snapshot, DSV-bound depth choices fail closed and report unavailable rather than writing a fabricated zero depth. The integration status includes the selected DSV snapshot state and all six candidate depth statistics.
+- No changes to DSV auto-selection, scene-depth SRV creation, collision sampling, fluid simulation, or the reversed-Z compositor comparison.
+- Build and live matrix/depth correspondence require validation on the user's FFXIV client.
+
+## 0.3.0.64
+
+- Restored the live UI-stage Scene.ViewMatrix × Render.ProjectionMatrix as the default depth projection source. This is the known-good projection path from 0.3.0.59; the DSV-bind snapshot is retained as an explicit experimental A/B option because it produced a solid-black projected liquid depth view on some systems.
+- Added a projection-source selector to Grounded Fluid.
+- Added patch-map coverage and projected device-depth min/max/mean diagnostics so a black projected-depth view can be distinguished from an empty raster map or near-zero encoded depth.
+- Changed the projected-liquid-depth diagnostic to auto-range the covered depth values, and added a separate raw gamma-expanded view.
+- Depth SRV acquisition no longer fails merely because the associated DSV camera snapshot is unavailable; the caller can use the live camera projection independently.
+
+# FPSBooster 0.3.0.63
+
+## 0.3.0.63
+
+- Fixed Grounded Fluid status reporting so the camera/depth synchronization state and the compositor execution state are displayed separately. Previously, a successful composite overwrote the synchronization message, making it impossible to see both at once.
+- The `Ground sampling` line now retains the projection status (including whether the selected DSV's matching camera snapshot was used). A separate `Depth composite` line reports active, waiting, unavailable, or depthless fallback state and includes the compositor's detailed status.
+- No changes to the projection, depth comparison, collision sampling, fluid simulation, or D3D11 resource behavior.
+- Build and in-game behavior require validation on the user's client.
+
 # FPSBooster 0.3.0.62
 
 ## 0.3.0.62
@@ -315,6 +467,9 @@ The inspector reports binder types and settings, including `BnVr=3`, AVFX-wide C
 
 | Version | Research milestone |
 |---|---|
+| 0.3.0.70 | Added separable GPU bilateral depth/normal smoothing, conservative tiny-gap filling, visual sphere-radius scaling, and adjustable water roughness to make the 3D particle surface read as a continuous liquid rather than a ballpit. |
+| 0.3.0.69 | Fixed 3D renderer compile errors by making projected-radius expansion an instance method. |
+| 0.3.0.63 | Split Grounded Fluid camera/depth synchronization status from compositor execution status so both remain visible. |
 | 0.3.0.53 | Added Grounded Fluid: maps the GPU fluid display texture onto a collision-sampled and camera-projected terrain grid. |
 | 0.3.0.62 | Captured the camera view-projection snapshot at each DSV bind and uses the selected DSV's matching snapshot to project grounded liquid for depth testing. |
 | 0.3.0.61 | Restored direct reversed-Z device-depth ordering after view-space reconstruction failed on the live client; introduced a much smaller device-depth epsilon. |

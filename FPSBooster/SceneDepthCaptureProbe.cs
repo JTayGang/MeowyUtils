@@ -14,8 +14,9 @@ namespace FPSBooster;
 /// Opt-in, read-only capture of D3D11 scene depth candidates. The hook only observes
 /// OMSetRenderTargets calls on Dalamud's immediate context, AddRefs candidate DSVs,
 /// and later inspects their resources on the UI/render thread. It never binds a game
-/// render target or depth view. A shader-resource view is created only for diagnostic
-/// preview; actual depth-aware liquid rendering is a separate follow-up step.
+/// render target or depth view. A read-only shader-resource view is created for diagnostic
+/// preview and for Grounded Fluid's plugin-owned depth-aware composite. The game depth
+/// resource is sampled but never used as an output target.
 /// </summary>
 public sealed unsafe class SceneDepthCaptureProbe : IDisposable
 {
@@ -90,6 +91,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     // have advanced by the time the overlay is emitted, so it is not necessarily the matrix
     // that produced the captured depth texture.
     private readonly Matrix4x4[] _candidateViewProjections = new Matrix4x4[MaximumCandidates];
+    private readonly Matrix4x4[] _candidateRenderViewProjections = new Matrix4x4[MaximumCandidates];
+    private readonly Matrix4x4[] _candidateControlViewProjections = new Matrix4x4[MaximumCandidates];
     private readonly bool[] _candidateProjectionValid = new bool[MaximumCandidates];
     private readonly List<string> _lastReports = new(MaximumCandidates);
     private readonly SceneDepthPreviewRenderer _previewRenderer;
@@ -104,6 +107,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     private nint _selectedDepthSrv;
     private nint _selectedDsvKey;
     private Matrix4x4 _selectedViewProjection;
+    private Matrix4x4 _selectedRenderViewProjection;
+    private Matrix4x4 _selectedControlViewProjection;
     private bool _selectedProjectionValid;
     private string _selectedProjectionStatus = "No camera snapshot has been captured for the selected depth resource.";
     private uint _selectedWidth;
@@ -119,6 +124,11 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     private int _lastOverflowBindEvents;
     private int _selectedMissingFrames;
     private string _lastError = string.Empty;
+    private int _lastBindManagedThread;
+    private int _lastBindNativeThread;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetCurrentThreadId();
 
     public SceneDepthCaptureProbe(IGameInteropProvider interop, FluidSimulationProbe fluid)
     {
@@ -128,6 +138,10 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     }
 
     public bool IsCapturing => Volatile.Read(ref _captureActive) != 0;
+    // Research accessors (0.3.0.75): read-only views used by the RD Research tab.
+    public nint SelectedDepthSrvPointer => _selectedDepthSrv;
+    public int LastBindManagedThreadId => Volatile.Read(ref _lastBindManagedThread);
+    public int LastBindNativeThreadId => Volatile.Read(ref _lastBindNativeThread);
     public string Status => _captureStatus;
 
     /// <summary>
@@ -136,16 +150,19 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     /// this probe and can be replaced or released independently after the caller has acquired it.
     /// </summary>
     public bool TryAcquireSelectedDepthSrv(out ID3D11ShaderResourceView? view, out uint width, out uint height,
-        out Matrix4x4 depthPassViewProjection, out string projectionStatus)
+        out Matrix4x4 depthPassSceneViewProjection, out Matrix4x4 depthPassRenderViewProjection,
+        out Matrix4x4 depthPassControlViewProjection, out bool hasDepthPassProjection, out string projectionStatus)
     {
         view = null;
         width = 0;
         height = 0;
-        depthPassViewProjection = default;
+        depthPassSceneViewProjection = default;
+        depthPassRenderViewProjection = default;
+        depthPassControlViewProjection = default;
+        hasDepthPassProjection = false;
         projectionStatus = _selectedProjectionStatus;
         nint pointer = _selectedDepthSrv;
-        if (pointer == 0 || _selectedSampleCount != 1 || _selectedWidth == 0 || _selectedHeight == 0
-            || !_selectedProjectionValid)
+        if (pointer == 0 || _selectedSampleCount != 1 || _selectedWidth == 0 || _selectedHeight == 0)
             return false;
 
         try
@@ -154,8 +171,21 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             view = new ID3D11ShaderResourceView(pointer);
             width = _selectedWidth;
             height = _selectedHeight;
-            depthPassViewProjection = _selectedViewProjection;
-            projectionStatus = "Using the Scene.ViewMatrix × Render.ProjectionMatrix snapshot captured when this DSV was bound.";
+            hasDepthPassProjection = _selectedProjectionValid;
+            if (hasDepthPassProjection)
+            {
+                depthPassSceneViewProjection = _selectedViewProjection;
+                depthPassRenderViewProjection = _selectedRenderViewProjection;
+                depthPassControlViewProjection = _selectedControlViewProjection;
+                projectionStatus = "Scene, Render, and Control projection snapshots captured at the selected DSV bind are available.";
+            }
+            else
+            {
+                depthPassSceneViewProjection = default;
+                depthPassRenderViewProjection = default;
+                depthPassControlViewProjection = default;
+                projectionStatus = "Depth SRV is available, but no valid DSV-bound camera snapshots were captured.";
+            }
             return true;
         }
         catch
@@ -171,6 +201,10 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             }
             width = 0;
             height = 0;
+            depthPassSceneViewProjection = default;
+            depthPassRenderViewProjection = default;
+            depthPassControlViewProjection = default;
+            hasDepthPassProjection = false;
             return false;
         }
     }
@@ -296,6 +330,9 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         if (context != _immediateContext || Volatile.Read(ref _captureActive) == 0)
             return;
 
+        Volatile.Write(ref _lastBindManagedThread, Environment.CurrentManagedThreadId);
+        Volatile.Write(ref _lastBindNativeThread, unchecked((int)GetCurrentThreadId()));
+
         try
         {
             if (depthStencilView == 0)
@@ -325,13 +362,21 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 _candidateProjectionValid[candidateIndex] = false;
             }
 
-            // The depth resource is bound by the game before its draw pass. Snapshot the
-            // validated scene-view/render-projection pair at that exact point, and update it
-            // on repeated binds of the same DSV. This keeps the world projection synchronized
-            // with the depth buffer instead of sampling a potentially advanced UI-stage camera.
-            if (CollisionProbe.TryCaptureWorldProjection(out Matrix4x4 viewProjection, out _))
+            // Snapshot all three candidate matrices at the exact DSV bind. Scene.View ×
+            // Render.Projection remains the validated screen-XY source; Render.View ×
+            // Render.Projection and Control.ViewProjection are independent Z candidates.
+            // Do not let a failed capture leave an older matrix attached to this DSV candidate.
+            _candidateProjectionValid[candidateIndex] = false;
+            if (CollisionProbe.TryCaptureDepthProjectionCandidates(
+                    out Matrix4x4 sceneViewProjection,
+                    out _,
+                    out Matrix4x4 renderViewProjection,
+                    out Matrix4x4 controlViewProjection,
+                    out _))
             {
-                _candidateViewProjections[candidateIndex] = viewProjection;
+                _candidateViewProjections[candidateIndex] = sceneViewProjection;
+                _candidateRenderViewProjections[candidateIndex] = renderViewProjection;
+                _candidateControlViewProjections[candidateIndex] = controlViewProjection;
                 _candidateProjectionValid[candidateIndex] = true;
             }
         }
@@ -351,11 +396,18 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         _lastOverflowBindEvents = Interlocked.Exchange(ref _overflowBindEvents, 0);
         var candidates = new nint[count];
         var candidateViewProjections = new Matrix4x4[count];
+        var candidateRenderViewProjections = new Matrix4x4[count];
+        var candidateControlViewProjections = new Matrix4x4[count];
         var candidateProjectionValid = new bool[count];
         Array.Copy(_candidatePointers, candidates, count);
         Array.Copy(_candidateViewProjections, candidateViewProjections, count);
+        Array.Copy(_candidateRenderViewProjections, candidateRenderViewProjections, count);
+        Array.Copy(_candidateControlViewProjections, candidateControlViewProjections, count);
         Array.Copy(_candidateProjectionValid, candidateProjectionValid, count);
         Array.Clear(_candidatePointers, 0, count);
+        Array.Clear(_candidateViewProjections, 0, count);
+        Array.Clear(_candidateRenderViewProjections, 0, count);
+        Array.Clear(_candidateControlViewProjections, 0, count);
         Array.Clear(_candidateProjectionValid, 0, count);
         _candidateCount = 0;
         _completedFrames++;
@@ -365,6 +417,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         nint autoCandidate = 0;
         NativeTexture2DDescription autoDescription = default;
         Matrix4x4 autoViewProjection = default;
+        Matrix4x4 autoRenderViewProjection = default;
+        Matrix4x4 autoControlViewProjection = default;
         bool autoProjectionValid = false;
         string autoReason = string.Empty;
         double bestScore = double.MaxValue;
@@ -435,6 +489,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                     autoCandidate = dsv;
                     autoDescription = texture;
                     autoViewProjection = candidateViewProjections[ordinal];
+                    autoRenderViewProjection = candidateRenderViewProjections[ordinal];
+                    autoControlViewProjection = candidateControlViewProjections[ordinal];
                     autoProjectionValid = candidateProjectionValid[ordinal];
                     autoReason = reason;
                     bestScore = score;
@@ -487,10 +543,12 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             if (_selectedDepthSrv != 0 && bestCandidate != 0 && _selectedDsvKey == bestCandidate)
             {
                 _selectedViewProjection = autoViewProjection;
+                _selectedRenderViewProjection = autoRenderViewProjection;
+                _selectedControlViewProjection = autoControlViewProjection;
                 _selectedProjectionValid = autoProjectionValid;
                 _selectedProjectionStatus = autoProjectionValid
-                    ? "Camera projection snapshot captured at selected DSV bind."
-                    : "Selected DSV was seen, but its camera projection snapshot could not be captured.";
+                    ? "Scene, Render, and Control camera projection snapshots captured at selected DSV bind."
+                    : "Selected DSV was seen, but its camera projection snapshots could not be captured.";
             }
 
             if (_selectedDepthSrv != 0 && _selectedMissingFrames >= 3)
@@ -730,6 +788,9 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 try { Marshal.Release(candidate); } catch { }
             }
         }
+        Array.Clear(_candidateViewProjections, 0, _candidateViewProjections.Length);
+        Array.Clear(_candidateRenderViewProjections, 0, _candidateRenderViewProjections.Length);
+        Array.Clear(_candidateControlViewProjections, 0, _candidateControlViewProjections.Length);
         Array.Clear(_candidateProjectionValid, 0, _candidateProjectionValid.Length);
         _candidateCount = 0;
     }
@@ -744,6 +805,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         _selectedSampleCount = 0;
         _selectedMissingFrames = 0;
         _selectedViewProjection = default;
+        _selectedRenderViewProjection = default;
+        _selectedControlViewProjection = default;
         _selectedProjectionValid = false;
         _selectedProjectionStatus = "No camera snapshot is associated with the selected depth resource.";
         if (selected != 0)

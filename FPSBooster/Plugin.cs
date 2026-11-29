@@ -22,11 +22,14 @@ public sealed class Plugin : IDalamudPlugin
     public FluidSimulationProbe FluidSimulation { get; }
     public CollisionProbe Collision { get; }
     public GroundedFluidProbe GroundedFluid { get; }
+    public Fluid3DProbe Fluid3D { get; }
     public PenumbraTextureSourceProbe PenumbraTextureSource { get; }
     public PenumbraAvfxReplacementProbe PenumbraAvfxReplacement { get; }
     public PerformanceProfiler PerformanceProfiler { get; }
     public NativeVfxProbe NativeVfx { get; }
     public VfxAssetCatalog VfxAssetCatalog { get; }
+    public RealDebuffsResearch Research { get; }
+    public LiquidLab Liquid { get; }
 
     private readonly ICommandManager _cmd;
     private readonly IChatGui _chat;
@@ -35,7 +38,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public Plugin(
         IDalamudPluginInterface pi, ICommandManager cmd, IChatGui chat,
-        IClientState cs, ICondition cond, IFramework fw, IObjectTable ot, IDataManager data, IGameInteropProvider interop, ISigScanner sigScanner, IPluginLog log)
+        IClientState cs, ICondition cond, IFramework fw, IObjectTable ot, IDataManager data, IGameInteropProvider interop, ISigScanner sigScanner, IPluginLog log, ITextureProvider textures)
     {
         PluginInterface = pi;
         _cmd = cmd;
@@ -53,6 +56,9 @@ public sealed class Plugin : IDalamudPlugin
         FluidSimulation = new FluidSimulationProbe(pi);
         Collision = new CollisionProbe(ot);
         GroundedFluid = new GroundedFluidProbe(FluidSimulation, ot, interop);
+        Fluid3D = new Fluid3DProbe(FluidSimulation, GroundedFluid.SceneDepth, ot);
+        Research = new RealDebuffsResearch(ot, fw, textures, interop, sigScanner, log, GroundedFluid.SceneDepth);
+        Liquid = new LiquidLab(ot, cs, data, Research, GroundedFluid.SceneDepth, FluidSimulation);
         PenumbraTextureSource = new PenumbraTextureSourceProbe(pi);
         PenumbraAvfxReplacement = new PenumbraAvfxReplacementProbe(pi, data, ot, fw, log);
         PerformanceProfiler = new PerformanceProfiler(fw, Culling, NativeTextureLifecycle);
@@ -71,6 +77,8 @@ public sealed class Plugin : IDalamudPlugin
         pi.UiBuilder.Draw += GroundedFluid.ProcessSceneDepthFrame;
         pi.UiBuilder.Draw += _ws.Draw;
         pi.UiBuilder.Draw += GroundedFluid.DrawOverlay;
+        pi.UiBuilder.Draw += Fluid3D.DrawOverlay;
+        pi.UiBuilder.Draw += Liquid.DrawOverlay;
         pi.UiBuilder.OpenConfigUi += OpenConfig;
         pi.UiBuilder.OpenMainUi += OpenConfig;
     }
@@ -80,17 +88,22 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw -= GroundedFluid.ProcessSceneDepthFrame;
         PluginInterface.UiBuilder.Draw -= _ws.Draw;
         PluginInterface.UiBuilder.Draw -= GroundedFluid.DrawOverlay;
+        PluginInterface.UiBuilder.Draw -= Fluid3D.DrawOverlay;
+        PluginInterface.UiBuilder.Draw -= Liquid.DrawOverlay;
         PluginInterface.UiBuilder.OpenConfigUi -= OpenConfig;
         PluginInterface.UiBuilder.OpenMainUi -= OpenConfig;
         _cmd.RemoveHandler(CommandName);
         _cfgWin.Shutdown();
         _ws.RemoveAllWindows();
+        Liquid.Dispose();
+        Research.Dispose();
         PerformanceProfiler.Dispose();
         VfxAssetCatalog.Dispose();
         NativeVfx.Dispose();
         PenumbraAvfxReplacement.Dispose();
         NativeTextureLifecycle.Dispose();
         NativeProgressiveTexturePreview.Dispose();
+        Fluid3D.Dispose();
         GroundedFluid.Dispose();
         FluidSimulation.Dispose();
         Collision.Dispose();

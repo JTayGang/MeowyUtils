@@ -83,7 +83,10 @@ public sealed unsafe class CollisionProbe : IDisposable
     private struct CameraMatrixSnapshot
     {
         public Matrix4x4 SceneViewProjection;
+        public Matrix4x4 RenderViewProjection;
+        public Matrix4x4 ControlViewProjection;
         public Matrix4x4 SceneViewMatrix;
+        public Matrix4x4 RenderViewMatrix;
         public Matrix4x4 RenderProjectionMatrix;
         public nint GameCameraAddress;
         public nint SceneCameraAddress;
@@ -501,6 +504,46 @@ public sealed unsafe class CollisionProbe : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Captures the stable Scene-camera matrix for screen placement plus independent matrix
+    /// candidates for device-depth encoding. Screen XY remains on Scene.View × Render.Projection;
+    /// depth can be tested against the low-level Render camera or the game's combined Control VP.
+    /// </summary>
+    public static bool TryCaptureDepthProjectionCandidates(
+        out Matrix4x4 screenViewProjection,
+        out Matrix4x4 sceneDepthViewProjection,
+        out Matrix4x4 renderDepthViewProjection,
+        out Matrix4x4 controlDepthViewProjection,
+        out string status)
+    {
+        screenViewProjection = default;
+        sceneDepthViewProjection = default;
+        renderDepthViewProjection = default;
+        controlDepthViewProjection = default;
+        if (!TryCaptureCameraMatrices(out var snapshot, out status))
+            return false;
+
+        screenViewProjection = snapshot.SceneViewProjection;
+        sceneDepthViewProjection = snapshot.SceneViewProjection;
+        renderDepthViewProjection = snapshot.RenderViewProjection;
+        controlDepthViewProjection = snapshot.ControlViewProjection;
+        return true;
+    }
+
+    /// <summary>Projects a world point and returns its device-depth value without requiring its XY to be on-screen.</summary>
+    public static bool TryProjectDeviceDepth(Vector3 world, Matrix4x4 viewProjection, out float depth, out float clipW)
+    {
+        depth = 0f;
+        clipW = 0f;
+        Vector4 clip = Vector4.Transform(new Vector4(world, 1f), viewProjection);
+        if (!float.IsFinite(clip.W) || clip.W <= 0.001f || !float.IsFinite(clip.Z))
+            return false;
+
+        clipW = clip.W;
+        depth = clip.Z / clip.W;
+        return float.IsFinite(depth);
+    }
+
     /// <summary>Returns the validated Scene.ViewMatrix × Render.ProjectionMatrix used by the Collision Lab overlay.</summary>
     public static bool TryCaptureWorldProjection(out Matrix4x4 viewProjection, out string status)
     {
@@ -511,9 +554,63 @@ public sealed unsafe class CollisionProbe : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Projects only screen XY. Device depth is intentionally ignored so the stable scene
+    /// camera can continue positioning the overlay even when its Z component differs from
+    /// the matrix used to encode the scene depth buffer.
+    /// </summary>
+    public static bool TryProjectWorldScreen(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPos,
+        Vector2 viewportSize, out Vector2 screen)
+    {
+        screen = default;
+        Vector4 clip = Vector4.Transform(new Vector4(world, 1f), viewProjection);
+        if (!float.IsFinite(clip.W) || clip.W <= 0.001f)
+            return false;
+
+        float inverseW = 1f / clip.W;
+        float ndcX = clip.X * inverseW;
+        float ndcY = clip.Y * inverseW;
+        if (!float.IsFinite(ndcX) || !float.IsFinite(ndcY)
+            || ndcX < -1.2f || ndcX > 1.2f || ndcY < -1.2f || ndcY > 1.2f)
+            return false;
+
+        screen = viewportPos + new Vector2(
+            (ndcX * 0.5f + 0.5f) * viewportSize.X,
+            (0.5f - ndcY * 0.5f) * viewportSize.Y);
+        return float.IsFinite(screen.X) && float.IsFinite(screen.Y);
+    }
+
     /// <summary>Projects a world point using the same clip convention and viewport mapping as Collision Lab.</summary>
     public static bool TryProjectWorldPoint(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPos, Vector2 viewportSize, out Vector2 screen)
         => TryProjectWorld(world, viewProjection, viewportPos, viewportSize, out screen);
+
+    /// <summary>Projects screen coordinates while allowing geometry to extend beyond viewport edges.
+    /// The caller's rasterizer clips the resulting triangles to the viewport, preserving the visible
+    /// part of partially off-screen cells instead of rejecting the entire cell.</summary>
+    public static bool TryProjectWorldScreenAllowOffscreen(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPos,
+        Vector2 viewportSize, out Vector2 screen)
+    {
+        screen = default;
+        Vector4 clip = Vector4.Transform(new Vector4(world, 1f), viewProjection);
+        if (!float.IsFinite(clip.W) || clip.W <= 0.001f)
+            return false;
+
+        float inverseW = 1f / clip.W;
+        float ndcX = clip.X * inverseW;
+        float ndcY = clip.Y * inverseW;
+        // Do not cull at the viewport boundary: BuildPatchMap clips the triangle's pixel
+        // bounds and still rasterizes its visible portion. This generous limit only rejects
+        // pathological projections near the camera plane that could overflow raster math.
+        const float maxNdcMagnitude = 16f;
+        if (!float.IsFinite(ndcX) || !float.IsFinite(ndcY)
+            || MathF.Abs(ndcX) > maxNdcMagnitude || MathF.Abs(ndcY) > maxNdcMagnitude)
+            return false;
+
+        screen = viewportPos + new Vector2(
+            (ndcX * 0.5f + 0.5f) * viewportSize.X,
+            (0.5f - ndcY * 0.5f) * viewportSize.Y);
+        return float.IsFinite(screen.X) && float.IsFinite(screen.Y);
+    }
 
     /// <summary>Projects a point using the validated scene-camera matrix and returns its 0..1 reversed-Z depth.</summary>
     public static bool TryProjectWorldPoint(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPos,
@@ -610,12 +707,15 @@ public sealed unsafe class CollisionProbe : IDisposable
             }
 
             snapshot.SceneViewMatrix = sceneCamera->ViewMatrix;
+            snapshot.RenderViewMatrix = renderCamera->ViewMatrix;
             snapshot.RenderProjectionMatrix = renderCamera->ProjectionMatrix;
             snapshot.SceneViewProjection = snapshot.SceneViewMatrix * snapshot.RenderProjectionMatrix;
+            snapshot.RenderViewProjection = snapshot.RenderViewMatrix * snapshot.RenderProjectionMatrix;
+            snapshot.ControlViewProjection = control->ViewProjectionMatrix;
             snapshot.GameCameraAddress = (nint)gameCamera;
             snapshot.SceneCameraAddress = (nint)sceneCamera;
             snapshot.RenderCameraAddress = (nint)renderCamera;
-            status = "Using validated Scene.ViewMatrix × Render.ProjectionMatrix.";
+            status = "Captured Scene.View × Render.Projection, Render.View × Render.Projection, and Control.ViewProjection candidates.";
             return true;
         }
         catch (Exception ex)

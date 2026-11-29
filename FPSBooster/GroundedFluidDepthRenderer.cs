@@ -97,12 +97,11 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
                 sceneDepth = max(sceneDepth, SceneDepth.Load(int3(min(depthPixel + int2(1, 1), depthMaximum), 0)));
             }
 
-            // Both values are in the exact same reversed-Z device-depth space:
-            // the liquid depth was projected with Scene.View × Render.Projection,
-            // and sceneDepth came from the matching single-sample scene DSV. In
-            // reversed-Z, a larger value is closer to the camera. Comparing the raw
-            // values preserves the hardware depth ordering at every camera distance;
-            // the tiny bias only absorbs quantization/raster-edge noise.
+            // Both values must be in the same reversed-Z device-depth space. The caller
+            // chooses one of the camera matrices captured at the selected DSV bind by
+            // default, and can compare live UI-stage candidates for diagnostics. A larger
+            // value is closer to the camera. The tiny bias only absorbs quantization and
+            // raster-edge noise; it must not compensate for a mismatched projection.
             bool hasSceneSurface = sceneDepth > 0.000001;
             float depthDelta = sceneDepth - patch.z;
             bool occluded = hasSceneSurface && depthDelta > options.x;
@@ -110,9 +109,11 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
             // Diagnostic modes intentionally bypass liquid alpha and depth rejection so
             // we can inspect the two device-depth values and their raw difference.
             int debugMode = (int)round(options.z);
-            if (debugMode == 1) // Projected liquid device depth.
+            float4 depthStats = Parameters.Load(int3(3, 0, 0));
+            if (debugMode == 1) // Auto-ranged projected liquid device depth.
             {
-                float gray = pow(saturate(patch.z), 0.35);
+                float range = depthStats.y - depthStats.x;
+                float gray = range < 0.0000001 ? 0.5 : saturate((patch.z - depthStats.x) / range);
                 return float4(gray, gray, gray, 0.95);
             }
             if (debugMode == 2) // Scene device depth sampled at the projected liquid pixel.
@@ -141,6 +142,11 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
                 float alpha = SampleFluidLinear(patch.xy).a;
                 return float4(alpha, alpha, alpha, 0.95);
             }
+            if (debugMode == 7) // Raw projected liquid device depth, gamma expanded.
+            {
+                float gray = pow(saturate(patch.z), 0.35);
+                return float4(gray, gray, gray, 0.95);
+            }
 
             if (occluded)
                 return float4(0.0, 0.0, 0.0, 0.0);
@@ -165,7 +171,11 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
     private ID3D11Texture2D? _parameterTexture;
     private ID3D11ShaderResourceView? _parameterSrv;
     private float[] _patchPixels = Array.Empty<float>();
-    private readonly float[] _parameters = new float[12];
+    private readonly float[] _parameters = new float[16];
+    private int _coveredPixels;
+    private float _minProjectedDepth;
+    private float _maxProjectedDepth;
+    private float _meanProjectedDepth;
     private nint _devicePointer;
     private uint _targetWidth;
     private uint _targetHeight;
@@ -187,6 +197,10 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
 
     public int DrawnCells => _drawnCells;
     public int RejectedCells => _rejectedCells;
+    public int CoveredPixels => _coveredPixels;
+    public float MinProjectedDepth => _minProjectedDepth;
+    public float MaxProjectedDepth => _maxProjectedDepth;
+    public float MeanProjectedDepth => _meanProjectedDepth;
     public string Status => _status;
 
     public unsafe bool Render(
@@ -261,11 +275,14 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
             _parameters[7] = depthHeight;
             _parameters[8] = Math.Clamp(depthBias, 0f, 0.00001f);
             _parameters[9] = Math.Clamp(opacity, 0f, 1f);
-            _parameters[10] = Math.Clamp(debugMode, 0, 6);
+            _parameters[10] = Math.Clamp(debugMode, 0, 7);
             _parameters[11] = depthSampleMode == 1 ? 1f : 0f;
+            _parameters[12] = _minProjectedDepth;
+            _parameters[13] = _maxProjectedDepth;
+            _parameters[14] = _meanProjectedDepth;
             fixed (float* parameterPointer = _parameters)
             {
-                immediate.UpdateSubresource(_parameterTexture!, 0, null, (IntPtr)parameterPointer, 48, 48);
+                immediate.UpdateSubresource(_parameterTexture!, 0u, null, (IntPtr)parameterPointer, 64u, 64u);
             }
 
             _deferredContext!.OMSetRenderTargets(_outputRtv!);
@@ -281,7 +298,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
 
             using ID3D11CommandList commandList = _deferredContext.FinishCommandList(false);
             immediate.ExecuteCommandList(commandList, true);
-            _status = $"Depth pass submitted · {_drawnCells} cells · {_targetWidth}×{_targetHeight} patch · scene {depthWidth}×{depthHeight} · mode {debugMode} · sample {(depthSampleMode == 1 ? "2x2 max" : "point")} · reversed-Z device-depth bias {depthBias:0.0000000}.";
+            _status = $"Depth pass submitted · {_drawnCells} cells · {_targetWidth}×{_targetHeight} patch · covered {_coveredPixels:N0}px · liquid Z min/max/mean {_minProjectedDepth:0.00000000E+00}/{_maxProjectedDepth:0.00000000E+00}/{_meanProjectedDepth:0.00000000E+00} · scene {depthWidth}×{depthHeight} · mode {debugMode} · sample {(depthSampleMode == 1 ? "2x2 max" : "point")} · reversed-Z bias {depthBias:0.0000000}.";
             return true;
         }
         catch (Exception ex)
@@ -315,7 +332,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
         _parameterTexture?.Dispose();
         _parameterTexture = null;
         _parameterTexture = device.CreateTexture2D(
-            Format.R32G32B32A32_Float, 3, 1, arraySize: 1, mipLevels: 1, initialData: null,
+            Format.R32G32B32A32_Float, 4, 1, arraySize: 1, mipLevels: 1, initialData: null,
             bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
         _parameterSrv = device.CreateShaderResourceView(_parameterTexture,
             new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D,
@@ -356,6 +373,10 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
     {
         rectMin = default;
         rectMax = default;
+        _coveredPixels = 0;
+        _minProjectedDepth = 0f;
+        _maxProjectedDepth = 0f;
+        _meanProjectedDepth = 0f;
         int side = subdivisions + 1;
         if (vertices.Length != side * side)
         {
@@ -383,6 +404,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
                 var c = vertices[i11];
                 var d = vertices[i01];
                 if (!a.Valid || !b.Valid || !c.Valid || !d.Valid
+                    || !a.DepthValid || !b.DepthValid || !c.DepthValid || !d.DepthValid
                     || (rejectLargeSteps && MaxY(a, b, c, d) - MinY(a, b, c, d) > maxCellHeightDelta))
                 {
                     _rejectedCells++;
@@ -434,6 +456,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
                 var c = vertices[i11];
                 var d = vertices[i01];
                 if (!a.Valid || !b.Valid || !c.Valid || !d.Valid
+                    || !a.DepthValid || !b.DepthValid || !c.DepthValid || !d.DepthValid
                     || (rejectLargeSteps && MaxY(a, b, c, d) - MinY(a, b, c, d) > maxCellHeightDelta))
                     continue;
 
@@ -443,6 +466,32 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
             }
         }
 
+        _coveredPixels = 0;
+        _minProjectedDepth = float.PositiveInfinity;
+        _maxProjectedDepth = float.NegativeInfinity;
+        double depthSum = 0d;
+        for (int pixel = 0; pixel < _patchPixels.Length; pixel += 4)
+        {
+            if (_patchPixels[pixel + 3] < 0.5f)
+                continue;
+            float depth = _patchPixels[pixel + 2];
+            if (!float.IsFinite(depth))
+                continue;
+            _coveredPixels++;
+            _minProjectedDepth = Math.Min(_minProjectedDepth, depth);
+            _maxProjectedDepth = Math.Max(_maxProjectedDepth, depth);
+            depthSum += depth;
+        }
+
+        if (_coveredPixels == 0)
+        {
+            _minProjectedDepth = 0f;
+            _maxProjectedDepth = 0f;
+            _meanProjectedDepth = 0f;
+            _status = "Projected mesh produced no covered pixels in the patch map.";
+            return false;
+        }
+        _meanProjectedDepth = (float)(depthSum / _coveredPixels);
         return _drawnCells > 0;
     }
 
@@ -614,6 +663,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
 internal struct ProjectedFluidVertex
 {
     public bool Valid;
+    public bool DepthValid;
     public Vector2 Screen;
     public Vector2 Uv;
     public float Depth;

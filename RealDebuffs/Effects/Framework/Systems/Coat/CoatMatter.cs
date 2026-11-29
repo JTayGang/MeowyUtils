@@ -50,7 +50,7 @@ public sealed class LiquidMatter : CoatMatter
 
     internal override void Seed(Coat c)
     {
-        for (int i = 0, n = c.N * c.V; i < n; i++) c.M[i] = c.A[i] * c.Px * _liq.Phys.Hold * (0.8f + 0.5f * c.Patch[i]);
+        for (int i = 0, n = c.N * c.V; i < n; i++) c.M[i] = c.A[i] * c.Px * _liq.Phys.Hold * (0.8f + 0.5f * c.Patch[i]) * (c.HasSource ? Smooth(c.Source[i]) : 1f);  // with a supply map the film starts where liquid wells up, and weak cells start nearly bare
     }
 
     internal override void Tick(Coat c, float h)

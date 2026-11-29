@@ -38,6 +38,8 @@ public sealed class Coat
     internal bool HasPool;  // some cell of this frame's chart has one; if none does, levelling is exactly what it always was
     internal float[] Slick = [];  // per cell, how badly the host holds arriving liquid (see CoatSurfaceSample)
     internal bool HasSlick;  // some cell has some; if none does, supply is exactly what it always was
+    internal float[] Source = [];  // per cell, where liquid wells up (see CoatSurfaceSample), scaled so the chart's total supply is what an even spread gives
+    internal bool HasSource;  // the host gave this chart a supply map: cells it leaves out get none; without one supply is exactly what it always was
     internal readonly float[] VStep = new float[12];  // width of each sector, px
     internal Vector2 TipP, TipT, HeadP, HeadT;  // both ends of a strand: either can be the low one
     internal int Salt => unchecked(Seed + ChartId * 40503);  // the stroke's seed, told apart per chart so every link doesn't repeat the same stamp (a strand is chart 0: unchanged)
@@ -90,7 +92,7 @@ public sealed class Coat
         M = new float[n]; Heat = new float[n]; Char = new float[n]; Patch = new float[n]; R = new float[n]; Face = new float[n]; A = new float[n]; Dc = new float[n];
         P = new Vector2[n]; T = new Vector2[n]; Nm = new Vector2[n]; Sd = new Vector2[n]; Anch = new Vector2[n];
         Ctr = new Vector3[n];
-        Vis = new bool[n]; Holds = new bool[n]; Pool = new float[n]; Slick = new float[n]; PendAt = new sbyte[n]; Array.Fill(PendAt, (sbyte)-1);
+        Vis = new bool[n]; Holds = new bool[n]; Pool = new float[n]; Slick = new float[n]; Source = new float[n]; PendAt = new sbyte[n]; Array.Fill(PendAt, (sbyte)-1);
         _v = new float[n]; _w = new float[n]; _dm = new double[n]; Rem = new float[n];
     }
 
@@ -121,6 +123,15 @@ public sealed class Coat
             }
         HasPool = pooled;
         HasSlick = slick;
+        HasSource = ch.Sourced;
+        if (HasSource)
+        {
+            double have = 0, area = 0;
+            for (int c = 0, cells = Live * v; c < cells; c++) { have += (double)ch.S[c].Source * A[c]; area += A[c]; }
+            float k = have > 0 ? (float)(area / have) : 0f;
+            for (int c = 0, cells = Live * v; c < cells; c++) Source[c] = ch.S[c].Source * k;
+            Array.Clear(Source, Live * v, (n - Live) * v);  // rows not laid yet seed and take nothing
+        }
         Vector2 lo = new(float.MaxValue), hi = new(float.MinValue); float rr = 0f;
         for (int c = 0, cells = Live * v; c < cells; c++) { lo = Vector2.Min(lo, P[c]); hi = Vector2.Max(hi, P[c]); rr = Max(rr, R[c]); }
         BoundsMin = lo; BoundsMax = hi; BoundsR = rr;
@@ -328,7 +339,7 @@ public sealed class Coat
                 float perCell = mt.Supply * Opt.Supply * px * A[i] * 0.01f * h * Bright * SupplyScale;
                 float room = 1f - Saturate((M[i] / A[i] - capTh * 0.7f) / (capTh * 0.3f));
                 float face = mt.Settles ? Saturate(Face[i] * 1.5f) : 1f;
-                float add = Vis[i] && Holds[i] ? perCell * Patch[i] * room * face * (HasSlick ? 1f - Slick[i] : 1f) : 0f, was = M[i];
+                float add = Vis[i] && Holds[i] ? perCell * Patch[i] * room * face * (HasSlick ? 1f - Slick[i] : 1f) * (HasSource ? Source[i] : 1f) : 0f, was = M[i];
                 M[i] += add;
                 double got = (double)M[i] - was;  // book what the float cell took, not what was offered: the ledger then never drifts
                 In += got; Set.Entered += got;

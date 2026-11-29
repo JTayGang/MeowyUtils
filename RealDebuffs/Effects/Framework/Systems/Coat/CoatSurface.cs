@@ -10,6 +10,7 @@ public struct CoatSurfaceSample
     public bool Visible, Holds;  // on screen; the host can hold matter here
     public float Slick;  // 0..1, 0 if the host has none: how badly this surface holds liquid arriving on it (1 = none sticks). Supply here is scaled by 1 - Slick, so the substrate stays bare where it is high.
     public float Pool;  // -1..1, 0 if the host has none: +1 a groove (concave), -1 a ridge (convex); liquid settles thicker where it is higher, by the matter's PoolDepth in hold thicknesses per unit
+    public float Source;  // >= 0, read only on a chart whose Sourced is set: how strongly liquid wells up here against the rest of the chart (0 = none arrives); only the ratios matter, the coat keeps the chart's total supply what an even spread gives
 }
 
 public enum CoatEdge : byte { UStart, UEnd, VStart, VEnd }  // a chart's four sides: the first and last row, the first and last sector
@@ -24,6 +25,7 @@ public sealed class CoatChart
     public bool SeamU, SeamV;  // a ring along U (closed strand); around V (a tube)
     public float Ds;  // mean row length along U
     public float SupplyScale = 1f;  // share of a strand's per-length supply this surface takes, when it covers a stretch of strand twice or only partly
+    public bool Sourced;  // the host gives a supply map: each sample's Source says where liquid wells up, and cells with none get none (a cast starts bare, not as a uniform layer)
     public float[] UPos = [], UStep = [];  // per row: arc position and length of the row's cell, px
     public float[] VAngle = [], VStep = [];  // per sector: angle across the host, width of the sector, px
     public CoatSurfaceSample[] S = [];  // UCells * VSectors, row-major: [u * VSectors + v]
@@ -42,7 +44,7 @@ public sealed class CoatChart
 
     internal void Begin(int id, int u, int v)
     {
-        ChartId = id; UCells = u; VSectors = v; Live = u; SeamU = SeamV = false; SupplyScale = 1f; ContactCount = 0;
+        ChartId = id; UCells = u; VSectors = v; Live = u; SeamU = SeamV = Sourced = false; SupplyScale = 1f; ContactCount = 0;
         if (UPos.Length < u) { UPos = new float[u]; UStep = new float[u]; }
         if (VAngle.Length < v) { VAngle = new float[v]; VStep = new float[v]; }
         if (S.Length < u * v) S = new CoatSurfaceSample[u * v];

@@ -12,6 +12,8 @@ public sealed class SceneRenderer
 
     public void Render(ImDrawListPtr dl, EffectScene scene, Vector2 screenSize, float time, float globalAlpha)
     {
+        StudioLighting.Tick(time);
+        EnvironmentLighting.Refresh(time);
         var ctx = new MaterialContext(time, PixelScale(screenSize), globalAlpha, (int)screenSize.X, (int)screenSize.Y);
         MeshDraw.AbortBatch();
 
@@ -138,7 +140,8 @@ public sealed class SceneRenderer
             finally { PopColorOverride(); }
 
             for (int c = 0; c < cc; c++)
-                if (_coatHost[c] == i && c != layered) { FrameProbe.Owner(scene.Coats[c].Owner); DrawCoat(dl, scene.Coats[c], in ctx); }
+                if (_coatHost[c] == i && c != layered && !(layered >= 0 && ((ICoatLayeredHost)stroke!).Carries(scene.Coats[c].Coat, scene.Coats[layered].Coat)))
+                { FrameProbe.Owner(scene.Coats[c].Owner); DrawCoat(dl, scene.Coats[c], in ctx); }
 
             if (!anyHosted) continue;
             for (int j = 0; j < pc; j++)

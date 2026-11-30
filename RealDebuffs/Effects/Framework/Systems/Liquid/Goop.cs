@@ -307,8 +307,8 @@ internal static class GoopDraw
 
     // glint: the hard specular core a per-vertex lookup cannot hold
 
-    static readonly Vector2 KeyHalfXY = HalfXY(StudioLighting.Key);
-    static readonly Vector2 FillHalfXY = HalfXY(StudioLighting.Fill);
+    static Vector2 KeyHalfXY => HalfXY(StudioLighting.Key);
+    static Vector2 FillHalfXY => HalfXY(StudioLighting.Fill);
 
     /// Screen-plane half vector between a light and the viewer: where that light's highlight sits on a ball.
     static Vector2 HalfXY(Vector3 light)

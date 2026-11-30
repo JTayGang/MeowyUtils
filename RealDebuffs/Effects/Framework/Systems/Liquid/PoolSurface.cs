@@ -1,6 +1,7 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// A pool surface held as standing-wave modes: gravity-wave dispersion, damping that grows with k^2, reflecting walls, fixed volume.
+/// A pool surface held as standing-wave modes: gravity-wave dispersion, damping that grows with k^2,
+/// reflecting screen walls (zero slope at either end), and fixed volume.
 internal sealed class PoolSurface
 {
     const float RootTau = 2.5066283f;  // sqrt(2 pi)

@@ -107,7 +107,7 @@ public sealed class ParticlePuff : IParticleMaterial
         }
     }
 
-    // The billow: a polar mesh whose every vertex is shaded from a warped noise field, lit from the screen's middle.
+    // The billow: a polar mesh whose warped-noise folds are lit by the shared environment key.
     const int BillowRings = 7, BillowSegs = 28;
     static readonly MeshBuilder Mb = new();
     static readonly (float C, float S)[] Dir = BuildDirs();
@@ -131,13 +131,12 @@ public sealed class ParticlePuff : IParticleMaterial
         float ox = HashRange(p.Seed + 14, 0f, 200f) + time * 0.035f, oy = HashRange(p.Seed + 15, 0f, 200f);
         float freq = HashRange(p.Seed + 16, 0.95f, 1.45f);
 
-        // Light arrives from the middle of the screen: its direction in the billow's own frame, then in the noise's.
-        Vector2 toLight = new(ctx.ScreenW * 0.5f - c.X, ctx.ScreenH * 0.5f - c.Y);
-        float tl = toLight.Length();
-        toLight = tl > 1f ? toLight / tl : new Vector2(0f, -1f);
-
-        // A billow right at the light is lit all round, not from one side.
-        float side = Saturate(tl / (radius * 1.2f));
+        // The world key is already in camera/view space, matching the other screen-space materials.
+        // A near-camera light has little screen-plane direction, so its folds are lit more evenly.
+        Vector2 toLight = new(StudioLighting.Key.X, StudioLighting.Key.Y);
+        float projected = toLight.Length();
+        float side = Saturate(projected * 1.35f);
+        toLight = projected > 1e-3f ? toLight / projected : new Vector2(0f, -1f);
         float lux = (toLight.X * cosR + toLight.Y * sinR), luy = (-toLight.X * sinR + toLight.Y * cosR) / squash;
         float ll = Sqrt(lux * lux + luy * luy);
         lux /= ll; luy /= ll;

@@ -1,18 +1,142 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// The shared lighting rig: warm key (upper left/front), cold fill (lower right), cold rim; sets shadow direction.
+/// Immutable lighting snapshot used when baking a material's view-space shading table.
+public readonly record struct StudioLightRig(
+    Vector3 Key, Vector3 Fill, Vector3 Rim,
+    Vector3 KeyColor, Vector3 FillColor, Vector3 RimColor,
+    Vector2 ShadowDirection, float ShadowStrength = 1f);
+
+/// Shared environment light. Native changes become targets; the displayed rig eases toward them.
 public static class StudioLighting
 {
-    public static readonly Vector3 Key  = Vector3.Normalize(new(-0.52f, -0.70f, 0.50f));
-    public static readonly Vector3 Fill = Vector3.Normalize(new( 0.70f,  0.45f, 0.55f));
-    public static readonly Vector3 Rim  = Vector3.Normalize(new( 0.80f, -0.30f, -0.52f));
+    const float TransitionSeconds = 0.20f;
 
-    public static readonly Vector3 KeyColor  = new(1.00f, 0.90f, 0.76f);
-    public static readonly Vector3 FillColor = new(0.34f, 0.40f, 0.52f);
-    public static readonly Vector3 RimColor  = new(0.62f, 0.78f, 1.00f);
+    static readonly StudioLightRig Fallback = new(
+        Vector3.Normalize(new(-0.52f, -0.70f, 0.50f)),
+        Vector3.Normalize(new( 0.70f,  0.45f, 0.55f)),
+        Vector3.Normalize(new( 0.80f, -0.30f, -0.52f)),
+        new(1.00f, 0.90f, 0.76f), new(0.34f, 0.40f, 0.52f), new(0.62f, 0.78f, 1.00f),
+        Vector2.Normalize(new(0.52f, 0.70f)), 1f);
 
-    /// Screen-space unit vector pointing the way shadows fall (directly away from the key light).
-    public static readonly Vector2 ShadowDirection = Vector2.Normalize(new(-Key.X, -Key.Y));
+    static StudioLightRig _from = Fallback, _target = Fallback;
+    static readonly List<Action<float, StudioLightRig>> Rebakers = new(24);
+    static float _transition = 1f, _transitionStart, _lastTime;
+    static int _version;
+
+    public static StudioLightRig Default => Fallback;
+    public static StudioLightRig Target => _target;
+    public static StudioLightRig Current => Interpolate(_from, _target, _transition);
+    public static float Transition => _transition;
+    public static int Version => _version;
+    public static Vector3 Key => Current.Key;
+    public static Vector3 Fill => Current.Fill;
+    public static Vector3 Rim => Current.Rim;
+    public static Vector3 KeyColor => Current.KeyColor;
+    public static Vector3 FillColor => Current.FillColor;
+    public static Vector3 RimColor => Current.RimColor;
+    public static Vector2 ShadowDirection => Current.ShadowDirection;
+    public static float ShadowStrength => Current.ShadowStrength;
+
+    /// Advance the visual blend once per rendered frame. Lookup tables are cross-faded at sample time,
+    /// while dynamic screen-space shading reads the same interpolated rig.
+    internal static void Tick(float time)
+    {
+        if (!float.IsFinite(time)) return;
+        _lastTime = time;
+        if (_transition >= 1f) return;
+
+        float t = Math.Clamp((time - _transitionStart) / TransitionSeconds, 0f, 1f);
+        float eased = t * t * (3f - 2f * t);
+        if (MathF.Abs(eased - _transition) > 0.0005f)
+        {
+            _transition = eased;
+            _version++;
+        }
+        if (t >= 1f) _transition = 1f;
+    }
+
+    /// Begin a smooth transition to a new environment snapshot. If a previous transition is still
+    /// running, its currently displayed value becomes the new starting point (no discontinuity).
+    internal static void Apply(in StudioLightRig rig, float time)
+    {
+        if (_target == rig) return;
+        float previousTransition = _transition;
+        _from = Current;
+        _target = rig;
+        _transition = 0f;
+        _transitionStart = float.IsFinite(time) ? time : _lastTime;
+        _lastTime = _transitionStart;
+        _version++;
+
+        for (int i = 0; i < Rebakers.Count; i++)
+            Rebakers[i](previousTransition, rig);
+    }
+
+    /// Material lookup tables are long-lived; register once and rebuild only on a lighting change.
+    internal static void Register(Action<float, StudioLightRig> rebake)
+    {
+        Rebakers.Add(rebake);
+        // A newly-created material should appear with the current visual light, not fade in from black.
+        rebake(1f, Current);
+    }
+
+    /// Directional shadow projection is derived from the real environmental light, not the blended
+    /// studio key. As the light points into/out of the camera, projected cast shadows fade smoothly.
+    internal static void ComputeProjectedShadow(
+        Vector3 viewLight, Vector2 fallbackDirection, float fallbackStrength, float daylight,
+        out Vector2 direction, out float strength)
+    {
+        Vector2 projected = new(-viewLight.X, -viewLight.Y);
+        float projectedLength = projected.Length();
+        float alignment = SmoothStep(0.025f, 0.30f, projectedLength);
+        Vector2 physicalDirection = projectedLength > 1e-5f
+            ? projected / projectedLength
+            : fallbackDirection;
+
+        float day = Math.Clamp(daylight, 0f, 1f);
+        Vector2 blended = Vector2.Lerp(fallbackDirection * fallbackStrength, physicalDirection * alignment, day);
+        float blendedLength = blended.Length();
+        direction = blendedLength > 1e-5f ? blended / blendedLength : fallbackDirection;
+        strength = Math.Clamp(blendedLength, 0f, 1f);
+    }
+
+    internal static StudioLightRig Interpolate(in StudioLightRig a, in StudioLightRig b, float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        Vector3 key = LerpDirection(a.Key, b.Key, t);
+        Vector3 fill = LerpDirection(a.Fill, b.Fill, t);
+        Vector3 rim = LerpDirection(a.Rim, b.Rim, t);
+
+        // Blend weighted directions, not unit vectors alone. Opposing directions naturally fade
+        // through zero strength instead of snapping through a 180-degree shadow reversal.
+        Vector2 shadowVector = Vector2.Lerp(
+            a.ShadowDirection * a.ShadowStrength,
+            b.ShadowDirection * b.ShadowStrength, t);
+        float shadowStrength = Math.Clamp(shadowVector.Length(), 0f, 1f);
+        Vector2 shadowDirection = shadowStrength > 1e-5f
+            ? shadowVector / shadowStrength
+            : (t < 0.5f ? a.ShadowDirection : b.ShadowDirection);
+
+        return new StudioLightRig(key, fill, rim,
+            Vector3.Lerp(a.KeyColor, b.KeyColor, t),
+            Vector3.Lerp(a.FillColor, b.FillColor, t),
+            Vector3.Lerp(a.RimColor, b.RimColor, t),
+            shadowDirection, shadowStrength);
+    }
+
+    static Vector3 LerpDirection(Vector3 a, Vector3 b, float t)
+    {
+        Vector3 v = Vector3.Lerp(a, b, t);
+        float length = v.LengthSquared();
+        if (!float.IsFinite(length) || length < 1e-6f) return t < 0.5f ? a : b;
+        return v / MathF.Sqrt(length);
+    }
+
+    static float SmoothStep(float edge0, float edge1, float value)
+    {
+        float t = Math.Clamp((value - edge0) / (edge1 - edge0), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
 }
 
 /// How a surface answers light. Authored in linear space; the matcap converts to display space.
@@ -87,13 +211,47 @@ public static class SurfacePresets
         Wrap: 0.55f, Scatter: new(0.150f, 0.075f, 0.022f));
 }
 
-/// A "material capture": lit colour by facing direction baked to a small table
+/// A "material capture": lit colour by facing direction baked to a small table.
+/// Two tables are retained so lighting changes can cross-fade without rebaking every frame.
 public sealed class Matcap
 {
     const int N = 48;
-    readonly Vector4[] _rgb = new Vector4[N * N];  // w unused: one 16-byte load per texel
+    readonly Vector4[] _fromRgb = new Vector4[N * N];
+    readonly Vector4[] _rgb = new Vector4[N * N];
+    readonly SurfaceSpec _spec;
+    bool _ready;
 
     public Matcap(in SurfaceSpec spec)
+    {
+        _spec = spec;
+        StudioLighting.Register(RebuildCurrent);
+    }
+
+    void RebuildCurrent(float previousTransition, StudioLightRig target)
+    {
+        if (_ready)
+        {
+            for (int i = 0; i < _rgb.Length; i++)
+                _fromRgb[i] = Vector4.Lerp(_fromRgb[i], _rgb[i], previousTransition);
+        }
+
+        RebuildTable(_rgb, in _spec, in target);
+        if (!_ready)
+        {
+            Array.Copy(_rgb, _fromRgb, _rgb.Length);
+            _ready = true;
+        }
+    }
+
+    /// Re-bakes this small lookup for an explicit rig and makes it immediately current.
+    public void Rebuild(in SurfaceSpec spec, in StudioLightRig lights)
+    {
+        RebuildTable(_rgb, in spec, in lights);
+        Array.Copy(_rgb, _fromRgb, _rgb.Length);
+        _ready = true;
+    }
+
+    static void RebuildTable(Vector4[] table, in SurfaceSpec spec, in StudioLightRig lights)
     {
         for (int y = 0; y < N; y++)
         for (int x = 0; x < N; x++)
@@ -103,100 +261,105 @@ public sealed class Matcap
             float r2 = nx * nx + ny * ny;
             if (r2 > 1f) { float k = 1f / Sqrt(r2); nx *= k; ny *= k; r2 = 1f; }
             var n = new Vector3(nx, ny, Sqrt(Max(0f, 1f - r2)));
-
-            Vector3 c = Shade(n, in spec);
-            _rgb[y * N + x] = new(c, 0f);
+            Vector3 c = Shade(n, in spec, in lights);
+            table[y * N + x] = new(c, 0f);
         }
     }
 
     /// Display-space colour for a unit view-space normal (only X and Y are needed; Z is implied).
     public Vector3 Sample(float nx, float ny)
     {
-        float fx = (nx * 0.5f + 0.5f) * (N - 1);
-        float fy = (ny * 0.5f + 0.5f) * (N - 1);
-        fx = Math.Clamp(fx, 0f, N - 1.001f);
-        fy = Math.Clamp(fy, 0f, N - 1.001f);
-
-        int x0 = (int)fx, y0 = (int)fy;
+        float fx = Math.Clamp((nx * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        float fy = Math.Clamp((ny * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        int x0 = (int)fx, y0 = (int)fy, i = y0 * N + x0;
         float tx = fx - x0, ty = fy - y0;
-        int i00 = y0 * N + x0;
-
-        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
-        Vector4 c = _rgb[i00] * w00 + _rgb[i00 + 1] * w10 + _rgb[i00 + N] * w01 + _rgb[i00 + N + 1] * w11;
+        float blend = StudioLighting.Transition;
+        Vector4 c = SampleBlended(_fromRgb, _rgb, i, tx, ty, blend);
         return new(c.X, c.Y, c.Z);
     }
 
-    /// Samples two matcaps at the same normal.
+    /// Samples two matcaps at the same normal, sharing coordinate setup and blend progress.
     public static void SamplePair(Matcap a, Matcap b, float nx, float ny, out Vector3 ca, out Vector3 cb)
     {
-        float fx = (nx * 0.5f + 0.5f) * (N - 1);
-        float fy = (ny * 0.5f + 0.5f) * (N - 1);
-        fx = Math.Clamp(fx, 0f, N - 1.001f);
-        fy = Math.Clamp(fy, 0f, N - 1.001f);
-
-        int x0 = (int)fx, y0 = (int)fy;
-        float tx = fx - x0, ty = fy - y0;
-        int i00 = y0 * N + x0;
-
-        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
-        Vector4[] ra = a._rgb, rb = b._rgb;
-        Vector4 c = ra[i00] * w00 + ra[i00 + 1] * w10 + ra[i00 + N] * w01 + ra[i00 + N + 1] * w11;
+        float fx = Math.Clamp((nx * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        float fy = Math.Clamp((ny * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        int x0 = (int)fx, y0 = (int)fy, i = y0 * N + x0;
+        float tx = fx - x0, ty = fy - y0, blend = StudioLighting.Transition;
+        Vector4 c = SampleBlended(a._fromRgb, a._rgb, i, tx, ty, blend);
         ca = new(c.X, c.Y, c.Z);
-        c = rb[i00] * w00 + rb[i00 + 1] * w10 + rb[i00 + N] * w01 + rb[i00 + N + 1] * w11;
+        c = SampleBlended(b._fromRgb, b._rgb, i, tx, ty, blend);
         cb = new(c.X, c.Y, c.Z);
     }
 
-    static Vector3 Shade(Vector3 n, in SurfaceSpec s)
+    static Vector4 SampleBlended(Vector4[] from, Vector4[] to, int i, float tx, float ty, float blend)
+    {
+        if (blend <= 0f) return Bilinear(from, i, tx, ty);
+        if (blend >= 1f) return Bilinear(to, i, tx, ty);
+        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
+        Vector4 c00 = Vector4.Lerp(from[i], to[i], blend);
+        Vector4 c10 = Vector4.Lerp(from[i + 1], to[i + 1], blend);
+        Vector4 c01 = Vector4.Lerp(from[i + N], to[i + N], blend);
+        Vector4 c11 = Vector4.Lerp(from[i + N + 1], to[i + N + 1], blend);
+        return c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+    }
+
+    static Vector4 Bilinear(Vector4[] table, int i, float tx, float ty)
+    {
+        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
+        return table[i] * w00 + table[i + 1] * w10 + table[i + N] * w01 + table[i + N + 1] * w11;
+    }
+
+    static Vector3 Shade(Vector3 n, in SurfaceSpec s, in StudioLightRig lights)
     {
         Vector3 v = Vector3.UnitZ;
 
-        float ndlKey  = Max(0f, Vector3.Dot(n, StudioLighting.Key));
-        float ndlFill = Max(0f, Vector3.Dot(n, StudioLighting.Fill));
-        float ndlRim  = Max(0f, Vector3.Dot(n, StudioLighting.Rim));
+        float ndlKey  = Max(0f, Vector3.Dot(n, lights.Key));
+        float ndlFill = Max(0f, Vector3.Dot(n, lights.Fill));
+        float ndlRim  = Max(0f, Vector3.Dot(n, lights.Rim));
 
         // diffuse: wrapped lighting spills past the terminator; specular keeps the unwrapped dots.
         float dKey = ndlKey, dFill = ndlFill;
         if (s.Wrap > 0f)
         {
             float inv = 1f / (1f + s.Wrap);
-            dKey  = Max(0f, (Vector3.Dot(n, StudioLighting.Key)  + s.Wrap) * inv);
-            dFill = Max(0f, (Vector3.Dot(n, StudioLighting.Fill) + s.Wrap) * inv);
+            dKey  = Max(0f, (Vector3.Dot(n, lights.Key)  + s.Wrap) * inv);
+            dFill = Max(0f, (Vector3.Dot(n, lights.Fill) + s.Wrap) * inv);
         }
-        Vector3 irradiance = StudioLighting.KeyColor * (1.30f * dKey)
-                           + StudioLighting.FillColor * (0.22f * dFill)
+        Vector3 irradiance = lights.KeyColor * (1.30f * dKey)
+                           + lights.FillColor * (0.22f * dFill)
                            + new Vector3(s.Ambient);
         Vector3 diffuse = s.Albedo * irradiance * (1f - s.Metalness);
 
         // Subsurface bleed: a glow peaking where the key light just stops reaching, strongest toward the silhouette.
         if (s.Scatter != Vector3.Zero)
         {
-            float terminator = Exp(-Pow(Vector3.Dot(n, StudioLighting.Key) / 0.42f, 2f));
+            float terminator = Exp(-Pow(Vector3.Dot(n, lights.Key) / 0.42f, 2f));
             diffuse += s.Scatter * (terminator * (0.35f + 0.65f * (1f - n.Z)) * (1f - s.Metalness));
         }
 
         // key highlight: tight lobe plus a broad sheen, Fresnel-weighted
-        Vector3 h = Vector3.Normalize(StudioLighting.Key + v);
+        Vector3 h = Vector3.Normalize(lights.Key + v);
         float nh = Max(0f, Vector3.Dot(n, h));
         float vh = Max(0f, Vector3.Dot(v, h));
         float pTight = 12f + 520f * (1f - s.Roughness) * (1f - s.Roughness);
         float lobe = Pow(nh, pTight) * 1.7f + Pow(nh, Max(3f, pTight * 0.11f)) * 0.16f;
         float fres = Pow(1f - vh, 5f);
         Vector3 fSchlick = s.F0 + (Vector3.One - s.F0) * fres;
-        Vector3 spec = fSchlick * StudioLighting.KeyColor * (lobe * ndlKey);
+        Vector3 spec = fSchlick * lights.KeyColor * (lobe * ndlKey);
 
         // environment reflection
         Vector3 r = 2f * n.Z * n - v;  // view vector reflected about n
         // Rough metal reflects a blurred surround: blend the sharp environment toward its own average.
         float blur = s.Roughness * s.Roughness * 1.6f;
         blur = blur > 0.85f ? 0.85f : blur;
-        Vector3 reflected = Vector3.Lerp(Environment(r), EnvAverage, blur) * s.EnvStrength;
+        Vector3 reflected = Vector3.Lerp(Environment(r, in lights), EnvAverage, blur) * s.EnvStrength;
         float grazing = Pow(1f - n.Z, 3f);  // reflections strengthen toward the silhouette
         Vector3 envF = s.F0 + (Vector3.One - s.F0) * (grazing * 0.55f);
         Vector3 refl = reflected * envF * (0.55f + 0.45f * s.Metalness);
 
         // cold rim from behind: only where the surface turns away from the viewer
         float rim = Pow(1f - n.Z, 2.4f) * ndlRim;
-        Vector3 rimLight = StudioLighting.RimColor * (0.30f * rim) * (0.25f + 0.75f * s.Metalness);
+        Vector3 rimLight = lights.RimColor * (0.30f * rim) * (0.25f + 0.75f * s.Metalness);
 
         Vector3 lin = diffuse + spec + refl + rimLight;
         return ToDisplay(lin);
@@ -205,7 +368,9 @@ public sealed class Matcap
     internal static readonly Vector3 EnvAverage = new(0.050f, 0.055f, 0.068f);
 
     /// A mostly dark surround (black ground, cool sky, cold backlight) so iron reads as mirror-like.
-    internal static Vector3 Environment(Vector3 r)
+    internal static Vector3 Environment(Vector3 r) => Environment(r, StudioLighting.Current);
+
+    internal static Vector3 Environment(Vector3 r, in StudioLightRig lights)
     {
         float up = -r.Y;  // screen up is -Y
         float sky = Smooth(-0.35f, 0.85f, up);
@@ -217,11 +382,11 @@ public sealed class Matcap
         float band = Exp(-Pow((up + 0.02f) / 0.20f, 2f));
         env += new Vector3(0.38f, 0.25f, 0.15f) * (band * 0.30f * Smooth(-0.6f, 0.4f, r.Z));
 
-        float back = Max(0f, Vector3.Dot(r, StudioLighting.Rim));
-        env += StudioLighting.RimColor * (Pow(back, 7f) * 0.85f);
+        float back = Max(0f, Vector3.Dot(r, lights.Rim));
+        env += lights.RimColor * (Pow(back, 7f) * 0.85f);
 
-        float key = Max(0f, Vector3.Dot(r, StudioLighting.Key));
-        env += StudioLighting.KeyColor * (Pow(key, 12f) * 0.55f);  // softbox glow in the reflection
+        float key = Max(0f, Vector3.Dot(r, lights.Key));
+        env += lights.KeyColor * (Pow(key, 12f) * 0.55f);  // softbox glow in the reflection
         return env;
     }
 
@@ -251,7 +416,7 @@ internal static class StrandShading
     public static void DrawShadow(ImDrawListPtr dl, StrandPath path, float scale, float depth, float alpha,
                                   in MaterialContext ctx, bool closed, float visibleLen)
     {
-        float a = alpha * 0.40f * (1f - 0.45f * depth);
+        float a = alpha * 0.40f * (1f - 0.45f * depth) * StudioLighting.ShadowStrength;
         if (a <= 0.004f) return;
 
         float total = path.Length;
@@ -259,7 +424,7 @@ internal static class StrandShading
         float s0 = closed ? 0f : (full ? -scale * 0.5f : 0f);
         float s1 = closed ? total : (full ? total + scale * 0.5f : visibleLen);
         int rows = Math.Clamp((int)((s1 - s0) / (scale * 0.5f)), 3, 40);
-        float reach = scale * 0.60f * (1f - 0.55f * depth);
+        float reach = scale * 0.60f * (1f - 0.55f * depth) * StudioLighting.ShadowStrength;
         Vector2 offset = StudioLighting.ShadowDirection * reach;
         float hw = scale * 0.34f;
         float soft = hw * (0.9f + 1.1f * depth);

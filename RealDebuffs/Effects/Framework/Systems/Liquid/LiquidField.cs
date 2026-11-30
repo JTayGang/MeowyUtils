@@ -301,6 +301,7 @@ public sealed class LiquidField : IRegionState
     const int MaxDrops = 360, MaxBubbles = 64, MaxHits = 48, MaxRebounds = 12, MaxBeads = 44, MaxTrails = 56, TrailPoints = 26, MaxCrowns = 14;
     const float MaxStep = 0.05f;
     const float PoolEddy = 28f, PoolDrag = 0.22f;  // eddy viscosity px^2/s, and the share of a liquid's Damping that drags long swells
+    const float PoolRiseTime = 0.34f, PoolFallTime = 0.50f;  // seconds for the visible waterline to follow stored-volume changes
 
     public Vector2 Size { get; private set; }
     public float Px { get; private set; }
@@ -308,22 +309,23 @@ public sealed class LiquidField : IRegionState
     public Liquid Liquid { get; private set; } = Liquid.Water;
     public Vector4? Color;
 
-    public float Level;  // rest depth of the pool, px
+    public float Level;  // visible rest depth, px; follows the conserved reservoir depth with a smooth response
 
-    // ---- the pool as a store of liquid: it rises with the water that actually lands, spreads out, and drains
-    internal bool Reservoir;  // Level is the mean depth of the stored water (otherwise the owner sets it)
+    // ---- the pool as a store of liquid: column data owns mass; Level eases toward its hydrostatic mean
+    internal bool Reservoir;  // Level follows the mean stored depth with a finite hydraulic response (otherwise the owner sets it)
     internal float PoolDepthRef, PoolFluxRef;  // the depth the drain holds at an inflow of PoolFluxRef (px, px²/s)
     internal float Leaving;  // 0..1: the cast is ending, so it drains faster
     internal double Landed, Drained, FromStreams;  // everything that arrived, everything that left, and the part that came as streams (px²)
     internal double Stored { get { double t = 0; for (int i = 0; i < PoolCols; i++) t += _vol[i]; return t; } }
-    internal float DeepestRel { get { float lo = float.MaxValue, hi = 0; for (int i = 0; i < PoolCols; i++) { lo = Min(lo, _vol[i]); hi = Max(hi, _vol[i]); } return hi > 0 ? (hi - lo) / ColW : 0f; } }  // deepest minus shallowest column, px
+    internal float StoredDepthSpread { get { float lo = float.MaxValue, hi = 0; for (int i = 0; i < PoolCols; i++) { lo = Min(lo, _vol[i]); hi = Max(hi, _vol[i]); } return hi > 0 ? (hi - lo) / ColW : 0f; } }  // reservoir bookkeeping only; not a drawn surface mound
     const int PoolCols = 48;
     float PoolReach => 28f * Px;  // how far the pool extends into the screen: converts the jets' volumes (px³) to the pool's area (px²)
     float AreaOf(float r) => 4f / 3f * PI * r * r * r / PoolReach;  // the volume of a drop of radius r, as pool area
     readonly float[] _vol = new float[PoolCols];
     float ColW => Size.X / PoolCols;
 
-    /// Adds area (px²) of liquid to the pool at x.
+    /// Adds area (px²) of liquid to the reservoir at x. Column placement drives drain accounting;
+    /// the visible pool surface stays hydrostatic and uses wave modes for local impact motion.
     internal void Deposit(float x, float area)
     {
         if (!Reservoir || area <= 0f || Size.X <= 0f) return;
@@ -333,24 +335,17 @@ public sealed class LiquidField : IRegionState
         Landed += area;
     }
 
-    /// How much deeper the stored water is at x than on average (px): a mound where it has just landed.
-    float Mound(float x)
-    {
-        if (!Reservoir || Level <= 0f) return 0f;
-        float u = Math.Clamp(x / ColW - 0.5f, 0f, PoolCols - 1.001f);
-        int i = (int)u;
-        return (Lerp(_vol[i], _vol[i + 1], (u - i))) / ColW - Level;
-    }
-
+    /// Rebalances stored column mass toward hydrostatic equilibrium, then applies the authored reservoir outflow.
     void StepReservoir(float dt)
     {
         var ph = Liquid.Phys;
         float w = ColW;
-        // a mound relaxes to the pool mean at twice the long-wave rate (c = sqrt(g h); slower if thick), mass-conserving
+        // Rebalance the reservoir's column ledger toward a hydrostatic level. The visible surface is
+        // not displaced by these bookkeeping columns; local impacts are handled by PoolSurface below.
         double sum = 0;
         for (int i = 0; i < PoolCols; i++) sum += _vol[i];
         float mean = (float)(sum / PoolCols), c = Sqrt(Gravity * Max(Level, 4f * Px));
-        float r = 1f - Exp(-2f * c / w * (1f - 0.85f * ph.Viscosity) * dt);  // a point source sends waves out both ways: the standing mound is S / 2c
+        float r = 1f - Exp(-2f * c / w * (1f - 0.85f * ph.Viscosity) * dt);  // long-wave equalization; surface waves are solved separately
         for (int i = 0; i < PoolCols; i++) _vol[i] -= r * (_vol[i] - mean);
 
         // drains as it deepens (orifice: outflow ~ depth^1.5, sized so typical inflow holds the reference depth), spilling over a weir above that
@@ -363,7 +358,11 @@ public sealed class LiquidField : IRegionState
             float d = Min(_vol[i], q * boost * dt);
             _vol[i] -= d; Drained += d; total += _vol[i];
         }
-        Level = (float)(total / Size.X);
+        // The ledger changes immediately, but the visible waterline has a little bulk inertia.
+        // Exponential response is frame-rate independent, monotonic and cannot overshoot when inflow pulses.
+        float target = (float)(total / Size.X);
+        float responseTime = target > Level ? PoolRiseTime : PoolFallTime;
+        Level += (target - Level) * (1f - Exp(-dt / responseTime));
     }
     public float Chop;  // extra choppiness on the surface and spatter on the lens, 0..
 
@@ -469,7 +468,7 @@ public sealed class LiquidField : IRegionState
     public float Rand() { _rng = _rng * 1664525u + 1013904223u; return (_rng >> 8) * (1f / 16777216f); }
     public float Rand(float lo, float hi) => lo + Rand() * (hi - lo);
 
-    /// Surface height at x, px from the top (level, waves, and the water creeping up the screen edges).
+    /// Surface height at x, px from the top: hydrostatic mean level, impact-driven gravity waves, and the wall meniscus.
     public float SurfaceY(float x)
     {
         if (_n == 0) return Size.Y;
@@ -482,32 +481,10 @@ public sealed class LiquidField : IRegionState
             if (Size.X - x < 90f * Px) creep += 3.2f * Px * Exp(-(Size.X - x) / (10f * Px));
         }
         float h = Max(Lerp(H[i], H[i + 1], (u - i)), -0.45f * Level);  // a hollow can only go so deep before it meets the floor
-        return Size.Y - Level - h - creep - Swell(x) - Mound(x);
+        return Size.Y - Level - h - creep;
     }
 
-    // gentle gravity ripples always running on open water (shorter ones slower), so a calm pool is never dead flat
-    static readonly (float Wavelength, float Amp, float Dir, float Phase)[] Ripples = [(41f, 0.30f, 1f, 0.7f), (67f, 0.40f, -1f, 2.9f), (109f, 0.50f, 1f, 5.1f)];
-
-    readonly float[] _rippleK = new float[Ripples.Length], _rippleW = new float[Ripples.Length];
-
-    void ApplyGravity()
-    {
-        Gravity = Liquid.Phys.Gravity * Px;
-        for (int i = 0; i < Ripples.Length; i++)
-        {
-            float k = Tau / (Ripples[i].Wavelength * Px);
-            (_rippleK[i], _rippleW[i]) = (k, Ripples[i].Dir * Sqrt(Gravity * k));  // deep water: w^2 = g k
-        }
-    }
-
-    float Swell(float x)
-    {
-        if (Level <= 0f) return 0f;
-        float sum = 0f;
-        for (int i = 0; i < Ripples.Length; i++)
-            sum += Ripples[i].Amp * Sin(_rippleK[i] * x - _rippleW[i] * Time + Ripples[i].Phase);
-        return sum * Px * Smooth(Level / (24f * Px));
-    }
+    void ApplyGravity() => Gravity = Liquid.Phys.Gravity * Px;
 
     /// Digs (negative) or heaps (positive) the surface at x with a blow; the water shoved aside banks up in a rim round it.
     internal void Dimple(float x, float reach, float push)

@@ -33,12 +33,37 @@ public static class LiquidPresets
 }
 
 /// A LiquidSpec baked into a lookup by view-space normal (like Matcap), with an opacity channel.
+/// Two tables are cross-faded so environment changes do not pop on liquid surfaces.
 public sealed class LiquidMatcap
 {
     const int N = 64;
-    readonly Vector4[] _tex = new Vector4[N * N];  // rgb = display colour, w = opacity
+    readonly Vector4[] _fromTex = new Vector4[N * N];
+    readonly Vector4[] _tex = new Vector4[N * N];
+    readonly LiquidSpec _spec;
+    bool _ready;
 
     public LiquidMatcap(in LiquidSpec spec)
+    {
+        _spec = spec;
+        StudioLighting.Register(RebuildCurrent);
+    }
+
+    void RebuildCurrent(float previousTransition, StudioLightRig target)
+    {
+        if (_ready)
+        {
+            for (int i = 0; i < _tex.Length; i++)
+                _fromTex[i] = Vector4.Lerp(_fromTex[i], _tex[i], previousTransition);
+        }
+        RebuildTable(_tex, in _spec, in target);
+        if (!_ready)
+        {
+            Array.Copy(_tex, _fromTex, _tex.Length);
+            _ready = true;
+        }
+    }
+
+    static void RebuildTable(Vector4[] table, in LiquidSpec spec, in StudioLightRig lights)
     {
         for (int y = 0; y < N; y++)
         for (int x = 0; x < N; x++)
@@ -48,26 +73,35 @@ public sealed class LiquidMatcap
             float r2 = nx * nx + ny * ny;
             if (r2 > 1f) { float k = 1f / Sqrt(r2); nx *= k; ny *= k; r2 = 1f; }
             var n = new Vector3(nx, ny, Sqrt(Max(0f, 1f - r2)));
-            _tex[y * N + x] = Shade(n, in spec);
+            table[y * N + x] = Shade(n, in spec, in lights);
         }
     }
 
     /// Display colour (xyz) and opacity (w) for a unit view-space normal; only X and Y are needed.
     public Vector4 Sample(float nx, float ny)
     {
-        float fx = (nx * 0.5f + 0.5f) * (N - 1);
-        float fy = (ny * 0.5f + 0.5f) * (N - 1);
-        fx = Math.Clamp(fx, 0f, N - 1.001f);
-        fy = Math.Clamp(fy, 0f, N - 1.001f);
+        float fx = Math.Clamp((nx * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        float fy = Math.Clamp((ny * 0.5f + 0.5f) * (N - 1), 0f, N - 1.001f);
+        int x0 = (int)fx, y0 = (int)fy, i = y0 * N + x0;
+        float tx = fx - x0, ty = fy - y0, blend = StudioLighting.Transition;
+        if (blend <= 0f) return Bilinear(_fromTex, i, tx, ty);
+        if (blend >= 1f) return Bilinear(_tex, i, tx, ty);
 
-        int x0 = (int)fx, y0 = (int)fy;
-        float tx = fx - x0, ty = fy - y0;
-        int i = y0 * N + x0;
-        return _tex[i] * ((1f - tx) * (1f - ty)) + _tex[i + 1] * (tx * (1f - ty))
-             + _tex[i + N] * ((1f - tx) * ty)    + _tex[i + N + 1] * (tx * ty);
+        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
+        Vector4 c00 = Vector4.Lerp(_fromTex[i], _tex[i], blend);
+        Vector4 c10 = Vector4.Lerp(_fromTex[i + 1], _tex[i + 1], blend);
+        Vector4 c01 = Vector4.Lerp(_fromTex[i + N], _tex[i + N], blend);
+        Vector4 c11 = Vector4.Lerp(_fromTex[i + N + 1], _tex[i + N + 1], blend);
+        return c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
     }
 
-    static Vector4 Shade(Vector3 n, in LiquidSpec s)
+    static Vector4 Bilinear(Vector4[] table, int i, float tx, float ty)
+    {
+        float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
+        return table[i] * w00 + table[i + 1] * w10 + table[i + N] * w01 + table[i + N + 1] * w11;
+    }
+
+    static Vector4 Shade(Vector3 n, in LiquidSpec s, in StudioLightRig lights)
     {
         float nz = n.Z;
         float rimness = 1f - nz;  // 0 at the middle of a bead, 1 at its silhouette
@@ -75,8 +109,8 @@ public sealed class LiquidMatcap
 
         // body: light that enters, is tinted by the liquid, and leaves toward the viewer
         Vector3 body = Vector3.Lerp(s.Thin, s.Deep, thick);
-        float keyWrap = Max(0f, (Vector3.Dot(n, StudioLighting.Key) + 0.55f) / 1.55f);
-        Vector3 light = StudioLighting.KeyColor * (0.28f + 0.85f * keyWrap) + StudioLighting.FillColor * 0.42f;
+        float keyWrap = Max(0f, (Vector3.Dot(n, lights.Key) + 0.55f) / 1.55f);
+        Vector3 light = lights.KeyColor * (0.28f + 0.85f * keyWrap) + lights.FillColor * 0.42f;
         body *= light;
         // A thin dark line at the silhouette: the liquid refracts the edge of the scene
         body *= 1f - 0.34f * Smooth(0.80f, 1.0f, rimness);
@@ -87,27 +121,27 @@ public sealed class LiquidMatcap
         Vector3 add = Vector3.Zero;
 
         // Hard key highlight and a broader, dimmer sheen under it.
-        Vector3 h = Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
+        Vector3 h = Vector3.Normalize(lights.Key + Vector3.UnitZ);
         float nh = Max(0f, Vector3.Dot(n, h));
         // Per-vertex shading can't carry a lobe narrower than the vertex spacing
         float sharp = 30f + 240f * s.Gloss * s.Gloss;
-        add += StudioLighting.KeyColor * (Pow(nh, sharp) * 1.5f + Pow(nh, 14f) * s.Sheen);
+        add += lights.KeyColor * (Pow(nh, sharp) * 1.5f + Pow(nh, 14f) * s.Sheen);
 
         // A smaller, cooler window reflected from the fill side: the second highlight makes a drop read as wet, not shiny.
-        Vector3 hf = Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
+        Vector3 hf = Vector3.Normalize(lights.Fill + Vector3.UnitZ);
         float nhf = Max(0f, Vector3.Dot(n, hf));
         add += new Vector3(0.80f, 0.92f, 1.0f) * (Pow(nhf, sharp * 0.5f) * s.Window);
 
         // The surround, reflected at grazing angles (Schlick, dielectric).
         float fres = 0.04f + 0.96f * Pow(rimness, 4.5f);
         Vector3 r = n * (2f * nz) - Vector3.UnitZ;
-        add += Matcap.Environment(r) * (s.Env * fres * 1.7f);
+        add += Matcap.Environment(r, in lights) * (s.Env * fres * 1.7f);
 
         // Caustic: the key light bent by the bead lands in a crescent on the side facing away from it, tinted by the body.
         float rl = Sqrt(n.X * n.X + n.Y * n.Y);
         if (rl > 1e-4f)
         {
-            Vector2 away = new(-StudioLighting.Key.X, -StudioLighting.Key.Y);
+            Vector2 away = new(-lights.Key.X, -lights.Key.Y);
             away /= away.Length();
             float facing = Max(0f, (n.X * away.X + n.Y * away.Y) / rl);
             float crescent = Pow(facing, 2.6f) * Smooth(0.28f, 0.92f, rimness) * (1f - 0.35f * Smooth(0.92f, 1f, rimness));

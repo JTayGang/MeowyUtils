@@ -29,6 +29,9 @@ public interface ICoatLayeredHost : IStrokeMaterial
 
     /// Draws the stroke and, at the right points of its own order, the coat.
     void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha);
+
+    /// True for a coat that is another chart of the same stroke as `layered` and that the host reads while drawing that one (DrawWithCoat finds it through Coat.Siblings): it is not drawn on its own.
+    bool Carries(Coat coat, Coat layered) => false;
 }
 
 public interface IStrokeMaterial : IMaterial

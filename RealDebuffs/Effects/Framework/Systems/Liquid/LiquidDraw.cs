@@ -23,8 +23,8 @@ internal static partial class LiquidDraw
         return t;
     }
 
-    static readonly Vector3 KeyH = Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
-    static readonly Vector3 FillH = Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
+    static Vector3 KeyH => Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
+    static Vector3 FillH => Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
 
     public static void Draw(ImDrawListPtr dl, LiquidField f, float alpha, in MaterialContext ctx)
     {

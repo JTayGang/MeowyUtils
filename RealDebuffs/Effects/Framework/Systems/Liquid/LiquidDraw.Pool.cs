@@ -6,11 +6,28 @@ internal static partial class LiquidDraw
     const int Planes = 8;  // depth slices the light is traced to
 
     // the key light's travel across the screen (y down), its tilt, and how far the water bends it
-    static readonly Vector2 AirDir = Vector2.Normalize(new(-StudioLighting.Key.X, -StudioLighting.Key.Y));
-    static readonly float AirTilt = AirDir.X / AirDir.Y;
-    static readonly float WaterTilt = FlatTilt();
+    static Vector2 AirDirection
+    {
+        get
+        {
+            Vector2 d = new(-StudioLighting.Key.X, -StudioLighting.Key.Y);
+            float len = d.LengthSquared();
+            return len > 1e-4f ? d / Sqrt(len) : Vector2.UnitY;
+        }
+    }
 
-    static float FlatTilt() { var t = Refract(0f); return t.X / t.Y; }
+    static float LightTilt(Vector2 direction)
+    {
+        float y = Abs(direction.Y) < 0.15f ? (direction.Y < 0f ? -0.15f : 0.15f) : direction.Y;
+        return Math.Clamp(direction.X / y, -4f, 4f);
+    }
+
+    // Refraction follows the current environment light, so its flat-surface tilt is dynamic too.
+    static float FlatTilt(Vector2 airDirection)
+    {
+        Vector2 t = Refract(0f, airDirection);
+        return t.Y > 0.05f ? Math.Clamp(t.X / t.Y, -4f, 4f) : 0f;
+    }
 
     static float[] _y = new float[512], _slope = new float[512];
 
@@ -35,12 +52,12 @@ internal static partial class LiquidDraw
     }
 
     /// The key light after the water bends it, for a surface that falls s px per px to the right (zero if it cannot enter).
-    static Vector2 Refract(float s)
+    static Vector2 Refract(float s, Vector2 airDirection)
     {
         Vector2 nrm = new Vector2(s, -1f) / Sqrt(1f + s * s);
-        float cosI = -Vector2.Dot(nrm, AirDir), eta = 1f / WaterIndex;
+        float cosI = -Vector2.Dot(nrm, airDirection), eta = 1f / WaterIndex;
         if (cosI <= 0.02f) return default;
-        return eta * AirDir + (eta * cosI - Sqrt(1f - eta * eta * (1f - cosI * cosI))) * nrm;
+        return eta * airDirection + (eta * cosI - Sqrt(1f - eta * eta * (1f - cosI * cosI))) * nrm;
     }
 
     // the pool
@@ -81,7 +98,7 @@ internal static partial class LiquidDraw
     static float[] _lux = new float[Planes * 800], _rayX = new float[800], _rayQ = new float[800], _rayW = new float[800], _rayE = new float[800], _row = new float[800];
     static readonly float[] PlaneD = new float[Planes];
     static int _luxCols, _luxExt;
-    static float _luxRest, _luxLevel, _luxReach;
+    static float _luxRest, _luxLevel, _luxReach, _luxWaterTilt;
     static bool _luxOn;
 
     static void Shafts(LiquidField f, in Look k)
@@ -93,7 +110,10 @@ internal static partial class LiquidDraw
         if (gain < 0.02f || level < 10f * px) return;
 
         int n = f.Columns; float dx = f.Spacing, W = f.Size.X, rest = f.Size.Y - level;
-        int ext = (int)Ceiling(level * WaterTilt / dx) + 2, cols = n + 2 * ext;
+        Vector2 airDirection = AirDirection;
+        float airTilt = LightTilt(airDirection);
+        float waterTilt = FlatTilt(airDirection);
+        int ext = (int)Ceiling(level * Abs(waterTilt) / dx) + 2, cols = n + 2 * ext;
         if (_rayX.Length < cols)
         {
             int m = cols + 64;
@@ -107,10 +127,10 @@ internal static partial class LiquidDraw
         for (int e = 0; e < cols; e++)
         {
             float s = (_rayE[Math.Min(e + 1, cols - 1)] - _rayE[Math.Max(e - 1, 0)]) / (dx * (Math.Min(e + 1, cols - 1) - Math.Max(e - 1, 0)));
-            Vector2 t = Refract(s);
+            Vector2 t = Refract(s, airDirection);
             _rayX[e] = (e - ext) * dx;
             _rayQ[e] = t.Y > 0.05f ? t.X / t.Y : 0f;
-            _rayW[e] = t.Y > 0.05f ? Max(0f, 1f - AirTilt * s) : 0f;
+            _rayW[e] = t.Y > 0.05f ? Max(0f, 1f - airTilt * s) : 0f;
         }
 
         for (int j = 0; j < Planes; j++)
@@ -120,7 +140,7 @@ internal static partial class LiquidDraw
             int o = j * cols;
             for (int e = 0; e < cols; e++)
             {
-                float b = (_rayX[e] + d * (_rayQ[e] - WaterTilt) - _rayE[e] * _rayQ[e]) / dx + ext, w = _rayW[e];
+                float b = (_rayX[e] + d * (_rayQ[e] - waterTilt) - _rayE[e] * _rayQ[e]) / dx + ext, w = _rayW[e];
                 int c = (int)Floor(b);
                 if (c < 0 || c + 1 >= cols) continue;
                 float fr = b - c;
@@ -132,13 +152,13 @@ internal static partial class LiquidDraw
                 for (int c = 1; c + 1 < cols; c++) _lux[o + c] = 0.25f * (_row[c - 1] + _row[c + 1]) + 0.5f * _row[c];
             }
         }
-        _luxCols = cols; _luxExt = ext; _luxRest = rest; _luxLevel = level;
+        _luxCols = cols; _luxExt = ext; _luxRest = rest; _luxLevel = level; _luxWaterTilt = waterTilt;
         _luxReach = Lerp(80f, 30f, look.Opacity) * px;
         _luxOn = true;
 
         Vector3 glow = Lit(Vector3.Lerp(look.Thin, Vector3.One, 0.55f) * StudioLighting.KeyColor * 1.3f);
         Vector3 shade = Lit(look.Deep * 0.5f);
-        int lo = Math.Max(1, ext - (int)Ceiling(level * WaterTilt / dx) - 1), hi = Math.Min(cols - 2, ext + n), span = (hi - lo) / 2 + 2;  // every second bin: the light is soft enough
+        int lo = Math.Max(1, ext - (int)Ceiling(level * Abs(waterTilt) / dx) - 1), hi = Math.Min(cols - 2, ext + n), span = (hi - lo) / 2 + 2;  // every second bin: the light is soft enough
         Mb.Reserve(Planes * span, (span - 1) * (Planes - 1) * 6);
         int first = Mb.Vertices;
         for (int j = 0; j < Planes; j++)
@@ -148,7 +168,7 @@ internal static partial class LiquidDraw
             for (int q = 0; q < span; q++)
             {
                 int c = Math.Min(lo + 2 * q, cols - 2);
-                float x = (c - ext) * dx + d * WaterTilt, lux = _lux[j * cols + c];
+                float x = (c - ext) * dx + d * waterTilt, lux = _lux[j * cols + c];
                 float over = Min(Max(lux - 1f, 0f), 2.5f);
                 float lift = Min(0.32f, strength * 0.42f * over / (1f + 0.3f * over));
                 float dim = strength * 0.30f * Min(Max(1f - lux, 0f), 1f);
@@ -166,7 +186,7 @@ internal static partial class LiquidDraw
         int j = 0;
         while (j + 2 < Planes && PlaneD[j + 1] < d) j++;
         float tj = Saturate((d - PlaneD[j]) / Max(PlaneD[j + 1] - PlaneD[j], 1e-3f));
-        float b = Math.Clamp((x - d * WaterTilt) / dx + _luxExt, 0f, _luxCols - 1.001f);
+        float b = Math.Clamp((x - d * _luxWaterTilt) / dx + _luxExt, 0f, _luxCols - 1.001f);
         int c = (int)b; float fr = b - c;
         float a = _lux[j * _luxCols + c] * (1f - fr) + _lux[j * _luxCols + c + 1] * fr;
         float z = _lux[(j + 1) * _luxCols + c] * (1f - fr) + _lux[(j + 1) * _luxCols + c + 1] * fr;
@@ -275,6 +295,7 @@ internal static partial class LiquidDraw
         var look = k.L.Look; var ph = k.L.Phys;
         int n = f.Columns; float dx = f.Spacing, px = k.Px;
         if (f.Level < 0.5f * px) return;
+        float airTilt = LightTilt(AirDirection);
 
         Vector3 sky = Lit(look.Thin * 1.15f + Matcap.EnvAverage * 2f);
         Vector3 key = Lit(StudioLighting.KeyColor * (0.9f + look.Gloss * 0.7f));
@@ -290,7 +311,7 @@ internal static partial class LiquidDraw
             float micro = 0.14f * Noise.Value(x * 0.55f / px, k.Time * 2.6f);  // ripples too fine for the mesh still sparkle
             float s = _slope[i] + micro;
             float glint = Exp(-Pow((s + 0.30f) / 0.20f, 2f)) + 0.10f;
-            float lit = Math.Clamp((1f - AirTilt * s - 0.5f) / 1.0f, 0f, 1.2f);  // a face turned to the light is brighter
+            float lit = Math.Clamp((1f - airTilt * s - 0.5f) / 1.0f, 0f, 1.2f);  // a face turned to the light is brighter
             float broken = 0.55f + 0.45f * Smooth(-0.2f, 0.7f, Noise.Value(x * 0.03f / px, k.Time * 0.35f));
             float fade = Smooth((f.Size.Y - y0) / (30f * px));
 

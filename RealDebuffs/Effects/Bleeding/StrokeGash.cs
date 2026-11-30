@@ -59,7 +59,8 @@ public sealed class StrokeGash : IStrokeMaterial
         float open = Max(2f * px, s.WidthHint) * HalfOpen;
         float agit = Saturate(s.Agitation);
         bool overridden = ColorOverrideActive;
-        Vector2 light = Vector2.Normalize(-StudioLighting.ShadowDirection);
+        Vector2 light = -StudioLighting.ShadowDirection;
+        float lightStrength = StudioLighting.ShadowStrength;
         float phA = Hash01(s.Seed + 3) * Tau, phB = Hash01(s.Seed + 5) * Tau, phF = Hash01(s.Seed + 7) * Tau;
 
         var st = Strand;
@@ -103,18 +104,18 @@ public sealed class StrokeGash : IStrokeMaterial
             float lipA = LipFrac * hA + 0.7f * px * (prof > 0.02f ? 1f : 0f), lipB = LipFrac * hB + 0.7f * px * (prof > 0.02f ? 1f : 0f);
 
             // lips and feathers
-            Vertex(p - unit * (hA + lipA + fe), Lip(-1f, sD, sL, fill), 0f, alpha, overridden);
-            Vertex(p - unit * (hA + lipA), Lip(-1f, sD, sL, fill), 0.85f * fade, alpha, overridden);
+            Vertex(p - unit * (hA + lipA + fe), Lip(-1f, sD, sL, fill, lightStrength), 0f, alpha, overridden);
+            Vertex(p - unit * (hA + lipA), Lip(-1f, sD, sL, fill, lightStrength), 0.85f * fade, alpha, overridden);
 
             for (int c = 0; c < Across.Length; c++)
             {
                 float u = Across[c];
                 float half = u < 0f ? hA : hB;
-                Vertex(p + unit * (u * half), Inside(u, sD, sL, fill, agit, sheenGain), fade, alpha, overridden);
+                Vertex(p + unit * (u * half), Inside(u, sD, sL, fill, agit, sheenGain, lightStrength), fade, alpha, overridden);
             }
 
-            Vertex(p + unit * (hB + lipB), Lip(1f, sD, sL, fill), 0.85f * fade, alpha, overridden);
-            Vertex(p + unit * (hB + lipB + fe), Lip(1f, sD, sL, fill), 0f, alpha, overridden);
+            Vertex(p + unit * (hB + lipB), Lip(1f, sD, sL, fill, lightStrength), 0.85f * fade, alpha, overridden);
+            Vertex(p + unit * (hB + lipB + fe), Lip(1f, sD, sL, fill, lightStrength), 0f, alpha, overridden);
         }
         Mb.StitchGrid(first, n, Cols);
         Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
@@ -127,11 +128,11 @@ public sealed class StrokeGash : IStrokeMaterial
     }
 
     /// A point in the opening at u (-1..1 across): dark and deep centrally, lit on the wall facing the light, blood pooled below.
-    static Vector3 Inside(float u, float sD, float sL, float fill, float agit, float sheenGain)
+    static Vector3 Inside(float u, float sD, float sL, float fill, float agit, float sheenGain, float lightStrength)
     {
         float m = Abs(u);
         Vector3 c = Vector3.Lerp(BleedColor.Void, BleedColor.WallDark, Pow(m, 1.6f));
-        if (u * sL < 0f) c += BleedColor.WallLit * (0.55f * m * m);
+        if (u * sL < 0f) c += BleedColor.WallLit * (0.55f * m * m * lightStrength);
         c = Vector3.Lerp(c, BleedColor.WallDark * 0.6f, 0.6f * Smooth(0.75f, 1f, m));
 
         float v = u * sD;  // -1 uphill edge, +1 downhill edge
@@ -145,9 +146,11 @@ public sealed class StrokeGash : IStrokeMaterial
     }
 
     /// A lip on one side (-1 or 1): paler on the side the light finds, stained by blood spilling over the lower one.
-    static Vector3 Lip(float side, float sD, float sL, float fill)
+    static Vector3 Lip(float side, float sD, float sL, float fill, float lightStrength)
     {
-        Vector3 c = side * sL > 0f ? BleedColor.LipLit : BleedColor.LipDark;
+        Vector3 neutral = (BleedColor.LipLit + BleedColor.LipDark) * 0.5f;
+        Vector3 directional = side * sL > 0f ? BleedColor.LipLit : BleedColor.LipDark;
+        Vector3 c = Vector3.Lerp(neutral, directional, lightStrength);
         return side * sD > 0f ? Vector3.Lerp(c, BleedColor.Wet, 0.45f * fill) : c;
     }
 

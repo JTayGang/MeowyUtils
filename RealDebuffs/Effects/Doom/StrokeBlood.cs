@@ -11,8 +11,6 @@ public sealed class StrokeBlood : IStrokeMaterial
     const int Cols = 12;
     const float Crown = 0.93f;  // how round the paint's section is: 1 = a full cylinder
 
-    static readonly Vector3 KeyHalf = Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
-    static readonly Vector3 FillHalf = Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
 
     // The paint's shading, baked by normal.
     static readonly PaintLut Paint = new();
@@ -20,26 +18,40 @@ public sealed class StrokeBlood : IStrokeMaterial
     sealed class PaintLut
     {
         const int N = 48;
+        readonly Vector3[] _from = new Vector3[N * N];
         readonly Vector3[] _tex = new Vector3[N * N];
+        bool _ready;
 
-        public PaintLut()
+        public PaintLut() => StudioLighting.Register(Rebuild);
+
+        void Rebuild(float previousTransition, StudioLightRig lights)
         {
+            if (_ready)
+            {
+                for (int i = 0; i < _tex.Length; i++)
+                    _from[i] = Vector3.Lerp(_from[i], _tex[i], previousTransition);
+            }
             for (int y = 0; y < N; y++)
             for (int x = 0; x < N; x++)
             {
                 float nx = x / (N - 1f) * 2f - 1f, ny = y / (N - 1f) * 2f - 1f;
                 float r2 = nx * nx + ny * ny;
                 if (r2 > 1f) { float k = 1f / Sqrt(r2); nx *= k; ny *= k; r2 = 1f; }
-                _tex[y * N + x] = Shade(new(nx, ny, Sqrt(Max(0f, 1f - r2))));
+                _tex[y * N + x] = Shade(new(nx, ny, Sqrt(Max(0f, 1f - r2))), in lights);
+            }
+            if (!_ready)
+            {
+                Array.Copy(_tex, _from, _tex.Length);
+                _ready = true;
             }
         }
 
-        static Vector3 Shade(Vector3 n)
+        static Vector3 Shade(Vector3 n, in StudioLightRig lights)
         {
             float nz = n.Z;
 
             // Soft wrapped light: wet paint rolls off gently from lit to dark.
-            float diff = Pow(Saturate((Vector3.Dot(n, StudioLighting.Key) + 0.35f) / 1.35f), 1.25f);
+            float diff = Pow(Saturate((Vector3.Dot(n, lights.Key) + 0.35f) / 1.35f), 1.25f);
             Vector3 deep = new(0.060f, 0.000f, 0.008f), mid = new(0.43f, 0.018f, 0.030f), lit = new(0.80f, 0.085f, 0.070f);
             Vector3 body = diff < 0.5f ? Vector3.Lerp(deep, mid, diff * 2f) : Vector3.Lerp(mid, lit, (diff - 0.5f) * 2f);
 
@@ -49,8 +61,9 @@ public sealed class StrokeBlood : IStrokeMaterial
             body *= 0.78f + 0.22f * nz;
 
             // A broad dim sheen under the hard highlight, and the surround reflected at grazing angles.
-            float nh = Max(0f, Vector3.Dot(n, KeyHalf));
-            body += StudioLighting.KeyColor * (Pow(nh, 22f) * 0.13f);
+            Vector3 keyHalf = Vector3.Normalize(lights.Key + Vector3.UnitZ);
+            float nh = Max(0f, Vector3.Dot(n, keyHalf));
+            body += lights.KeyColor * (Pow(nh, 22f) * 0.13f);
             float fres = 0.03f + 0.97f * Pow(1f - nz, 5f);
             body += new Vector3(0.20f, 0.10f, 0.09f) * fres;
             return body;
@@ -63,7 +76,17 @@ public sealed class StrokeBlood : IStrokeMaterial
             int x0 = (int)fx, y0 = (int)fy;
             float tx = fx - x0, ty = fy - y0;
             int i = y0 * N + x0;
-            return _tex[i] * ((1f - tx) * (1f - ty)) + _tex[i + 1] * (tx * (1f - ty)) + _tex[i + N] * ((1f - tx) * ty) + _tex[i + N + 1] * (tx * ty);
+            float blend = StudioLighting.Transition;
+            Vector3[] table = blend <= 0f ? _from : _tex;
+            if (blend <= 0f || blend >= 1f)
+                return table[i] * ((1f - tx) * (1f - ty)) + table[i + 1] * (tx * (1f - ty)) + table[i + N] * ((1f - tx) * ty) + table[i + N + 1] * (tx * ty);
+
+            float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty), w01 = (1f - tx) * ty, w11 = tx * ty;
+            Vector3 c00 = Vector3.Lerp(_from[i], _tex[i], blend);
+            Vector3 c10 = Vector3.Lerp(_from[i + 1], _tex[i + 1], blend);
+            Vector3 c01 = Vector3.Lerp(_from[i + N], _tex[i + N], blend);
+            Vector3 c11 = Vector3.Lerp(_from[i + N + 1], _tex[i + N + 1], blend);
+            return c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
         }
     }
 
@@ -126,6 +149,8 @@ public sealed class StrokeBlood : IStrokeMaterial
         var lum = st.Lum;
 
         float half0 = width * 0.5f;
+        Vector3 keyHalf = Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
+        Vector3 fillHalf = Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
         float fringe = 1.1f * px;
         float soften = 1f + 0.9f * depth;
         float near = 1f - 0.40f * depth;  // far paint is dimmer
@@ -201,7 +226,7 @@ public sealed class StrokeBlood : IStrokeMaterial
         Mb.StitchGrid(first, n, Cols);
         Mb.Flush(dl, MeshDraw.WhiteUv(time));
 
-        DrawGlint(dl, in s, in ctx, st, n, half0, alpha * near, overridden, capStart, capEnd, capLen, visibleLen);
+        DrawGlint(dl, in s, in ctx, st, n, half0, alpha * near, keyHalf, fillHalf, overridden, capStart, capEnd, capLen, visibleLen);
 
         // The pen: a bead of fresh blood on a hot point, where the line is still being laid.
         if (reveal < 0.999f && s.TipFlare > 0.001f)
@@ -218,12 +243,12 @@ public sealed class StrokeBlood : IStrokeMaterial
 
     /// The wet highlights, each its own thin ribbon at the offset where it falls
     static void DrawGlint(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, LightStrand st, int n, float half0,
-                                  float alpha, bool overridden, bool capStart, bool capEnd, float capLen, float visibleLen)
+                                  float alpha, Vector3 keyHalf, Vector3 fillHalf, bool overridden, bool capStart, bool capEnd, float capLen, float visibleLen)
     {
         if (alpha <= 0.01f) return;
         float fade = alpha * (1f - 0.5f * Saturate(s.Depth));
-        Streak(dl, in s, in ctx, st, n, half0, fade * 0.95f * 1.15f, Pack(1.00f, 0.93f, 0.84f), KeyHalf, overridden, capStart, capEnd, capLen, visibleLen);
-        Streak(dl, in s, in ctx, st, n, half0, fade * 0.85f * 0.42f, Pack(0.80f, 0.88f, 1.00f), FillHalf, overridden, capStart, capEnd, capLen, visibleLen);
+        Streak(dl, in s, in ctx, st, n, half0, fade * 0.95f * 1.15f, Pack(1.00f, 0.93f, 0.84f), keyHalf, overridden, capStart, capEnd, capLen, visibleLen);
+        Streak(dl, in s, in ctx, st, n, half0, fade * 0.85f * 0.42f, Pack(0.80f, 0.88f, 1.00f), fillHalf, overridden, capStart, capEnd, capLen, visibleLen);
     }
 
     /// One highlight along the strand.

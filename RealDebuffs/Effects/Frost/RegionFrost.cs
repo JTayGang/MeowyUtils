@@ -26,8 +26,8 @@ internal sealed class RegionFrost : RegionMaterial<FrostField>
         var style = new Dendrite.DrawStyle(
             IceColor.Crystal,
             Shadow: DrawHelpers.Pack(0.07f, 0.17f, 0.36f),
-            ShadowOffset: StudioLighting.ShadowDirection * (1.3f * ctx.ScreenScale),
-            ShadowAlpha: 0.22f,
+            ShadowOffset: StudioLighting.ShadowDirection * (1.3f * ctx.ScreenScale * StudioLighting.ShadowStrength),
+            ShadowAlpha: 0.22f * StudioLighting.ShadowStrength,
             Body: IceColor.Pack(0.88f, 0.94f, 1.00f), BodyAlpha: 0.20f,
             WidthScale: ctx.ScreenScale, Alpha: a, Time: ctx.Time);
         f.Ferns.Draw(dl, MeshDraw.WhiteUv(ctx.Time), f.Age, style);

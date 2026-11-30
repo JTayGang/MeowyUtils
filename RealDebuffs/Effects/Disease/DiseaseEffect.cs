@@ -14,9 +14,8 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
     const int GuideSamples = 64;  // density of the target curve before it is cut into nodes
 
 
-    const float ShapeSpring = 70f;  // 1/s^2: stiffness toward the target curve
-    const float StrandDrag = 8.5f;  // 1/s: underdamped enough to swing, damped enough to settle
     const float StrandGravity = 700f;  // px/s^2 at 1080p: the slime-laden weight, a droop and no more
+    const float BendPulseWidth = 0.13f;  // fraction of arm length occupied by an active bend
 
     const float HomeReach = 0.80f;  // home point, as a fraction of the tentacle's length from its root
     const float WanderLateral = 0.20f;  // sweep either side of home, as a fraction of length
@@ -66,6 +65,10 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
         public int Seed;
         public float Phase, LatAmp, AxAmp, W1, W2, P1, P2, ShapeAngle0, ShapeRate;
         public float CurlAmp, CurlPhase, UnfurlSign, TwistAmp, TwistPhase, BreathPhase, WavePhase, FirstGripDelay;
+        public float BendDuration, BendHeight, BendAt, BendGain, BendSide;
+        public bool BendReverse;
+        public float NextProbeAt, ProbeStart, ProbeDuration, ProbeSide;
+        public int ProbeCount;
 
         // state
         public bool Started, Entered;
@@ -153,10 +156,15 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
         float length = BuildTarget(r, f.Time);
         strand.Length = Max(8f, length);
         strand.Gravity = new(0f, StrandGravity * f.Px);
-        strand.Drag = StrandDrag;
+        // The arm follows its guide more firmly while reaching or holding, then yields during release.
+        switch (r.Mode)
+        {
+            case Mode.Reach: strand.Drag = 8.0f; strand.ShapeStiffness = 86f; strand.BendStiffness = 0.54f; break;
+            case Mode.Grip: strand.Drag = 10.5f; strand.ShapeStiffness = 112f; strand.BendStiffness = 0.72f; break;
+            case Mode.Release: strand.Drag = 6.2f; strand.ShapeStiffness = 44f; strand.BendStiffness = 0.46f; break;
+            default: strand.Drag = 7.4f; strand.ShapeStiffness = 58f; strand.BendStiffness = 0.58f; break;
+        }
         strand.Iterations = 8;
-        strand.BendStiffness = 0.6f;
-        strand.ShapeStiffness = ShapeSpring;
 
         bool pinned = r.Mode == Mode.Grip;
         strand.PinStart = true;
@@ -208,6 +216,9 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
         r.HeadVel = 0f;
         r.Curl = UnfurlCurl * r.UnfurlSign;
         r.CurlVel = 0f;
+        BeginBendPulse(r, time, 0.42f, reverse: false);
+        r.NextProbeAt = time + HashRange(r.Seed + 29, 2.8f, 4.3f);
+        r.ProbeStart = -100f; r.ProbeDuration = 0f; r.ProbeCount = 0;
         r.Tension = 0f;
         r.TensionVel = 0f;
         r.Agitation = 1f;
@@ -235,14 +246,42 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
         float wanderHead = Atan2(r.Inward.Y, r.Inward.X) + 0.8f * Sin(r.W1 * 0.7f * t + r.P2);
         float wanderCurl = r.CurlAmp * (0.75f * Sin(r.W1 * 0.55f * t + r.CurlPhase) + 0.30f * Sin(r.W2 * 1.4f * t));
 
-        goal = wander; head = wanderHead; curl = wanderCurl; tension = 0f; goalOmega = 3.0f;
+        // Short, independent probing bouts interrupt the broad idle sweep, as if the tip is feeling around.
+        float probe = 0f;
+        if (r.Mode == Mode.Wander)
+        {
+            if (time >= r.NextProbeAt)
+            {
+                int salt = unchecked(r.Seed + 3001 + r.ProbeCount * 101);
+                r.ProbeStart = time;
+                r.ProbeDuration = HashRange(salt, 0.72f, 1.10f);
+                r.ProbeSide = (Hash01(salt + 1) < 0.5f) ? -1f : 1f;
+                r.ProbeCount++;
+                r.NextProbeAt = time + r.ProbeDuration + HashRange(salt + 2, 2.2f, 4.0f);
+            }
+            float probeT = r.ProbeDuration > 1e-3f ? (time - r.ProbeStart) / r.ProbeDuration : -1f;
+            if (probeT >= 0f && probeT <= 1f)
+                probe = Smooth(probeT / 0.22f) * Smooth((1f - probeT) / 0.22f);
+        }
+
+        goal = wander + perp * (r.Length * 0.035f * probe * r.ProbeSide);
+        head = wanderHead + 0.24f * probe * r.ProbeSide;
+        curl = wanderCurl + 0.22f * probe * r.ProbeSide;
+        tension = 0f; goalOmega = 3.0f;
 
         switch (r.Mode)
         {
             case Mode.Wander:
                 if (time >= r.NextGripAt && t > r.Grow + 0.4f && CountGrippers() < MaxGrippers)
                 {
-                    if (PickGrip(r, size, px, time)) { r.Mode = Mode.Reach; r.ModeTime = time; }
+                    if (PickGrip(r, size, px, time))
+                    {
+                        Vector2 across = new(-r.Inward.Y, r.Inward.X);
+                        float lateral = Vector2.Dot(r.GripPoint - r.Root, across);
+                        if (Abs(lateral) > 1f) r.BendSide = lateral < 0f ? -1f : 1f;
+                        r.Mode = Mode.Reach; r.ModeTime = time;
+                        BeginBendPulse(r, time, 1f, reverse: false);
+                    }
                     else r.NextGripAt = time + 1.5f;
                 }
                 break;
@@ -262,13 +301,21 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
                     r.PinVel = r.TipVelocity.LengthSquared() > cap * cap ? Vector2.Normalize(r.TipVelocity) * cap : r.TipVelocity;
                     r.AgitTarget = Max(r.AgitTarget, 0.9f);
                 }
-                else if (time - r.ModeTime > 3.2f) { r.Mode = Mode.Release; r.ModeTime = time; }  // it could not get there; let go
+                else if (time - r.ModeTime > 3.2f)
+                {
+                    r.Mode = Mode.Release; r.ModeTime = time;
+                    BeginBendPulse(r, time, 0.52f, reverse: true);
+                }  // it could not get there; let go
                 break;
             }
 
             case Mode.Grip:
                 goal = r.GripPoint; head = GripHeading(r, size); curl = 0f; tension = 1f; goalOmega = 4.0f;
-                if (time - r.GripStart > r.GripHold) { r.Mode = Mode.Release; r.ModeTime = time; }
+                if (time - r.GripStart > r.GripHold)
+                {
+                    r.Mode = Mode.Release; r.ModeTime = time;
+                    BeginBendPulse(r, time, 0.52f, reverse: true);
+                }
                 break;
 
             case Mode.Release:
@@ -276,9 +323,17 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
                 {
                     r.Mode = Mode.Wander; r.ModeTime = time;
                     r.NextGripAt = time + HashRange(r.Seed + (int)(time * 10f), 4.0f, 9.5f);
+                    r.NextProbeAt = time + HashRange(r.Seed + (int)(time * 100f) + 31, 1.8f, 3.2f);
                 }
                 break;
         }
+    }
+
+    static void BeginBendPulse(Rig r, float time, float gain, bool reverse)
+    {
+        r.BendAt = time;
+        r.BendGain = gain;
+        r.BendReverse = reverse;
     }
 
     int CountGrippers()
@@ -414,12 +469,21 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
             }
         }
 
-        // A wave running down to the tip, growing toward it and calming when it is holding on.
+        // A quiet background undulation remains, while active reaches send a distinct bend from base to tip.
         float arcTotal = 0f;
         Span<float> cum = stackalloc float[GuideSamples + 1];
         for (int k = 1; k <= GuideSamples; k++) { arcTotal += Vector2.Distance(pts[k], pts[k - 1]); cum[k] = arcTotal; }
-        float waveAmp = 0.026f * r.Length * (1f - 0.75f * r.Tension);
-        if (waveAmp > 0.5f)
+        float waveAmp = 0.014f * r.Length * (1f - 0.80f * r.Tension);
+        float pulseT = r.BendDuration > 1e-3f ? (time - r.BendAt) / r.BendDuration : -1f;
+        bool pulseActive = pulseT > 0f && pulseT < 1f && r.BendGain > 0.01f;
+        float pulseCenter = 0f, pulseAmp = 0f;
+        if (pulseActive)
+        {
+            float travel = Smooth(pulseT);
+            pulseCenter = r.BendReverse ? Lerp(0.92f, 0.08f, travel) : Lerp(0.08f, 0.92f, travel);
+            pulseAmp = r.Length * r.BendHeight * r.BendGain * Sin(PI * pulseT) * (1f - 0.35f * r.Tension);
+        }
+        if (waveAmp > 0.5f || pulseAmp > 0.5f)
         {
             Span<Vector2> shifted = stackalloc Vector2[GuideSamples + 1];
             for (int k = 0; k <= GuideSamples; k++)
@@ -428,8 +492,15 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
                 float tl = tan.Length();
                 Vector2 n = tl > 1e-4f ? new Vector2(-tan.Y, tan.X) / tl : perp;
                 float u = arcTotal > 1f ? cum[k] / arcTotal : 0f;
-                float amp = waveAmp * Pow(u, 1.3f);
-                shifted[k] = pts[k] + n * (amp * Sin(Tau * 1.15f * u - 1.7f * time + r.WavePhase));
+                float offset = waveAmp * Pow(u, 1.3f) * Sin(Tau * 1.15f * u - 1.7f * time + r.WavePhase);
+                if (pulseAmp > 0.5f)
+                {
+                    float d = (u - pulseCenter) / BendPulseWidth;
+                    float packet = Exp(-2.2f * d * d);
+                    float ends = Smooth(u / 0.055f) * Smooth((1f - u) / 0.055f);
+                    offset += r.BendSide * pulseAmp * packet * ends;
+                }
+                shifted[k] = pts[k] + n * offset;
             }
             for (int k = 0; k <= GuideSamples; k++) pts[k] = shifted[k];
             arcTotal = 0f;
@@ -618,6 +689,9 @@ public sealed class DiseaseEffect : SceneEffect, IHasSwappableSlots
         r.TwistPhase = H(23, 0f, Tau);
         r.BreathPhase = H(24, 0f, Tau);
         r.WavePhase = H(25, 0f, Tau);
+        r.BendDuration = H(26, 0.95f, 1.30f);
+        r.BendHeight = H(27, 0.038f, 0.052f);
+        r.BendSide = Sign(s + 28);
 
         r.Started = false;
         r.Entered = false;

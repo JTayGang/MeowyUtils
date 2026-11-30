@@ -2,7 +2,7 @@
   "Author": "Meowmeowmeow Cat",
   "Name": "FPSBooster",
   "Punchline": "Reduce unnecessary rendering work for smoother gameplay.",
-  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, and an experimental 3D PBF particle-fluid surface renderer.",
+  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, and an experimental 3D PBF particle-fluid surface renderer, and a procedural GPU octopus tentacle anatomy/rendering lab using a port of the RealDebuffs Disease tentacle profile.",
   "Tags": [
     "performance",
     "fps",
@@ -21,10 +21,13 @@
     "fluid",
     "3d-fluid",
     "sph",
-    "water"
+    "water",
+    "tentacle",
+    "gpu-rendering",
+    "shaders"
   ],
   "InternalName": "FPSBooster",
-  "AssemblyVersion": "0.3.0.79.0",
+  "AssemblyVersion": "0.3.0.84.0",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "RepoUrl": "https://github.com/JTayGang/MeowyUtils",

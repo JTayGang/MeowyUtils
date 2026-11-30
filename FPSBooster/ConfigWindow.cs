@@ -140,8 +140,10 @@ public sealed class ConfigWindow : Window
         _plugin.NativeTextureLifecycle.StopCapture();
         _plugin.NativeTextureLifecycle.CancelNativeMipPayloadCapture();
         _plugin.NativeProgressiveTexturePreview.Reset();
-        // The 2D Fluid Lab owns the shared borrowed D3D11 device/context used by both
-        // grounded-fluid overlays. Keep it alive while either world-space experiment is active.
+        // Release the GPU tentacle experiment before the shared device can be reset.
+        _plugin.GpuTentacles.OnWindowClosed();
+        // The 2D Fluid Lab owns the shared D3D11 device/context used by the fluid and
+        // GPU tentacle experiments. Keep it alive while another GPU experiment is active.
         if (!_plugin.GroundedFluid.IsOverlayActive && !_plugin.Fluid3D.IsActive)
             _plugin.FluidSimulation.Reset();
         _plugin.Collision.StopLiveSampling();
@@ -277,6 +279,12 @@ public sealed class ConfigWindow : Window
             if (ImGui.BeginTabItem("W0 Liquid Lab"))
             {
                 _plugin.Liquid.Draw();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("GPU Tentacle"))
+            {
+                _plugin.GpuTentacles.Draw();
                 ImGui.EndTabItem();
             }
 

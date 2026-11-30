@@ -1,4 +1,43 @@
-# FPSBooster 0.3.0.79
+# FPSBooster 0.3.0.84
+
+## 0.3.0.84 — Disease tentacle profile fidelity pass
+
+- Replaced the synthetic tentacle's generic lump/noise approximations with a shader-side port of the current `StrokeParasite` profile: the 256×256 `Noise.Value` hash table, quintic interpolation, scrolling lump/wet fields, per-seed phase/offset values, pitch-driven cross-section frame, and open-tip dome length derived from `radius * Taper(reveal)`.
+- Papilla density is now derived from the production thick-tier rule (`step = clamp(diameter * 0.06, 3.5 px, 7.5 px)`, `BumpWave = max(2.60 * step, 0.10 * diameter)`) and exposed as a multiplier rather than an unrelated rib count. Capsule placement retains the production 1.48 × 0.62 lattice, shear/jitter, 20% axial shortening, dorsal mask, and 0.16 radius-height fraction.
+- The GPU frame now reproduces the pitched tube basis from `Row.SinA` / `Row.CosA`, while retaining a 2D synthetic centerline. The ventral sucker rows use the production half-pitch offset, taper-aware 96-step site distribution, radius fade and selected cup-profile rings/normals.
+- Parameters expanded from five to seven `float4` entries to carry the deterministic Disease seed phases, field offsets, flow direction and phase. The CPU still submits only the 64 centerline samples and compact sucker sites; no surface vertices or indices are generated on the CPU.
+- The real Disease `StrokePrimitive`/Row snapshot is not wired yet. This remains a standalone geometry/shader validation with a synthetic path. No player, sync plugin, or production RealDebuffs code is changed.
+- .NET/Dalamud build and first-run D3DCompile validation must be performed on Windows. Build with `dotnet build -c Release` and inspect the preview plus CPU/GPU timing after shader initialization.
+
+## 0.3.0.82 — GPU octopus tentacle anatomy / disease-green material pass
+
+- Reworked the synthetic GPU tentacle from uniform circumferential corrugation into an octopus-inspired anatomy: transverse dorsal folds are localized to the mantle, with three subtler longitudinal cords, per-fold phase/width/height variation, and a smoother ventral surface.
+- Added two separate longitudinal sucker rows on the ventral half. Each cup is oriented to the local tangent/circumferential frame, uses a 12×32 concave surface mesh with a raised lip and depressed bowl, and is reconstructed per instance in the vertex shader. Count is now specified per row.
+- Replaced the original pink-brown material with a procedural disease-green skin shader: layered low/mid/fine mottling, pore/papilla speckle, darker ventral tissue, brighter dorsal fold crests, groove shadows, per-pixel diffuse/specular response and rim highlights on the suckers.
+- Added controls for dorsal fold height/count/width/irregularity, ventral and dorsal microtexture, skin mottling, sucker size/depth, and paired-row separation.
+- Increased the supported geometry range to 512×128 body segments and 48 suckers per row. The preview target is now 1024×682. Default settings are already a high-detail specimen; maximum settings approach 614k vertex invocations per frame.
+- The 64 CPU control samples are reconstructed as a cubic-Hermite centerline on the GPU, avoiding visible linear-segment bends at higher tessellation. Body normals use finite differences of the displaced surface so dorsal folds contribute to lighting instead of looking like texture-only stripes.
+- Still uses only the compact 64-point synthetic animated centerline on the CPU. This remains isolated from the live player, sync plugins and production RealDebuffs; the later integration will feed the existing Disease rig's row/control data.
+- The .NET/Dalamud SDK is unavailable in this environment, so this version is source/structure checked but not build-verified. Build with `dotnet build -c Release`, then validate the first-frame HLSL compile and the max-detail timing in game.
+
+## 0.3.0.81 — GPU Tentacle Lab Vortice descriptor API fix
+
+## 0.3.0.81 — GPU Tentacle Lab Vortice descriptor API fix
+
+- Corrected the D3D11 state descriptor types for the project's Vortice.Direct3D11 3.8.3 dependency: `DepthStencilDescription` and `RasterizerDescription` replace the nonexistent `*StateDescription` names.
+- Uses `DepthStencilDescription.Default` with the local conventional depth-buffer settings (`LessEqual`, depth writes enabled) and `RasterizerDescription.CullNone` for solid, double-sided tentacle geometry.
+- No changes to the shader, geometry generation, Liquid Lab, or production RealDebuffs code.
+- The project could not be compiled in this environment because the .NET SDK is unavailable; verify with `dotnet build -c Release`.
+
+## 0.3.0.80 — GPU Tentacle Lab (procedural D3D11 surface experiment)
+
+- Added an isolated **GPU Tentacle** tab to test a GPU-driven surface renderer without changing the production RealDebuffs project or the working Liquid Lab paths.
+- The CPU generates and uploads only 64 compact centerline samples (position, tangent and base radius). The D3D11 vertex shader reconstructs the tube's triangle list directly from `SV_VertexID`, including taper, elliptical cross-section, twist and procedural rib displacement. No tentacle surface vertices or indices are generated on the CPU or uploaded each frame.
+- Suckers are generated from `SV_InstanceID` as repeated concave cup meshes with raised rims; the same pixel shader shades both body and cups using per-pixel normals, diffuse/specular response and edge fresnel.
+- Draws to a plugin-owned 768×512 RGBA target with its own depth texture. It never binds an FFXIV-owned render target or changes the game's render pipeline. The shared D3D11 device is borrowed from Fluid Lab; the experiment owns and releases its own contexts, shaders, textures, views, states and query objects.
+- Added controls for animation, longitudinal/radial segments, rib amplitude/frequency, twist and sucker count. The UI reports total vertex-shader invocations, CPU control-sample generation/upload/submission time, and asynchronous GPU timestamp-query time. Timestamp polling uses `DoNotFlush` and a four-slot ring so the measurement does not deliberately wait for the GPU.
+- The current shape is a synthetic, adjustable tentacle rather than the live Disease rig. The experiment validates the compact-control-data → GPU surface-reconstruction architecture; a later integration would replace the synthetic 64 samples with the existing Disease `Row`/`P`/`T`/`Radius` snapshot while retaining GPU reconstruction, ribbing and lighting.
+- To test: build, open **GPU Tentacle**, press **Initialize shared D3D11 resources**, then inspect the preview while changing resolution and rib/sucker controls. Compare CPU setup/submission and GPU execution time as geometry complexity changes. Build and in-game validation are required; this archive has not been compiled in the current environment.
 
 ## 0.3.0.79 — W0 Liquid Lab live skeleton anchors
 
@@ -462,6 +501,16 @@ The inspector reports binder types and settings, including `BnVr=3`, AVFX-wide C
 - The plugin-owned D3D11 preview does not prove that FFXIV can progressively load its own texture resources.
 - Camera-binder injection is confirmed for the tested template/target combination, but AVFX compatibility remains asset-dependent.
 - Keep tests to one or a few VFX instances and clear them before changing zones or unloading.
+
+## 0.3.0.83 — Disease tentacle shape port
+
+- Ported the current `StrokeParasite` body profile into the GPU Tentacle Lab while retaining a synthetic, isolated centerline.
+- Body radius uses the production open-tentacle taper (`TipFrac = 0.075`, exponent `0.78`), slow swell, pitch/perspective response, low-frequency lump field and rounded end caps.
+- Dorsal relief uses the production papilla model: deterministic jittered axial capsules, three-cell axial candidate search, shortened capsule length (`0.80`), width taper and a smooth ventral exclusion boundary derived from the two sucker rows.
+- Sucker sites now use the production 96-step taper-aware placement profile, `0.884`-diameter pitch, `1.35`-pitch root offset and half-pitch row stagger. Cups use the selected 10 rings from the production 15-ring cup profile, with matching profile normals, `0.51` radius fraction and `1.20` lift.
+- Control texture expanded to four rows: 64 centerline samples, 64 tangent samples, then compact U/scale site rows for each sucker belt. The CPU still does not build body or cup surface vertices.
+- Kept the GPU renderer, material shader, private depth buffer, asynchronous timestamp queries and plugin-owned render target isolated from RealDebuffs and FFXIV.
+- This is a formula/shape port for the GPU specimen, not a live `StrokePrimitive`/Disease rig integration. The path still comes from the lab's synthetic 64-sample centerline; the next step is to upload the real Disease `Row` data.
 
 ## Milestones
 

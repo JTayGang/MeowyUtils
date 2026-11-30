@@ -1,4 +1,51 @@
-# FPSBooster 0.3.0.79: RD Research and W0 Liquid Lab, tester notes
+# FPSBooster 0.3.0.84: GPU Disease Tentacle Shape Port and previous research
+
+## GPU Tentacle Lab — Disease profile fidelity pass (0.3.0.84)
+
+This update tightens the synthetic GPU tentacle against the November 29 `StrokeParasite` implementation.
+
+- `Taper(u)` uses the production open-arm profile. The tip dome uses the production cap length (`Radius * Taper(reveal)`; fully revealed in this specimen) and a flush root.
+- The 3D tube frame now uses the production pitch law and `Row.SinA` / `Row.CosA` basis. The path remains a 2D synthetic centerline; depth/pitch is reconstructed by the shader.
+- `Noise.Value` is ported with the same 256×256 deterministic hash table, quintic interpolation, 256-cell wrap and 1.25 amplitude. `FillRow`'s scroll direction, lump field and wet field use the same scale/thresholds, seeded phase values and offsets.
+- Papilla spatial frequency is derived from the production thick-tier `step` and `BumpWave` formulas. The density control scales that production baseline. Papilla capsules preserve the production lattice dimensions, jitter/shear, dorsal boundary and 0.80 axial-length multiplier.
+- Sucker sites use the production 96-step taper/tip-spacing distribution, half-pitch row offset, root spacing, tip cutoff, radius fraction and lift. The selected ten rings and their normals are taken from the production fifteen-ring cup profile.
+- Parameter texture is now 7×1 `float4`; control data remains 64×4 `float4`. CPU work is still limited to the 64 synthetic path samples and compact cup-site arrays. GPU body and cup surface geometry is reconstructed from vertex/instance IDs.
+
+Validation still required on Windows: `dotnet build -c Release`, first-run shader compilation, cup/backface/depth inspection, and CPU/GPU timestamp capture. The live Disease `Row` snapshot is not integrated yet. Production RealDebuffs code remains untouched.
+
+---
+
+## GPU Tentacle Lab — Disease shape port (0.3.0.83)
+
+Purpose: move the existing Disease/`StrokeParasite` body and sucker morphology onto the GPU while keeping the experiment isolated from the production plugin. The GPU specimen still uses its own animated synthetic centerline; it is not yet connected to the live Disease rig.
+
+### Ported production shape rules
+
+- Open-arm taper: `Lerp(0.075, 1, Pow(Saturate(1-u), 0.78))`.
+- Body radius: slow swell, pitch/perspective modulation and a low-frequency lump field based on the `StrokeParasite.FillRow` profile.
+- Papillae: deterministic capsule field from `PapillaHeight`, with `pitchAlong=1.48`, `pitchAround=0.62`, bounded row/cell jitter, shear, the same rounded-end distance construction, and the latest `0.80` axial-length multiplier. The dorsal gate uses the boundary derived from `SuckerRowAngle=0.72`, `SuckerRadiusFrac=0.51` and the extra `0.10` rad margin; the sucker-bearing ventrum remains smooth.
+- Suckers: 96-step taper-aware site distribution, `SuckerPitch=0.884`, `SuckerFirst=1.35`, second row offset by half a pitch, `0.51` static radius fraction and `1.20` lift. The shader uses the same selected 10 rings from the production 15-ring cup profile and the corresponding profile normals.
+
+### GPU data contract
+
+- Parameter texture: 5 `float4` entries (time/pose, tessellation/count/irregularity, papilla profile, ventral/material values/path length, cup scale/roughness).
+- Control texture: 64×4 `float4` entries. Rows 0/1 contain path positions/radius and tangents. Rows 2/3 contain per-row sucker U coordinates and the static-profile cup scale.
+- CPU prepares only the 64 control samples and the compact sucker site lists. Body surface vertices and the 10×32 cup grids are generated in the vertex shaders using `SV_VertexID` and `SV_InstanceID`.
+- The body and cups render into the existing plugin-owned target with a private depth buffer; GPU timestamps remain asynchronous.
+
+### Build / test
+
+1. `dotnet build -c Release`.
+2. Open **GPU Tentacle**, initialize shared D3D11 resources, and enable animation/rendering.
+3. Compare the dorsal papillae distribution, smooth sucker zone, both offset cup rows, tapered tip and cup shrink/fade near the tip.
+4. Try low and maximum tessellation; report CPU setup/submission, GPU execution, actual rendered cup count, and a screenshot.
+
+Do not describe this as a live Disease port yet. The CPU centerline is still synthetic. Once the shape/shader and timing are validated, replace only that path input with the production `Row` snapshot (`P`, `T`, `Radius`, `Psi`, `SinA`, `CosA`, `LumpTilt`, caps/reveal), preserving the GPU mesh generation.
+
+The current build environment has no .NET/Dalamud SDK or Windows D3D shader compiler, so this source package is structurally checked but not compiled or runtime-validated here. D3DCompile runs at plugin startup in game; send any exact compiler diagnostic if the shader fails.
+
+
+---
 
 Purpose: turn the open questions in the RealDebuffs plan (Part III, section III.5 and the gate table III.8) into data. Nothing here changes RealDebuffs.
 

@@ -15,7 +15,7 @@ namespace FPSBooster;
 /// OMSetRenderTargets calls on Dalamud's immediate context, AddRefs candidate DSVs,
 /// and later inspects their resources on the UI/render thread. It never binds a game
 /// render target or depth view. A read-only shader-resource view is created for diagnostic
-/// preview and for Grounded Fluid's plugin-owned depth-aware composite. The game depth
+/// preview and for Liquid Lab's plugin-owned depth-aware composite. The game depth
 /// resource is sampled but never used as an output target.
 /// </summary>
 public sealed unsafe class SceneDepthCaptureProbe : IDisposable
@@ -213,7 +213,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     {
         ImGui.Separator();
         ImGui.Text("Scene depth diagnostics");
-        ImGui.TextWrapped("Opt-in D3D11 instrumentation. Captures scene depth-stencil candidates, selects a viewport-matching resource, and creates a read-only SRV. A plugin-owned shader converts single-channel R16/R24/R32 depth into grayscale for inspection; Grounded Fluid can also sample the selected SRV for per-pixel occlusion. The game depth texture is never written.");
+        ImGui.TextDisabled("Captures a read-only scene-depth view for inspection and Liquid Lab occlusion.");
 
         if (!IsCapturing)
         {
@@ -248,7 +248,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         ImGui.Separator();
         ImGui.Text("Depth source selection");
         ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Automatic viewport-matching selection is locked.");
-        ImGui.TextDisabled($"Eligible choices in latest frame: {_eligibleCandidateCount}. Manual candidates are intentionally disabled because the alternate passes produced unstable camera-dependent artifacts.");
+        ImGui.TextDisabled($"Eligible candidates: {_eligibleCandidateCount} · manual selection disabled.");
 
         ImGui.Separator();
         ImGui.Text("Selected depth SRV");
@@ -257,7 +257,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         ImGui.TextDisabled(_previewRenderer.Status);
         if (_previewRenderer.IsAvailable)
         {
-            ImGui.TextDisabled("Depth visualization: reversed-Z grayscale (nearer values brighter); gamma-expanded for visibility. This is a diagnostic conversion into a plugin-owned texture.");
+            ImGui.TextDisabled("Reversed-Z grayscale preview · nearer values are brighter.");
             ImGui.Image(_previewRenderer.TextureId, _previewRenderer.ImageSize(480f));
         }
         else if (_selectedDepthSrv != 0 && _selectedSampleCount > 1)

@@ -12,6 +12,7 @@ using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using CharacterBase = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase;
 using Skeleton = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Skeleton;
 using HavokPose = FFXIVClientStructs.Havok.Animation.Rig.hkaPose;
+using NativeMatrix4x4 = FFXIVClientStructs.FFXIV.Common.Math.Matrix4x4;
 
 namespace FPSBooster;
 
@@ -24,7 +25,6 @@ public sealed unsafe class LiquidLab : IDisposable
 {
     private enum Kind { Blood, Water, Slime }
     private enum Mode { Manual, AutoStatus }
-    private enum MatrixSource { Live, Previous, BindSnapshot }
 
     private const int MaxDrops = 192;
     private const int MaxSplash = 256;
@@ -32,10 +32,14 @@ public sealed unsafe class LiquidLab : IDisposable
     private const int N = 40;                       // cells per pool side
     private const float CellSize = 0.06f;           // yalms
     private const float PoolHalf = N * CellSize * 0.5f;
+    // The GPU puddle pass packs pools with these exact dimensions; a mismatch fails the build (constant divide-by-zero).
+    private const int GpuPackingGuard = 1 / (N == PuddleGpuData.GridCells && MaxPools <= PuddleGpuData.MaxPuddles && CellSize == PuddleGpuData.CellSize ? 1 : 0);
     private const float CellArea = CellSize * CellSize;
     private const float PoolStep = 1f / 30f;
     private const float Gravity = 9.8f;
     private const float RimDrain = 0.35f;
+    private const float DryThreshold = 2e-5f;       // film thinner than this (yalms) counts as bare ground
+    private const float EdgeDryBoost = 2.0f;         // evaporation multiplier gained by a cell as its neighbours go dry: x(1 + boost * dryFraction)
     private const int MaxRaysPerFrame = 8;
     private const int MaxSpawnPerFrame = 6;
     private const int GridVerts = (N + 1) * (N + 1);
@@ -43,13 +47,36 @@ public sealed unsafe class LiquidLab : IDisposable
     private static readonly string[] BloodKeywords = { "bleed", "hemorrhage" };
     private static readonly string[] WaterKeywords = { "dropsy", "drowning", "drenched", "waterlogged", "flooded" };
 
-    private static readonly string[] AnchorNames = { "Head", "Chest", "Left hand", "Right hand", "Hem" };
+    private static readonly string[] AnchorNames = { "Mouth", "Chest", "Left hand", "Right hand", "Hem" };
     private static readonly float[] AnchorRight = { 0.00f, 0.00f, -0.40f, 0.40f, 0.00f };
-    private static readonly float[] AnchorUp = { 0.96f, 0.68f, 0.50f, 0.50f, 0.28f };
-    private static readonly float[] AnchorForward = { 0.00f, 0.14f, 0.12f, 0.12f, 0.05f };
+    private static readonly float[] AnchorUp = { 0.90f, 0.68f, 0.50f, 0.50f, 0.28f };
+    private static readonly float[] AnchorForward = { 0.06f, 0.14f, 0.12f, 0.12f, 0.05f };
+    // Prefer the Dawntrail lower-center opening-lip pair: it places the drip origin on the
+    // lower mouth edge. Other lip pairs remain as compatibility fallbacks for older/custom rigs.
+    private static readonly (string Left, string Right)[] MouthBonePairs =
+    {
+        ("j_f_dlip_02_l", "j_f_dlip_02_r"),
+        ("j_f_dlip_01_l", "j_f_dlip_01_r"),
+        ("j_f_dlip_l", "j_f_dlip_r"),
+        ("j_f_ulip_02_l", "j_f_ulip_02_r"),
+        ("j_f_ulip_01_l", "j_f_ulip_01_r"),
+        ("j_f_ulip_l", "j_f_ulip_r"),
+        ("n_f_ulip_l", "n_f_ulip_r"),
+        ("j_f_lip_l", "j_f_lip_r"),
+        ("n_f_lip_l", "n_f_lip_r"),
+    };
+    private static readonly string[] MouthSingleBoneCandidates =
+    {
+        "j_f_dlip_02_l", "j_f_dlip_02_r", "j_f_dlip_01_l", "j_f_dlip_01_r",
+        "j_f_dlip_l", "j_f_dlip_r", "j_f_dlip",
+        "j_f_ulip_02_l", "j_f_ulip_02_r", "j_f_ulip_01_l", "j_f_ulip_01_r",
+        "n_f_ulip_l", "n_f_ulip_r", "j_f_ulip_l", "j_f_ulip_r",
+        "j_f_ulip", "n_f_ulip", "j_f_lip_l", "j_f_lip_r", "n_f_lip_l", "n_f_lip_r",
+    };
     private static readonly string[][] AnchorBoneCandidates =
     {
-        new[] { "j_kao", "j_kubi" },
+        // Mouth is resolved separately from lip bones; it never uses a jaw/chin substitute.
+        Array.Empty<string>(),
         new[] { "j_sebo_c", "j_sebo_b", "j_sebo_a", "n_hara" },
         new[] { "j_te_l", "n_hte_l", "n_hhiji_l", "j_ude_b_l", "j_ude_a_l" },
         new[] { "j_te_r", "n_hte_r", "n_hhiji_r", "j_ude_b_r", "j_ude_a_r" },
@@ -84,18 +111,19 @@ public sealed unsafe class LiquidLab : IDisposable
         public double Present;
         public int MinU = int.MaxValue, MaxU = -1, MinV = int.MaxValue, MaxV = -1;
         public double StepAccumulator;
+        public int SeedU, SeedV;   // offsets into DryRoughness so neighbouring pools do not dry in the same pattern
     }
 
     private struct PlayerState
     {
         public Vector3 Position, Forward, Right, Velocity;
-        public Vector3 HeadAnchor, ChestAnchor, LeftHandAnchor, RightHandAnchor, HemAnchor;
+        public Vector3 MouthAnchor, ChestAnchor, LeftHandAnchor, RightHandAnchor, HemAnchor;
         public float Height;
         public int BloodStacks, WaterStacks, SkeletonAnchorMask;
 
         public readonly Vector3 GetSkeletonAnchor(int anchor) => anchor switch
         {
-            0 => HeadAnchor,
+            0 => MouthAnchor,
             1 => ChestAnchor,
             2 => LeftHandAnchor,
             3 => RightHandAnchor,
@@ -138,11 +166,19 @@ public sealed unsafe class LiquidLab : IDisposable
     private readonly int[] _anchorPartialSkeleton = { -1, -1, -1, -1, -1 };
     private readonly int[] _anchorBoneIndex = { -1, -1, -1, -1, -1 };
     private readonly string[] _anchorBoneName = { "", "", "", "", "" };
+    private readonly int[] _anchorSecondaryPartialSkeleton = { -1, -1, -1, -1, -1 };
+    private readonly int[] _anchorSecondaryBoneIndex = { -1, -1, -1, -1, -1 };
+    private readonly string[] _anchorSecondaryBoneName = { "", "", "", "", "" };
+    private Vector3 _lastMouthAnchor;
+    private bool _hasLastMouthAnchor;
+    private bool _showMouthAttachmentDiagnostics = true;
+    private Vector3 _mouthAttachWorld;
+    private bool _mouthAttachWorldValid;
+    private string _mouthAttachmentStatus = "Waiting for native attachment data.";
+    private string _mouthAnchorSource = "Waiting for a live lower-lip bone pose.";
     private PlayerState _framePlayerState;
     private bool _hasFramePlayerState;
     private string _skeletonStatus = "Waiting for the local character skeleton.";
-    private bool _hasPrevMatrix;
-    private Matrix4x4 _previousViewProjection;
     private long _lastTickSequence;
     private int _pendingBurst;
     private int _raysThisFrame;
@@ -155,7 +191,6 @@ public sealed unsafe class LiquidLab : IDisposable
     private double _ledgerAdded, _ledgerEvaporated, _ledgerEvicted;
     private string _status = "Off.";
     private string _lightStatus = "";
-    private string _matrixStatus = "";
     private string _depthStatus = "Waiting for scene-depth capture.";
     private string _copyStatus = "";
     private Kind _activeKind = Kind.Blood;
@@ -167,10 +202,9 @@ public sealed unsafe class LiquidLab : IDisposable
     private Mode _mode = Mode.Manual;
     private Kind _manualKind = Kind.Blood;
     private bool _manualDripping = true;
-    private readonly bool[] _anchorOn = { false, true, false, false, false };
+    private readonly bool[] _anchorOn = { true, false, false, false, false };
     private readonly float[] _anchorRate = { 1f, 1.5f, 1f, 1f, 1f };
     private bool _showAnchors = true;
-    private bool _flipFacing;
     private float _dropRadius = 0.03f;
     private float _inheritVelocity = 0.8f;
     private float _jitter = 0.25f;
@@ -179,15 +213,18 @@ public sealed unsafe class LiquidLab : IDisposable
     private float _dryMultiplier = 1f;
     private float _crustSeconds = 60f;
     private float _evictDistance = 80f;
-    private float _fallbackHeight = 1.8f;
-    private MatrixSource _matrixSource = MatrixSource.Live;
     private bool _useGameLight = true;
     private float _lightAzimuth = 40f, _lightElevation = 50f;
     private float _gloss = 1f, _shininess = 90f, _relief = 8f, _ambient = 0.62f, _opacity = 1f;
     private bool _showPoolBounds;
     private bool _depthOcclusionEnabled = true;
-    private float _depthBias = 0.0000001f;
     private bool _conservativeDepthSample;
+    private bool _gpuPuddles = true;                   // per-pixel GPU puddle surface (falls back to the CPU mesh automatically)
+    private float _puddleEdge = 0.15f;                 // rim position, as a fraction of the liquid's contact thickness
+    private float _puddleSoft = 0.60f;                 // rim feather, as a fraction of the contact thickness
+    private bool _showDepthRejects;
+    private const float PuddleLift = 0.005f;           // yalms the GPU puddle plane sits above the collision hit
+    private const float FallbackAnchorHeight = 1.8f;   // used only when both native player-height values are invalid
 
     public LiquidLab(IObjectTable objects, IClientState clientState, IDataManager data, RealDebuffsResearch research,
         SceneDepthCaptureProbe depth, FluidSimulationProbe fluid)
@@ -328,9 +365,8 @@ public sealed unsafe class LiquidLab : IDisposable
 
         float virtualHeight = obj->GetHeight();
         float fieldHeight = obj->Height;
-        float height = UsableHeight(virtualHeight) ? virtualHeight : (UsableHeight(fieldHeight) ? fieldHeight : _fallbackHeight);
+        float height = UsableHeight(virtualHeight) ? virtualHeight : (UsableHeight(fieldHeight) ? fieldHeight : FallbackAnchorHeight);
 
-        if (_flipFacing) rotation += MathF.PI;
         Vector3 forward = new(MathF.Sin(rotation), 0f, MathF.Cos(rotation));
         Vector3 right = new(-MathF.Cos(rotation), 0f, MathF.Sin(rotation));
 
@@ -481,6 +517,15 @@ public sealed unsafe class LiquidLab : IDisposable
         Array.Fill(_anchorPartialSkeleton, -1);
         Array.Fill(_anchorBoneIndex, -1);
         Array.Fill(_anchorBoneName, string.Empty);
+        Array.Fill(_anchorSecondaryPartialSkeleton, -1);
+        Array.Fill(_anchorSecondaryBoneIndex, -1);
+        Array.Fill(_anchorSecondaryBoneName, string.Empty);
+        _lastMouthAnchor = default;
+        _hasLastMouthAnchor = false;
+        _mouthAttachWorld = default;
+        _mouthAttachWorldValid = false;
+        _mouthAttachmentStatus = "Waiting for native attachment data.";
+        _mouthAnchorSource = "Waiting for a live lower-lip bone pose.";
         _skeletonStatus = "Skeleton map reset; waiting for a live pose.";
     }
 
@@ -500,6 +545,7 @@ public sealed unsafe class LiquidLab : IDisposable
         {
             bool complete = true;
             for (int i = 0; i < 5; i++) complete &= _anchorBoneIndex[i] >= 0;
+            // If the mouth bones are not present yet, retry periodically as the face partial can load later.
             if (complete || (++_anchorMapRetryCounter % 90) != 0) return;
         }
 
@@ -509,6 +555,11 @@ public sealed unsafe class LiquidLab : IDisposable
         Array.Fill(_anchorPartialSkeleton, -1);
         Array.Fill(_anchorBoneIndex, -1);
         Array.Fill(_anchorBoneName, string.Empty);
+        Array.Fill(_anchorSecondaryPartialSkeleton, -1);
+        Array.Fill(_anchorSecondaryBoneIndex, -1);
+        Array.Fill(_anchorSecondaryBoneName, string.Empty);
+        _mouthAnchorSource = "Scanning loaded partial skeletons for lower-lip bones.";
+        _hasLastMouthAnchor = false;
 
         int partialCount = Math.Min((int)skeleton->PartialSkeletonCount, 32);
         if (skeleton->PartialSkeletons == null || partialCount == 0)
@@ -527,33 +578,64 @@ public sealed unsafe class LiquidLab : IDisposable
             validPoses++;
         }
 
-        for (int anchor = 0; anchor < 5; anchor++)
+        // Resolve the mouth from the lower-center opening-lip pair first. Averaging the pair
+        // centers the drip origin on the lower mouth edge; other lip pairs are compatibility fallbacks.
+        bool mouthPairFound = false;
+        foreach (var pair in MouthBonePairs)
+        {
+            if (!TryFindSkeletonBone(skeleton, partialCount, pair.Left, out int leftPartial, out int leftBone)) continue;
+            if (!TryFindSkeletonBone(skeleton, partialCount, pair.Right, out int rightPartial, out int rightBone)) continue;
+
+            _anchorPartialSkeleton[0] = leftPartial;
+            _anchorBoneIndex[0] = leftBone;
+            _anchorBoneName[0] = pair.Left;
+            _anchorSecondaryPartialSkeleton[0] = rightPartial;
+            _anchorSecondaryBoneIndex[0] = rightBone;
+            _anchorSecondaryBoneName[0] = pair.Right;
+            mouthPairFound = true;
+            break;
+        }
+
+        if (!mouthPairFound)
+        {
+            foreach (string candidate in MouthSingleBoneCandidates)
+            {
+                if (!TryFindSkeletonBone(skeleton, partialCount, candidate, out int partialIndex, out int boneIndex)) continue;
+                _anchorPartialSkeleton[0] = partialIndex;
+                _anchorBoneIndex[0] = boneIndex;
+                _anchorBoneName[0] = candidate;
+                break;
+            }
+        }
+
+        for (int anchor = 1; anchor < 5; anchor++)
         {
             string[] candidates = AnchorBoneCandidates[anchor];
 
-            // These are body anchors, so prefer the primary body partial (index 0). Only fall back
-            // to secondary partials when the active model does not expose the bone there.
-            for (int partialPass = 0; partialPass < partialCount && _anchorBoneIndex[anchor] < 0; partialPass++)
+            // Body anchors prefer the primary body partial (index 0). Only fall back to secondary
+            // partials when the active model does not expose the bone there.
+            foreach (string candidate in candidates)
             {
-                int partialIndex = partialPass == 0 ? 0 : partialPass;
-                var partial = &skeleton->PartialSkeletons[partialIndex];
-                HavokPose* pose = partial->GetHavokPose(0);
-                if (pose == null || pose->Skeleton == null) continue;
-                int boneCount = Math.Min(pose->Skeleton->Bones.Length, 2048);
-
-                for (int candidate = 0; candidate < candidates.Length && _anchorBoneIndex[anchor] < 0; candidate++)
-                {
-                    for (int boneIndex = 0; boneIndex < boneCount; boneIndex++)
-                    {
-                        string? name = pose->Skeleton->Bones[boneIndex].Name.String;
-                        if (!string.Equals(name, candidates[candidate], StringComparison.OrdinalIgnoreCase)) continue;
-                        _anchorPartialSkeleton[anchor] = partialIndex;
-                        _anchorBoneIndex[anchor] = boneIndex;
-                        _anchorBoneName[anchor] = name;
-                        break;
-                    }
-                }
+                if (!TryFindSkeletonBone(skeleton, partialCount, candidate, out int partialIndex, out int boneIndex)) continue;
+                _anchorPartialSkeleton[anchor] = partialIndex;
+                _anchorBoneIndex[anchor] = boneIndex;
+                _anchorBoneName[anchor] = candidate;
+                break;
             }
+        }
+
+        // Never substitute a jaw/chin bone for the mouth. If this rig exposes no lip bone,
+        // AnchorPosition uses the height-based mouth estimate instead. A chin bone can sit
+        // visibly below the lips and was indistinguishable from a failed mouth placement.
+        if (_anchorBoneIndex[0] >= 0)
+        {
+            _mouthAnchorSource = _anchorSecondaryBoneIndex[0] >= 0
+                ? $"Lip pair {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]} (P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]} and P{_anchorSecondaryPartialSkeleton[0]}/B{_anchorSecondaryBoneIndex[0]})"
+                : $"Single lip bone {_anchorBoneName[0]} (P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]})";
+        }
+        else
+        {
+            _mouthAnchorSource = "No matching lip bones found; using the height-based mouth estimate (no jaw/chin fallback).";
         }
 
         int resolved = 0;
@@ -562,17 +644,261 @@ public sealed unsafe class LiquidLab : IDisposable
         {
             if (_anchorBoneIndex[anchor] < 0)
             {
-                details.Append(AnchorNames[anchor]).Append("=fallback; ");
+                details.Append(AnchorNames[anchor]).Append(anchor == 0
+                    ? "=height estimate (no lip bone found); "
+                    : "=height estimate; ");
                 continue;
             }
             resolved++;
             details.Append(AnchorNames[anchor]).Append('=').Append(_anchorBoneName[anchor])
                 .Append(" (P").Append(_anchorPartialSkeleton[anchor]).Append("/B")
-                .Append(_anchorBoneIndex[anchor]).Append("); ");
+                .Append(_anchorBoneIndex[anchor]).Append(')');
+            if (_anchorSecondaryBoneIndex[anchor] >= 0)
+            {
+                details.Append(" + ").Append(_anchorSecondaryBoneName[anchor])
+                    .Append(" (P").Append(_anchorSecondaryPartialSkeleton[anchor]).Append("/B")
+                    .Append(_anchorSecondaryBoneIndex[anchor]).Append(')');
+            }
+            if (anchor == 0 && _anchorPartialSkeleton[0] > 0)
+            {
+                var facePartial = &skeleton->PartialSkeletons[_anchorPartialSkeleton[0]];
+                details.Append(" [P").Append(_anchorPartialSkeleton[0])
+                    .Append(" attached to P0: face bone ").Append(facePartial->ConnectedBoneIndex)
+                    .Append(" -> body bone ").Append(facePartial->ConnectedParentBoneIndex).Append(']');
+            }
+            details.Append("; ");
         }
 
-        _skeletonStatus = $"Live skeleton: {resolved}/5 anchors mapped across {partialCount} partial skeletons ({validPoses} active poses). {details}";
+        _skeletonStatus = $"Live skeleton: {resolved}/5 anchors mapped across {partialCount} partial skeletons ({validPoses} partials have pose slot 0). {details}";
     }
+
+    private static bool TryFindSkeletonBone(Skeleton* skeleton, int partialCount, string candidate, out int partialIndex, out int boneIndex)
+    {
+        partialIndex = -1;
+        boneIndex = -1;
+        if (skeleton == null || skeleton->PartialSkeletons == null) return false;
+
+        for (int partialPass = 0; partialPass < partialCount; partialPass++)
+        {
+            int currentPartial = partialPass == 0 ? 0 : partialPass;
+            var partial = &skeleton->PartialSkeletons[currentPartial];
+            HavokPose* pose = partial->GetHavokPose(0);
+            if (pose == null || pose->Skeleton == null) continue;
+            int boneCount = Math.Min(pose->Skeleton->Bones.Length, 2048);
+            for (int index = 0; index < boneCount; index++)
+            {
+                string? name = pose->Skeleton->Bones[index].Name.String;
+                if (!string.Equals(name, candidate, StringComparison.OrdinalIgnoreCase)) continue;
+                partialIndex = currentPartial;
+                boneIndex = index;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A character's face is normally a separate partial skeleton (commonly P1) attached to
+    // the body skeleton (P0). AccessBoneModelSpace returns coordinates in that partial's own
+    // model space, so convert through its ConnectedBoneIndex/ConnectedParentBoneIndex pair
+    // before applying the character draw object's world transform.
+    private static Matrix4x4 BoneTransformToMatrix(FFXIVClientStructs.Havok.Common.Base.Math.QsTransform.hkQsTransformf* transform)
+    {
+        var translation = new Vector3(transform->Translation.X, transform->Translation.Y, transform->Translation.Z);
+        var rotation = new Quaternion(transform->Rotation.X, transform->Rotation.Y, transform->Rotation.Z, transform->Rotation.W);
+        var scale = new Vector3(transform->Scale.X, transform->Scale.Y, transform->Scale.Z);
+        Matrix4x4 matrix = Matrix4x4.CreateScale(scale) * Matrix4x4.CreateFromQuaternion(rotation);
+        matrix.Translation = translation;
+        return matrix;
+    }
+
+    // Resolve a native attach-table slot back to the owning partial-skeleton bone.
+    private static bool TryFindAttachBoneIndex(
+        Skeleton* skeleton, int partialIndex, int boneIndex, out int attachBoneIndex)
+    {
+        attachBoneIndex = -1;
+        if (skeleton == null || skeleton->AttachBoneMasks == null || skeleton->AttachBones == null)
+            return false;
+
+        int count = Math.Min((int)skeleton->AttachBoneCount, 2048);
+        for (int i = 0; i < count; i++)
+        {
+            var mask = skeleton->AttachBoneMasks[i];
+            if (mask.PartialSkeletonIdx != partialIndex || mask.BoneIdx != boneIndex) continue;
+            attachBoneIndex = i;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryGetNativeAttachWorldMatrix(
+        CharacterBase* characterBase, Skeleton* skeleton, int partialIndex, int boneIndex,
+        out Matrix4x4 worldMatrix, out int attachBoneIndex)
+    {
+        worldMatrix = Matrix4x4.Identity;
+        attachBoneIndex = -1;
+        if (characterBase == null || !TryFindAttachBoneIndex(skeleton, partialIndex, boneIndex, out attachBoneIndex))
+            return false;
+
+        // The index passed to GetAttachBoneWorldTransform is the native attach-table slot,
+        // not the raw Havok bone index. TryFindAttachBoneIndex resolves that mapping.
+        if (!characterBase->HasAttachBone(attachBoneIndex))
+            return false;
+
+        NativeMatrix4x4 nativeMatrix = default;
+        NativeMatrix4x4* result = characterBase->GetAttachBoneWorldTransform(&nativeMatrix, attachBoneIndex);
+        if (result == null) return false;
+        worldMatrix = (Matrix4x4)(*result);
+        return IsFinite(worldMatrix);
+    }
+
+    // The face partial's lip bones are in face-model space. First ask DrawObject for the
+    // native world transform of the face partial's own connected bone. This is preferable
+    // to rebuilding the partial-skeleton hierarchy ourselves. If that face bone is not
+    // exposed in the native attach table, use the parent body attachment as a fallback.
+    private bool TryGetNativeAttachedMouthWorld(
+        CharacterBase* characterBase, Skeleton* skeleton, out Vector3 worldPosition)
+    {
+        worldPosition = default;
+        _mouthAttachWorldValid = false;
+        if (characterBase == null || skeleton == null || skeleton->PartialSkeletons == null)
+        {
+            _mouthAttachmentStatus = "Native mouth attachment unavailable: character skeleton is missing.";
+            return false;
+        }
+
+        int faceIndex = _anchorPartialSkeleton[0];
+        int leftBone = _anchorBoneIndex[0];
+        int rightBone = _anchorSecondaryBoneIndex[0];
+        if (faceIndex <= 0 || leftBone < 0 || rightBone < 0 || faceIndex >= skeleton->PartialSkeletonCount)
+        {
+            _mouthAttachmentStatus = "Native mouth attachment requires a paired lower-lip mapping on a face partial skeleton.";
+            return false;
+        }
+
+        var facePartial = &skeleton->PartialSkeletons[faceIndex];
+        int faceAttachBone = facePartial->ConnectedBoneIndex;
+        int bodyAttachBone = facePartial->ConnectedParentBoneIndex;
+        HavokPose* facePose = facePartial->GetHavokPose(0);
+        if (facePose == null || facePose->Skeleton == null
+            || faceAttachBone < 0 || faceAttachBone >= facePose->Skeleton->Bones.Length
+            || leftBone >= facePose->Skeleton->Bones.Length || rightBone >= facePose->Skeleton->Bones.Length)
+        {
+            _mouthAttachmentStatus = "Native mouth attachment unavailable: face pose slot 0 or connection bones are invalid.";
+            return false;
+        }
+
+        var faceAttachTransform = facePose->AccessBoneModelSpace(faceAttachBone, HavokPose.PropagateOrNot.Propagate);
+        var leftTransform = facePose->AccessBoneModelSpace(leftBone, HavokPose.PropagateOrNot.Propagate);
+        var rightTransform = facePose->AccessBoneModelSpace(rightBone, HavokPose.PropagateOrNot.Propagate);
+        if (faceAttachTransform == null || leftTransform == null || rightTransform == null)
+        {
+            _mouthAttachmentStatus = "Native mouth attachment unavailable: face model-space transforms are null.";
+            return false;
+        }
+
+        Matrix4x4 faceAttachModel = BoneTransformToMatrix(faceAttachTransform);
+        if (!Matrix4x4.Invert(faceAttachModel, out Matrix4x4 faceModelToAttach))
+        {
+            _mouthAttachmentStatus = "Native mouth attachment unavailable: face attachment transform is singular.";
+            return false;
+        }
+
+        Vector3 leftFaceModel = new(leftTransform->Translation.X, leftTransform->Translation.Y, leftTransform->Translation.Z);
+        Vector3 rightFaceModel = new(rightTransform->Translation.X, rightTransform->Translation.Y, rightTransform->Translation.Z);
+        Vector3 leftAttachLocal = Vector3.Transform(leftFaceModel, faceModelToAttach);
+        Vector3 rightAttachLocal = Vector3.Transform(rightFaceModel, faceModelToAttach);
+        Vector3 mouthAttachLocal = (leftAttachLocal + rightAttachLocal) * 0.5f;
+
+        Matrix4x4 attachWorld;
+        int nativeAttachSlot;
+        string attachSource;
+        if (TryGetNativeAttachWorldMatrix(characterBase, skeleton, faceIndex, faceAttachBone,
+                out attachWorld, out nativeAttachSlot))
+        {
+            attachSource = $"native face attachment P{faceIndex}/B{faceAttachBone}, slot {nativeAttachSlot}";
+        }
+        else if (TryGetNativeAttachWorldMatrix(characterBase, skeleton, 0, bodyAttachBone,
+                     out attachWorld, out nativeAttachSlot))
+        {
+            attachSource = $"native parent attachment P0/B{bodyAttachBone}, slot {nativeAttachSlot}";
+        }
+        else
+        {
+            _mouthAttachmentStatus = $"Native mouth attachment unavailable: neither face P{faceIndex}/B{faceAttachBone} "
+                + $"nor parent P0/B{bodyAttachBone} resolved to a valid native attach-table entry.";
+            return false;
+        }
+
+        worldPosition = Vector3.Transform(mouthAttachLocal, attachWorld);
+        if (!IsFinite(worldPosition))
+        {
+            _mouthAttachmentStatus = "Native mouth attachment produced a non-finite world position.";
+            return false;
+        }
+
+        _mouthAttachWorld = new Vector3(attachWorld.M41, attachWorld.M42, attachWorld.M43);
+        _mouthAttachWorldValid = IsFinite(_mouthAttachWorld);
+        _mouthAttachmentStatus = $"Using {attachSource}; face connection P{faceIndex}/B{faceAttachBone} -> "
+            + $"P0/B{bodyAttachBone}. Lower-lip offset in face-attach space: "
+            + $"{mouthAttachLocal.X:F3}, {mouthAttachLocal.Y:F3}, {mouthAttachLocal.Z:F3}.";
+        return true;
+    }
+
+    private static bool IsFinite(Matrix4x4 value) =>
+        float.IsFinite(value.M11) && float.IsFinite(value.M12) && float.IsFinite(value.M13) && float.IsFinite(value.M14)
+        && float.IsFinite(value.M21) && float.IsFinite(value.M22) && float.IsFinite(value.M23) && float.IsFinite(value.M24)
+        && float.IsFinite(value.M31) && float.IsFinite(value.M32) && float.IsFinite(value.M33) && float.IsFinite(value.M34)
+        && float.IsFinite(value.M41) && float.IsFinite(value.M42) && float.IsFinite(value.M43) && float.IsFinite(value.M44);
+
+    private static bool TryGetPrimaryModelBonePosition(
+        Skeleton* skeleton, int partialIndex, int boneIndex, out Vector3 modelPosition)
+    {
+        modelPosition = default;
+        if (skeleton == null || skeleton->PartialSkeletons == null
+            || partialIndex < 0 || partialIndex >= skeleton->PartialSkeletonCount) return false;
+
+        var partial = &skeleton->PartialSkeletons[partialIndex];
+        HavokPose* pose = partial->GetHavokPose(0);
+        if (pose == null || pose->Skeleton == null || boneIndex < 0 || boneIndex >= pose->Skeleton->Bones.Length) return false;
+
+        var targetTransform = pose->AccessBoneModelSpace(boneIndex, HavokPose.PropagateOrNot.Propagate);
+        if (targetTransform == null) return false;
+
+        Vector3 partialModelPosition = new(targetTransform->Translation.X, targetTransform->Translation.Y, targetTransform->Translation.Z);
+        if (!IsFinite(partialModelPosition)) return false;
+
+        // P0 is the character's primary/body model space and needs no partial-skeleton bridge.
+        if (partialIndex == 0)
+        {
+            modelPosition = partialModelPosition;
+            return true;
+        }
+
+        short childConnectionBone = partial->ConnectedBoneIndex;
+        short parentConnectionBone = partial->ConnectedParentBoneIndex;
+        if (childConnectionBone < 0 || parentConnectionBone < 0) return false;
+
+        HavokPose* parentPose = skeleton->PartialSkeletons[0].GetHavokPose(0);
+        if (parentPose == null || parentPose->Skeleton == null
+            || childConnectionBone >= pose->Skeleton->Bones.Length
+            || parentConnectionBone >= parentPose->Skeleton->Bones.Length) return false;
+
+        var childConnectionTransform = pose->AccessBoneModelSpace(childConnectionBone, HavokPose.PropagateOrNot.Propagate);
+        var parentConnectionTransform = parentPose->AccessBoneModelSpace(parentConnectionBone, HavokPose.PropagateOrNot.Propagate);
+        if (childConnectionTransform == null || parentConnectionTransform == null) return false;
+
+        Matrix4x4 childConnection = BoneTransformToMatrix(childConnectionTransform);
+        Matrix4x4 parentConnection = BoneTransformToMatrix(parentConnectionTransform);
+        if (!Matrix4x4.Invert(childConnection, out Matrix4x4 inverseChildConnection)) return false;
+
+        // Row-vector convention: child-model -> child attach bone -> body attach bone -> body model.
+        Matrix4x4 childToBody = inverseChildConnection * parentConnection;
+        modelPosition = Vector3.Transform(partialModelPosition, childToBody);
+        return IsFinite(modelPosition);
+    }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     private void TryPopulateSkeletonAnchors(GameObject* obj, ref PlayerState state)
     {
@@ -590,29 +916,42 @@ public sealed unsafe class LiquidLab : IDisposable
         Matrix4x4 rotation = Matrix4x4.CreateFromQuaternion(characterBase->Rotation);
         Vector3 rootPosition = characterBase->Position;
         Vector3 rootScale = characterBase->Scale;
-        if (!float.IsFinite(rootPosition.X) || !float.IsFinite(rootPosition.Y) || !float.IsFinite(rootPosition.Z)
-            || !float.IsFinite(rootScale.X) || !float.IsFinite(rootScale.Y) || !float.IsFinite(rootScale.Z))
-            return;
+        if (!IsFinite(rootPosition) || !IsFinite(rootScale)) return;
 
-        for (int anchor = 0; anchor < 5; anchor++)
+        // Mouth now uses the native DrawObject attach transform. The previous manual face/body pose-slot probe placed every candidate away from the mouth.
+        if (_anchorBoneIndex[0] >= 0)
+        {
+            if (TryGetNativeAttachedMouthWorld(characterBase, skeleton, out Vector3 nativeMouthWorld))
+            {
+                _lastMouthAnchor = nativeMouthWorld;
+                _hasLastMouthAnchor = true;
+                _mouthAnchorSource = $"Native face attachment + lower-lip offset ({_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]})";
+                state.MouthAnchor = nativeMouthWorld;
+                state.SkeletonAnchorMask |= 1;
+            }
+            else
+            {
+                _hasLastMouthAnchor = false;
+                _mouthAnchorSource = "Native face attachment unresolved; using body-relative height estimate. " + _mouthAttachmentStatus;
+            }
+        }
+        else
+        {
+            _hasLastMouthAnchor = false;
+        }
+
+        for (int anchor = 1; anchor < 5; anchor++)
         {
             int partialIndex = _anchorPartialSkeleton[anchor];
             int boneIndex = _anchorBoneIndex[anchor];
-            if (partialIndex < 0 || boneIndex < 0 || partialIndex >= skeleton->PartialSkeletonCount) continue;
+            if (partialIndex < 0 || boneIndex < 0) continue;
+            if (!TryGetPrimaryModelBonePosition(skeleton, partialIndex, boneIndex, out Vector3 modelPosition))
+                continue;
 
-            var partial = &skeleton->PartialSkeletons[partialIndex];
-            HavokPose* pose = partial->GetHavokPose(0);
-            if (pose == null || pose->Skeleton == null || boneIndex >= pose->Skeleton->Bones.Length) continue;
-
-            var boneTransform = pose->AccessBoneModelSpace(boneIndex, HavokPose.PropagateOrNot.Propagate);
-            if (boneTransform == null) continue;
-            Vector3 localPosition = new(boneTransform->Translation.X, boneTransform->Translation.Y, boneTransform->Translation.Z);
-            Vector3 worldPosition = rootPosition + Vector3.Transform(localPosition * rootScale, rotation);
-            if (!float.IsFinite(worldPosition.X) || !float.IsFinite(worldPosition.Y) || !float.IsFinite(worldPosition.Z)) continue;
-
+            Vector3 worldPosition = rootPosition + Vector3.Transform(modelPosition * rootScale, rotation);
+            if (!IsFinite(worldPosition)) continue;
             switch (anchor)
             {
-                case 0: state.HeadAnchor = worldPosition; break;
                 case 1: state.ChestAnchor = worldPosition; break;
                 case 2: state.LeftHandAnchor = worldPosition; break;
                 case 3: state.RightHandAnchor = worldPosition; break;
@@ -714,6 +1053,53 @@ public sealed unsafe class LiquidLab : IDisposable
 
     // ------------------------------------------------------------------ pools
 
+    // The tile is square but a puddle is not: liquid is drained progressively outside a circle instead of only on the
+    // tile's edge cells, so a big pool ends in a rounded rim instead of a dead-straight cut along the tile border.
+    private static readonly float[] RimWeight = BuildRimWeight();
+
+    // Smooth per-cell multiplier (0.6..1.4, mean ~1) on the evaporation rate so the last of a drying film breaks into
+    // irregular islands instead of every cell crossing the visibility threshold in the same frame.
+    private static readonly float[] DryRoughness = BuildDryRoughness();
+
+    private static float[] BuildRimWeight()
+    {
+        var w = new float[N * N];
+        float r0 = PoolHalf * 0.72f, r1 = PoolHalf;
+        for (int v = 0; v < N; v++)
+            for (int u = 0; u < N; u++)
+            {
+                float x = (u + 0.5f - N * 0.5f) * CellSize, z = (v + 0.5f - N * 0.5f) * CellSize;
+                float s = Math.Clamp((MathF.Sqrt(x * x + z * z) - r0) / (r1 - r0), 0f, 1f);
+                s = s * s * (3f - 2f * s);
+                if (u == 0 || u == N - 1 || v == 0 || v == N - 1) s = 1f;   // the tile edge always drains, as before
+                w[v * N + u] = s;
+            }
+        return w;
+    }
+
+    private static float[] BuildDryRoughness()
+    {
+        const int lattice = 7;
+        const int stride = lattice + 1;
+        var g = new float[stride * stride];
+        uint state = 0x2545F491u;
+        for (int i = 0; i < g.Length; i++) { state ^= state << 13; state ^= state >> 17; state ^= state << 5; g[i] = (state & 0xFFFF) / 65535f; }
+        for (int i = 0; i <= lattice; i++) { g[lattice * stride + i] = g[i]; g[i * stride + lattice] = g[i * stride]; }   // tileable
+        var r = new float[N * N];
+        for (int v = 0; v < N; v++)
+            for (int u = 0; u < N; u++)
+            {
+                float fu = u * lattice / (float)N, fv = v * lattice / (float)N;
+                int iu = (int)fu, iv = (int)fv;
+                float tu = fu - iu, tv = fv - iv;
+                tu = tu * tu * (3f - 2f * tu); tv = tv * tv * (3f - 2f * tv);
+                float a = g[iv * stride + iu], b = g[iv * stride + iu + 1], c = g[(iv + 1) * stride + iu], d = g[(iv + 1) * stride + iu + 1];
+                float n = (a * (1f - tu) + b * tu) * (1f - tv) + (c * (1f - tu) + d * tu) * tv;
+                r[v * N + u] = 0.6f + 0.8f * n;
+            }
+        return r;
+    }
+
     private static float Viscosity(Kind kind) => kind switch { Kind.Water => 0.16f, Kind.Blood => 0.09f, _ => 0.04f };
     private static float MinThickness(Kind kind) => kind switch { Kind.Water => 0.0010f, Kind.Blood => 0.0018f, _ => 0.0030f };
     private static float Evaporation(Kind kind) => kind switch { Kind.Water => 0.00008f, Kind.Blood => 0.00002f, _ => 0.00001f };
@@ -766,6 +1152,8 @@ public sealed unsafe class LiquidLab : IDisposable
         slot.LastAdd = _clock;
         slot.Present = 0;
         slot.StepAccumulator = 0;
+        uint seed = unchecked((uint)(BitConverter.SingleToInt32Bits(point.X) * 73856093 ^ BitConverter.SingleToInt32Bits(point.Z) * 19349663));
+        slot.SeedU = (int)(seed % N); slot.SeedV = (int)((seed >> 8) % N);
         slot.MinU = int.MaxValue; slot.MaxU = -1; slot.MinV = int.MaxValue; slot.MaxV = -1;
         BuildBasis(slot, normal);
         return slot;
@@ -815,9 +1203,15 @@ public sealed unsafe class LiquidLab : IDisposable
                 pool.T[iv * N + iu] += (float)(share / CellArea);
                 added += share;
             }
+        double before = pool.Present;
         pool.Present += added;
         _ledgerAdded += added;
-        pool.Wet = 1f;
+        // Fresh liquid mixes into what is already there. Snapping Wet to 1 re-wetted a crusted pool across its whole
+        // area the instant any drop landed, which read as the colour popping.
+        pool.Wet = (float)Math.Min(1.0, (pool.Wet * before + added) / Math.Max(1e-12, before + added));
+        // keep the occupied bounds current so a drop landing outside the last step's box is simulated and drawn at once
+        pool.MinU = Math.Min(pool.MinU, Math.Max(0, cu - reach)); pool.MaxU = Math.Max(pool.MaxU, Math.Min(N - 1, cu + reach));
+        pool.MinV = Math.Min(pool.MinV, Math.Max(0, cv - reach)); pool.MaxV = Math.Max(pool.MaxV, Math.Min(N - 1, cv + reach));
         pool.LastAdd = _clock;
         _ = radius;
     }
@@ -914,14 +1308,24 @@ public sealed unsafe class LiquidLab : IDisposable
                 int i = v * N + u;
                 float h = tmp[i];
                 if (h <= 0f) { t[i] = 0f; continue; }
-                if (u == 0 || u == N - 1 || v == 0 || v == N - 1)
+                float rim = RimWeight[i];
+                if (rim > 0f)
                 {
-                    float drain = h * RimDrain;   // the tile is finite: liquid reaching its rim is considered drained (counted as evaporated)
+                    float drain = h * RimDrain * rim;   // the tile is finite: liquid reaching its rim is considered drained (counted as evaporated)
                     evaporated += drain;
                     h -= drain;
                 }
-                float after = h - evap;
-                if (after < 2e-5f) { evaporated += h; t[i] = 0f; continue; }
+
+                // Evaporation is fastest where the film meets bare ground (edge effect) and uneven across the tile, so a
+                // drying pool recedes from its rim and breaks into islands rather than thinning as one flat sheet.
+                int dry = 0;
+                if (u == 0 || tmp[i - 1] <= DryThreshold) dry++;
+                if (u == N - 1 || tmp[i + 1] <= DryThreshold) dry++;
+                if (v == 0 || tmp[i - N] <= DryThreshold) dry++;
+                if (v == N - 1 || tmp[i + N] <= DryThreshold) dry++;
+                float rough = DryRoughness[((v + p.SeedV) % N) * N + (u + p.SeedU) % N];
+                float after = h - evap * rough * (1f + EdgeDryBoost * dry * 0.25f);
+                if (after < DryThreshold) { evaporated += h; t[i] = 0f; continue; }
                 evaporated += h - after;
                 t[i] = after;
                 present += after;
@@ -935,33 +1339,30 @@ public sealed unsafe class LiquidLab : IDisposable
         p.MinU = minU; p.MaxU = maxU; p.MinV = minV; p.MaxV = maxV;
     }
 
-    // ------------------------------------------------------------------ rendering
-
-    private Matrix4x4 SelectMatrix(in Matrix4x4 live)
+    /// <summary>Snapshot of a pool for the GPU puddle pass (see PuddleShader). edgeFraction / softFraction scale the kind's contact thickness.</summary>
+    private static bool TryMakePuddle(Pool p, float lift, float edgeFraction, float softFraction, out PuddleInstance puddle)
     {
-        Matrix4x4 chosen = live;
-        _matrixStatus = "live Control.ViewProjection";
-        if (_matrixSource == MatrixSource.Previous)
+        puddle = default;
+        if (!p.Alive || p.Present < 1e-10 || p.MaxU < p.MinU) return false;
+        float contact = MinThickness(p.Kind);
+        puddle = new PuddleInstance
         {
-            if (_hasPrevMatrix) { chosen = _previousViewProjection; _matrixStatus = "previous frame's Control.ViewProjection"; }
-        }
-        else if (_matrixSource == MatrixSource.BindSnapshot)
-        {
-            _matrixStatus = "bind-time snapshot unavailable (turn on scene-depth capture in the Grounded Fluid tab); using live";
-            if (_depth.IsCapturing)
-            {
-                bool has = _depth.TryAcquireSelectedDepthSrv(out var view, out _, out _, out _, out _, out Matrix4x4 bindVp, out bool hasProjection, out _);
-                try
-                {
-                    if (has && hasProjection) { chosen = bindVp; _matrixStatus = "depth-bind snapshot of Control.ViewProjection"; }
-                }
-                finally { view?.Dispose(); }
-            }
-        }
-        _previousViewProjection = live;
-        _hasPrevMatrix = true;
-        return chosen;
+            Center = p.Center + p.Normal * lift,
+            AxisX = p.AxisX,
+            AxisZ = p.AxisZ,
+            Normal = p.Normal,
+            Kind = (int)p.Kind,
+            Wet = p.Wet,
+            Fade = p.Fade,
+            EdgeThickness = contact * edgeFraction,
+            EdgeSoftness = contact * softFraction,
+            MinU = p.MinU, MaxU = p.MaxU, MinV = p.MinV, MaxV = p.MaxV,
+            Thickness = p.T,
+        };
+        return true;
     }
+
+    // ------------------------------------------------------------------ rendering
 
     private Vector3 LightDirection()
     {
@@ -1008,9 +1409,9 @@ public sealed unsafe class LiquidLab : IDisposable
                 {
                     _depthRenderer.BeginFrame(viewportSize);
                     int depthVerts = RenderGeometry(dl, depthControlVp, viewportPos, viewportSize, _depthRenderer, whiteUv, false);
-                    if (_depthRenderer.TryRender(depthSrv, depthWidth, depthHeight, _depthBias, _conservativeDepthSample, out Vector2 imageMin, out Vector2 imageMax))
+                    if (_depthRenderer.TryRender(depthSrv, depthWidth, depthHeight, _conservativeDepthSample, out Vector2 imageMin, out Vector2 imageMax))
                     {
-                        dl.AddImage(_depthRenderer.TextureId, viewportPos + imageMin, viewportPos + imageMax);
+                        dl.AddImage(_depthRenderer.TextureId, viewportPos + imageMin, viewportPos + imageMax, Vector2.Zero, _depthRenderer.ImageUvMax, 0xFFFFFFFF);
                         if (_showAnchors) DrawAnchors(dl, depthControlVp, viewportPos, viewportSize);
                         if (_showPoolBounds)
                             for (int i = 0; i < MaxPools; i++)
@@ -1025,7 +1426,7 @@ public sealed unsafe class LiquidLab : IDisposable
                 {
                     _depthStatus = !hasDepthProjection
                         ? "Scene depth SRV is ready, but its DSV-bound camera snapshot is unavailable. " + projectionStatus
-                        : "Scene depth is captured. Create the shared Fluid Lab GPU simulation to enable Liquid Lab's depth compositor.";
+                        : "Scene depth is captured. Initialize shared GPU resources to enable the depth compositor.";
                 }
             }
             finally { depthSrv?.Dispose(); }
@@ -1033,12 +1434,11 @@ public sealed unsafe class LiquidLab : IDisposable
         else
         {
             _depthStatus = _depthOcclusionEnabled
-                ? (_depth.IsCapturing ? "Waiting for a compatible selected single-sample scene-depth SRV." : "Start Scene Depth Capture in the Grounded Fluid tab; depthless rendering is active until then.")
+                ? (_depth.IsCapturing ? "Waiting for a compatible selected single-sample scene-depth SRV." : "Open Liquid Lab > Grounded Patch > Scene depth tools to start capture; depthless rendering is active until then.")
                 : "Scene-depth occlusion is disabled; using the original ImGui overlay.";
         }
 
-        Matrix4x4 fallbackVp = SelectMatrix(control->ViewProjectionMatrix);
-        _vertsDrawn = RenderGeometry(dl, fallbackVp, viewportPos, viewportSize, null, whiteUv, true);
+        _vertsDrawn = RenderGeometry(dl, control->ViewProjectionMatrix, viewportPos, viewportSize, null, whiteUv, true);
     }
 
     private int RenderGeometry(ImDrawListPtr dl, in Matrix4x4 vp, Vector2 viewportPos, Vector2 viewportSize,
@@ -1054,8 +1454,30 @@ public sealed unsafe class LiquidLab : IDisposable
         Vector3 light = LightDirection();
 
         int verts = 0;
-        for (int i = 0; i < MaxPools; i++)
-            if (_pools[i].Alive) verts += DrawPool(dl, _pools[i], vp, viewportPos, viewportSize, eye, hasEye, light, whiteUv, depthRenderer);
+        // Puddles are drawn per pixel on the GPU when the depth compositor is active; if that pass cannot be prepared
+        // (no device, shader failed to build) the same frame falls back to the CPU mesh below.
+        bool gpuPuddles = depthRenderer != null && hasEye && _gpuPuddles && depthRenderer.TryPreparePuddles();
+        if (gpuPuddles)
+        {
+            depthRenderer!.BeginPuddles(new PuddleFrameSettings
+            {
+                ViewProjection = vp, Eye = eye, Light = light, ViewportSize = viewportSize,
+                Relief = _relief, Ambient = _ambient, Gloss = _gloss, Shininess = _shininess, Opacity = _opacity,
+                DebugMode = _showDepthRejects ? 1 : 0,
+            });
+            for (int i = 0; i < MaxPools; i++)
+            {
+                Pool pool = _pools[i];
+                if (!pool.Alive) continue;
+                if (TryMakePuddle(pool, PuddleLift, _puddleEdge, _puddleSoft, out PuddleInstance puddle))
+                    depthRenderer.Puddles.Add(puddle);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < MaxPools; i++)
+                if (_pools[i].Alive) verts += DrawPool(dl, _pools[i], vp, viewportPos, viewportSize, eye, hasEye, light, whiteUv, depthRenderer);
+        }
         DrawDropsAndSplashes(dl, vp, viewportPos, viewportSize, light, depthRenderer);
         if (drawGuides)
         {
@@ -1066,6 +1488,11 @@ public sealed unsafe class LiquidLab : IDisposable
         }
         return verts;
     }
+
+    /// <summary>All four corners projected, and at least one of them has some opacity.</summary>
+    private bool QuadVisible(int i00, int vcols) =>
+        _sv[i00] && _sv[i00 + 1] && _sv[i00 + vcols] && _sv[i00 + vcols + 1]
+        && ((_sc[i00] | _sc[i00 + 1] | _sc[i00 + vcols] | _sc[i00 + vcols + 1]) >> 24) != 0;
 
     private float CornerThickness(Pool p, int cu, int cv)
     {
@@ -1102,8 +1529,9 @@ public sealed unsafe class LiquidLab : IDisposable
                 int index = vr * vcols + vc;
                 int cu = u0 + vc, cv = v0 + vr;
                 float h = CornerThickness(p, cu, cv);
+                // Vertices past the rim stay valid with alpha 0 (instead of being dropped) so the rim feathers across a cell
+                // rather than every quad touching an invisible corner vanishing, which left a stair-stepped silhouette.
                 float visible = Saturate((h - 0.0003f) / 0.0030f);
-                if (visible <= 0.002f) { _sv[index] = false; _sc[index] = 0; _sx[index] = default; continue; }
 
                 float lu = (cu - N * 0.5f) * CellSize, lv = (cv - N * 0.5f) * CellSize;
                 Vector3 world = p.Center + p.AxisX * lu + p.AxisZ * lv + p.Normal * 0.012f;
@@ -1121,10 +1549,10 @@ public sealed unsafe class LiquidLab : IDisposable
                     continue;
                 }
 
-                // surface normal from the thickness gradient (exaggerated so thin films still catch light)
+                Vector3 groundNormal = p.Normal;
                 float dhdu = (CornerThickness(p, cu + 1, cv) - CornerThickness(p, cu - 1, cv)) * cellInverse;
                 float dhdv = (CornerThickness(p, cu, cv + 1) - CornerThickness(p, cu, cv - 1)) * cellInverse;
-                Vector3 normal = Vector3.Normalize(p.Normal - p.AxisX * (dhdu * _relief) - p.AxisZ * (dhdv * _relief));
+                Vector3 normal = Vector3.Normalize(groundNormal - p.AxisX * (dhdu * _relief) - p.AxisZ * (dhdv * _relief));
                 float diffuse = Saturate(Vector3.Dot(normal, light));
                 float shade = _ambient + (1f - _ambient) * diffuse;
                 float specular = 0f;
@@ -1163,7 +1591,7 @@ public sealed unsafe class LiquidLab : IDisposable
                 }
                 float spec = specular * gloss * _gloss;
                 float cr = r * shade + spec * 1.00f, cg = g * shade + spec * 0.96f, cb = b * shade + spec * 0.88f;
-                float ca = Saturate(a + spec * 0.55f) * opacity;
+                float ca = Saturate(a + spec * 0.55f * visible) * opacity;
                 _sv[index] = true;
                 _sx[index] = screen;
                 _sz[index] = deviceDepth;
@@ -1175,7 +1603,7 @@ public sealed unsafe class LiquidLab : IDisposable
             for (int c2 = 0; c2 < cols; c2++)
             {
                 int i00 = r2 * vcols + c2;
-                if (_sv[i00] && _sv[i00 + 1] && _sv[i00 + vcols] && _sv[i00 + vcols + 1]) quads++;
+                if (QuadVisible(i00, vcols)) quads++;
             }
         if (quads == 0)
         {
@@ -1189,7 +1617,7 @@ public sealed unsafe class LiquidLab : IDisposable
                 for (int c2 = 0; c2 < cols; c2++)
                 {
                     int i00 = r2 * vcols + c2;
-                    if (!(_sv[i00] && _sv[i00 + 1] && _sv[i00 + vcols] && _sv[i00 + vcols + 1])) continue;
+                    if (!QuadVisible(i00, vcols)) continue;
                     int i10 = i00 + 1, i01 = i00 + vcols, i11 = i01 + 1;
                     depthRenderer.AddTriangle(_sx[i00] - viewportPos, _sz[i00], _sc[i00],
                         _sx[i10] - viewportPos, _sz[i10], _sc[i10],
@@ -1219,7 +1647,7 @@ public sealed unsafe class LiquidLab : IDisposable
             for (int c2 = 0; c2 < cols; c2++)
             {
                 int i00 = r2 * vcols + c2;
-                if (!(_sv[i00] && _sv[i00 + 1] && _sv[i00 + vcols] && _sv[i00 + vcols + 1])) continue;
+                if (!QuadVisible(i00, vcols)) continue;
                 ushort a0 = unchecked((ushort)(b0 + (uint)i00));
                 ushort a1 = unchecked((ushort)(a0 + 1));
                 ushort a2 = unchecked((ushort)(a0 + vcols));
@@ -1369,10 +1797,20 @@ public sealed unsafe class LiquidLab : IDisposable
         for (int a = 0; a < 5; a++)
         {
             if (!CollisionProbe.TryProjectWorldPoint(AnchorPosition(a, state), vp, viewportPos, viewportSize, out Vector2 screen, out _)) continue;
-            uint col = _anchorOn[a] ? Pack(1f, 1f, 0.3f, 0.9f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
+            uint col = _anchorOn[a] ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
             dl.AddCircle(screen, 5f, col, 12, 1.5f);
+            dl.AddText(screen + new Vector2(7f, -7f), col, AnchorNames[a]);
+        }
+
+        if (_showMouthAttachmentDiagnostics && _mouthAttachWorldValid
+            && CollisionProbe.TryProjectWorldPoint(_mouthAttachWorld, vp, viewportPos, viewportSize, out Vector2 parentScreen, out _))
+        {
+            uint parentColor = Pack(0.2f, 0.85f, 1f, 0.95f);
+            dl.AddCircle(parentScreen, 4.5f, parentColor, 12, 1.7f);
+            dl.AddText(parentScreen + new Vector2(6f, -8f), parentColor, "Face attach");
         }
     }
+
 
     // ------------------------------------------------------------------ UI
 
@@ -1380,7 +1818,7 @@ public sealed unsafe class LiquidLab : IDisposable
 
     public void Draw()
     {
-        ImGui.TextWrapped("W0 liquid experiment: liquid shed by your character follows ballistic paths, lands on BGCollision ground and feeds persistent world-anchored pools. Scene-depth occlusion uses the same DSV-bound reversed-Z projection as Grounded Fluid. Everything is read-only; no game resources are written.");
+        ImGui.TextDisabled("Character drips land on BGCollision ground and form persistent world-space pools.");
         ImGui.Checkbox("Overlay on##liq", ref _enabled);
         ImGui.SameLine();
         ImGui.TextDisabled(_status);
@@ -1397,7 +1835,9 @@ public sealed unsafe class LiquidLab : IDisposable
         else
         {
             EnsureStatusSets();
-            ImGui.TextWrapped("Auto: Bleeding-type statuses drip blood, Dropsy-type statuses drip water; stacks raise the rate. " + _statusSetInfo);
+            ImGui.TextDisabled("Bleeding → blood · Dropsy → water · stacks increase drip rate.");
+            if (_statusSetInfo.StartsWith("Status sheet read failed", StringComparison.Ordinal))
+                ImGui.TextColored(new Vector4(.95f, .75f, .30f, 1f), _statusSetInfo);
         }
         ImGui.Text($"Now: {(_activeDripping ? "dripping " + KindName(_activeKind) : "idle")}");
 
@@ -1416,12 +1856,22 @@ public sealed unsafe class LiquidLab : IDisposable
                 ImGui.SliderFloat("drips/s##liqr" + a.ToString(CultureInfo.InvariantCulture), ref _anchorRate[a], 0.2f, 12f, "%.1f");
             }
             ImGui.Checkbox("Show anchor markers##liqshow", ref _showAnchors);
-            ImGui.SameLine();
-            ImGui.Checkbox("Flip facing (fallback anchors only)##liqflip", ref _flipFacing);
-            ImGui.SliderFloat("Fallback height (yalms)##liqh", ref _fallbackHeight, 1f, 2.6f, "%.2f");
             if (ImGui.Button("Rescan character skeleton##liqskel")) ResetAnchorBoneMap();
+            ImGui.TextDisabled("Yellow = active source · gray = disabled.");
             ImGui.TextWrapped(_skeletonStatus);
-            ImGui.TextDisabled("Mapped anchors use the live Havok model-space bone pose. Any missing bone falls back to the old body-relative estimate.");
+            ImGui.TextWrapped("Mouth source: " + _mouthAnchorSource);
+            ImGui.TextDisabled(_hasLastMouthAnchor
+                ? $"Live mouth anchor world position: {_lastMouthAnchor.X:F3}, {_lastMouthAnchor.Y:F3}, {_lastMouthAnchor.Z:F3}"
+                : "Mouth is currently using its height-based estimate; no live lip-bone position was accepted.");
+            ImGui.TextDisabled("Mouth uses its native attachment transform; other anchors use live poses or height-based estimates.");
+            if (ImGui.CollapsingHeader("Mouth attachment diagnostics##liqmouthprobe"))
+            {
+                ImGui.Checkbox("Show native attachment marker##liqmouthprobe", ref _showMouthAttachmentDiagnostics);
+                ImGui.TextWrapped(_mouthAttachmentStatus);
+                if (_mouthAttachWorldValid)
+                    ImGui.TextDisabled($"Native attachment world position: {_mouthAttachWorld.X:F3}, {_mouthAttachWorld.Y:F3}, {_mouthAttachWorld.Z:F3}");
+                ImGui.TextDisabled("The cyan marker is the native world-space attachment transform used for the face partial. Mouth is the live lower-lip offset transformed through that matrix; the resolver tries the face connection first, then its body parent.");
+            }
         }
 
         if (ImGui.CollapsingHeader("Drops and pools##liqphys", ImGuiTreeNodeFlags.DefaultOpen))
@@ -1439,25 +1889,40 @@ public sealed unsafe class LiquidLab : IDisposable
             ImGui.SliderFloat("Pools fade beyond (yalms)##liqev", ref _evictDistance, 10f, 200f, "%.0f");
         }
 
-        if (ImGui.CollapsingHeader("Scene-depth occlusion##liqdepth", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.CollapsingHeader("Scene-depth occlusion##liqdepth"))
         {
             ImGui.Checkbox("Use scene-depth occlusion##liqdepthon", ref _depthOcclusionEnabled);
             if (_depthOcclusionEnabled)
             {
-                ImGui.SliderFloat("Reversed-Z depth bias##liqdepthbias", ref _depthBias, 0f, 0.00001f, "%.8f");
                 ImGui.Checkbox("Conservative 2x2 depth sample##liqdepth2x2", ref _conservativeDepthSample);
-                ImGui.TextWrapped("Uses the DSV-bound Control.ViewProjection snapshot for both screen placement and depth. Exact-pixel sampling is the default; 2x2 maximum is more conservative around edges but can over-occlude thin drips. Larger reversed-Z values are closer. Start Scene Depth Capture in Grounded Fluid and create the shared Fluid Lab GPU simulation; otherwise Liquid Lab falls back to its original ImGui overlay.");
+                ImGui.TextDisabled("Uses DSV-bound Control.ViewProjection and reversed-Z depth. 2×2 sampling is more conservative at edges. Requires Scene Depth Capture and shared GPU resources.");
             }
             ImGui.TextWrapped(_depthStatus);
             ImGui.TextDisabled(_depthRenderer.Status);
         }
 
-        if (ImGui.CollapsingHeader("Look and projection##liqlook", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.CollapsingHeader("Puddle surface (GPU)##liqgpupud"))
         {
-            if (ImGui.Button($"Matrix: {_matrixSource}##liqmat")) _matrixSource = (MatrixSource)(((int)_matrixSource + 1) % 3);
-            ImGui.SameLine();
-            ImGui.TextDisabled(_matrixStatus);
-            ImGui.TextWrapped("When scene-depth occlusion is active, Liquid Lab always uses the DSV-bound Control matrix for both screen placement and depth. This selector only controls the depthless fallback; pan the camera there to compare Live / Previous / Bind snapshot.");
+            ImGui.Checkbox("GPU puddle surface: smooth rim, per-pixel light##liqgpupudon", ref _gpuPuddles);
+            ImGui.TextDisabled("Per-pixel puddles with soft drying rims and lighting. Falls back to the CPU mesh if unavailable.");
+            if (_gpuPuddles)
+            {
+                ImGui.SliderFloat("Rim position (x contact thickness)##liqedge", ref _puddleEdge, 0.05f, 1.0f, "%.2f");
+                ImGui.SliderFloat("Rim softness (x contact thickness)##liqsoft", ref _puddleSoft, 0.05f, 2.0f, "%.2f");
+                ImGui.Checkbox("Paint depth-rejected puddle pixels magenta##liqrej", ref _showDepthRejects);
+                if (_depthRenderer.PuddleShaderFailed)
+                {
+                    ImGui.TextColored(new Vector4(.95f, .75f, .30f, 1f), "GPU puddle pass failed; the CPU mesh is in use.");
+                    if (ImGui.Button("Retry GPU puddle pass##liqretry")) _depthRenderer.RetryPuddles();
+                }
+            }
+            ImGui.TextDisabled(_depthRenderer.PuddleStatus);
+        }
+
+        if (ImGui.CollapsingHeader("Look and projection##liqlook"))
+        {
+            ImGui.Text("Matrix: Live");
+            ImGui.TextDisabled("Projection: live Control.ViewProjection; depth mode uses the matching DSV-bound snapshot.");
             ImGui.Checkbox("Use the game's light axis (E4)##liqgl", ref _useGameLight);
             ImGui.SameLine();
             ImGui.TextDisabled(_lightStatus);
@@ -1474,7 +1939,7 @@ public sealed unsafe class LiquidLab : IDisposable
             ImGui.Checkbox("Show pool bounds##liqbounds", ref _showPoolBounds);
         }
 
-        if (ImGui.CollapsingHeader("Stats and mass ledger##liqstats", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.CollapsingHeader("Stats and mass ledger##liqstats"))
         {
             double present = 0;
             for (int i = 0; i < MaxPools; i++) if (_pools[i].Alive) present += _pools[i].Present;
@@ -1495,31 +1960,37 @@ public sealed unsafe class LiquidLab : IDisposable
             ImGui.TextDisabled(_copyStatus);
         }
 
-        if (ImGui.CollapsingHeader("What to check##liqcheck", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.CollapsingHeader("Test checklist##liqcheck"))
         {
-            ImGui.TextWrapped("1. Anchors: do the markers sit on the right body parts (chest in front, hands at your sides)? Use Flip facing and the height slider if not. Report the race and whether mounted/emoting.");
-            ImGui.TextWrapped("2. Drops: standing still they should fall nearly straight; running they should trail behind you. They should land on the visible floor, not above or below it.");
-            ImGui.TextWrapped("3. Pools: they should appear where drops land, spread, thin out and dry (water fast, blood slower, crust darkening). Stay planted when you pan the camera, walk away and come back, and clear on a zone change.");
-            ImGui.TextWrapped("4. Matrix modes: which one keeps pools planted while panning? Does 'Previous' or the bind snapshot look better than 'Live'?");
-            ImGui.TextWrapped("5. Light: does the highlight sit on the side facing the sun with 'game light' on? If it looks wrong, turn it off and tell me which direction was right.");
-            ImGui.TextWrapped("6. Ground cases: stairs, slopes, ramps, bridges, indoors, over water, in housing. Where do drops or pools float or sink?");
-            ImGui.TextWrapped("7. Auto mode with a real Bleeding or Dropsy status; the DoT-tick burst (enable the hook) should pulse blood about every 3 seconds.");
-            ImGui.TextWrapped("8. Cost: update and draw ms with several pools alive, and the raycasts per second.");
+            ImGui.BulletText("Anchors: chest, hands, mouth; report race and mount/emote state if misplaced.");
+            ImGui.BulletText("Drops: straight while still, trailing while moving, landing on the visible floor.");
+            ImGui.BulletText("Pools: spread, dry, stay world-anchored, and clear on zone change.");
+            ImGui.BulletText("Check camera movement, lighting, slopes/stairs, water, and housing.");
+            ImGui.BulletText("Test Auto with Bleeding/Dropsy and note CPU time and raycasts/s.");
         }
     }
 
     private string BuildReport(double present, double error)
     {
         var sb = new StringBuilder(1024);
-        sb.AppendLine("W0 Liquid Lab report, FPSBooster 0.3.0.79");
+        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.103");
         sb.AppendLine($"mode={_mode} kind={_manualKind} activeKind={_activeKind} dripping={_activeDripping} status='{_status}'");
         sb.Append("anchors=");
         for (int a = 0; a < 5; a++) sb.Append(AnchorNames[a]).Append(_anchorOn[a] ? "(on " + _anchorRate[a].ToString("F1", CultureInfo.InvariantCulture) + "/s) " : "(off) ");
         sb.AppendLine();
-        sb.AppendLine($"dropRadius={_dropRadius:F3} inherit={_inheritVelocity:F2} spread={_jitter:F2} flip={_flipFacing} fallbackHeight={_fallbackHeight:F2} dryMul={_dryMultiplier:F2} crust={_crustSeconds:F0}s");
+        sb.AppendLine($"dropRadius={_dropRadius:F3} inherit={_inheritVelocity:F2} spread={_jitter:F2} dryMul={_dryMultiplier:F2} crust={_crustSeconds:F0}s");
         sb.AppendLine($"skeletonAnchors='{_skeletonStatus}'");
-        sb.AppendLine($"matrix={_matrixSource} ({_matrixStatus}) depthOcclusion={_depthOcclusionEnabled} bias={_depthBias:E3} depth2x2={_conservativeDepthSample} depth='{_depthStatus}' light='{_lightStatus}' gloss={_gloss:F2} shininess={_shininess:F0} relief={_relief:F1}");
-        sb.AppendLine($"drops={_dropsAlive} splashes={_splashAlive} pools={_poolsAlive} vertices={_vertsDrawn} updateMs={_updateMs:F3} drawMs={_drawMs:F3} rays/s={_raysPerSecond:F0}");
+        string mouthX = _hasLastMouthAnchor ? _lastMouthAnchor.X.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
+        string mouthY = _hasLastMouthAnchor ? _lastMouthAnchor.Y.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
+        string mouthZ = _hasLastMouthAnchor ? _lastMouthAnchor.Z.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
+        sb.AppendLine($"mouthAnchorSource='{_mouthAnchorSource}' mouthWorld=({mouthX},{mouthY},{mouthZ})");
+        sb.AppendLine($"mouthAttachmentStatus='{_mouthAttachmentStatus}' nativeAttachWorld="
+            + (_mouthAttachWorldValid
+                ? $"({_mouthAttachWorld.X.ToString("F3", CultureInfo.InvariantCulture)},{_mouthAttachWorld.Y.ToString("F3", CultureInfo.InvariantCulture)},{_mouthAttachWorld.Z.ToString("F3", CultureInfo.InvariantCulture)})"
+                : "unavailable"));
+        sb.AppendLine($"matrix=Live depthOcclusion={_depthOcclusionEnabled} depth2x2={_conservativeDepthSample} depth='{_depthStatus}' light='{_lightStatus}' gloss={_gloss:F2} shininess={_shininess:F0} relief={_relief:F1}");
+        sb.AppendLine($"gpuPuddles={_gpuPuddles} (shader failed={_depthRenderer.PuddleShaderFailed}: {_depthRenderer.PuddleStatus}) rimPos={_puddleEdge:F2} rimSoft={_puddleSoft:F2} showRejects={_showDepthRejects}");
+        sb.AppendLine($"drops={_dropsAlive} splashes={_splashAlive} pools={_poolsAlive} vertices={_vertsDrawn} updateMs={_updateMs:F3} drawMs={_drawMs:F3} spawnRays/s={_raysPerSecond:F0}");
         sb.AppendLine($"ledger added={_ledgerAdded:E3} evaporated={_ledgerEvaporated:E3} evicted={_ledgerEvicted:E3} present={present:E3} error={error:E2}");
         sb.AppendLine($"hotDotHook={_research.HotDotHookEnabled} lastTickSeq={_research.LocalTickSequence} territory={_territory}");
         sb.AppendLine("Observations (fill in): anchors / drops landing / pools persistence / matrix mode / light direction / ground cases / cost");

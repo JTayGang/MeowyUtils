@@ -51,9 +51,6 @@ public sealed class ConfigWindow : Window
     private float _vfxOffsetZ;
     private float _vfxScale = 1f;
     private float _vfxRotation;
-    private float _vfxCameraDistance = 8f;
-    private float _vfxCameraHorizontal;
-    private float _vfxCameraVertical;
     private string? _vfxReportCopyStatus;
     private readonly HashSet<string> _vfxPathsLoadedThisSession = new(StringComparer.OrdinalIgnoreCase);
 
@@ -140,11 +137,10 @@ public sealed class ConfigWindow : Window
         _plugin.NativeTextureLifecycle.StopCapture();
         _plugin.NativeTextureLifecycle.CancelNativeMipPayloadCapture();
         _plugin.NativeProgressiveTexturePreview.Reset();
-        // Release the GPU tentacle experiment before the shared device can be reset.
-        _plugin.GpuTentacles.OnWindowClosed();
-        // The 2D Fluid Lab owns the shared D3D11 device/context used by the fluid and
-        // GPU tentacle experiments. Keep it alive while another GPU experiment is active.
-        if (!_plugin.GroundedFluid.IsOverlayActive && !_plugin.Fluid3D.IsActive)
+        // The shared Liquid Lab GPU resources are used by the 2D, grounded, and 3D experiments.
+        // Keep them alive while one of those overlays is active.
+        if (!_plugin.GroundedFluid.IsOverlayActive && !_plugin.GroundedFluid.SceneDepth.IsCapturing
+            && !_plugin.Fluid3D.IsActive && !_plugin.HousingGrass.IsActive)
             _plugin.FluidSimulation.Reset();
         _plugin.Collision.StopLiveSampling();
         _plugin.NativeTextureHandle.Release();
@@ -240,27 +236,21 @@ public sealed class ConfigWindow : Window
                 ImGui.EndTabItem();
             }
 
+            if (ImGui.BeginTabItem("Housing Grass"))
+            {
+                _plugin.HousingGrass.Draw();
+                ImGui.EndTabItem();
+            }
+
             if (ImGui.BeginTabItem("Native Textures"))
             {
                 DrawTextures();
                 ImGui.EndTabItem();
             }
 
-            if (ImGui.BeginTabItem("Fluid Lab"))
+            if (ImGui.BeginTabItem("Liquid Lab"))
             {
-                _plugin.FluidSimulation.Draw();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("3D Fluid"))
-            {
-                _plugin.Fluid3D.Draw();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Grounded Fluid"))
-            {
-                _plugin.GroundedFluid.Draw();
+                DrawLiquidLab();
                 ImGui.EndTabItem();
             }
 
@@ -273,18 +263,6 @@ public sealed class ConfigWindow : Window
             if (ImGui.BeginTabItem("RD Research"))
             {
                 _plugin.Research.Draw();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("W0 Liquid Lab"))
-            {
-                _plugin.Liquid.Draw();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("GPU Tentacle"))
-            {
-                _plugin.GpuTentacles.Draw();
                 ImGui.EndTabItem();
             }
 
@@ -305,12 +283,58 @@ public sealed class ConfigWindow : Window
         if (_dirty && ((DateTime.UtcNow - _lastSave).TotalSeconds >= SaveDebounceSeconds || !IsOpen)) Flush();
     }
 
+    private void DrawLiquidLab()
+    {
+        if (!_plugin.FluidSimulation.IsCreated)
+        {
+            if (ImGui.Button("Initialize shared GPU resources"))
+                _plugin.FluidSimulation.Create();
+            ImGui.SameLine();
+            ImGui.TextDisabled(_plugin.FluidSimulation.Status);
+            if (!string.IsNullOrWhiteSpace(_plugin.FluidSimulation.Error))
+                ImGui.TextColored(new Vector4(1f, 0.45f, 0.35f, 1f), _plugin.FluidSimulation.Error);
+        }
+        else
+        {
+            ImGui.TextColored(Green, "Shared GPU resources ready");
+        }
+
+        if (!ImGui.BeginTabBar("LiquidLabSubTabs"))
+            return;
+
+        if (ImGui.BeginTabItem("2D Surface"))
+        {
+            _plugin.FluidSimulation.Draw();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Grounded Patch"))
+        {
+            _plugin.GroundedFluid.Draw();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("3D Particles"))
+        {
+            _plugin.Fluid3D.Draw();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Character Drips"))
+        {
+            _plugin.Liquid.Draw();
+            ImGui.EndTabItem();
+        }
+
+        ImGui.EndTabBar();
+    }
+
     private void DrawPerformance()
     {
         var profiler = _plugin.PerformanceProfiler;
         var snapshot = profiler.GetSnapshot();
 
-        ImGui.TextWrapped("Capture frame pacing and FPSBooster's own housing-culling CPU cost. This profiler samples the time between Dalamud framework updates; it is not a direct CPU/GPU frame-time profiler.");
+        ImGui.TextDisabled("Measures framework frame pacing and FPSBooster culling cost.");
         ImGui.Separator();
 
         if (profiler.IsCapturing)
@@ -355,7 +379,7 @@ public sealed class ConfigWindow : Window
         if (!snapshot.HasSamples)
         {
             ImGui.Separator();
-            ImGui.TextDisabled("No performance capture yet. Start a capture, reproduce the activity you want to measure, then stop and copy the report.");
+            ImGui.TextDisabled("Start a capture, reproduce the scene, then stop and copy the report.");
         }
         else
         {
@@ -384,8 +408,13 @@ public sealed class ConfigWindow : Window
         }
 
         ImGui.Separator();
-        ImGui.TextWrapped("Recommended test: capture 30–60 seconds in a repeatable scene with the same camera and character state. Keep Native Textures lifecycle capture disabled for the clean baseline. Copy one report with housing culling off and another with it on to measure the feature's actual cost/benefit.");
-        ImGui.TextWrapped("For texture-loading investigations, run a separate pass with Native Textures hooks enabled. Those per-operation timings are useful for diagnosis but should not be mixed with an uninstrumented frame-pacing baseline.");
+        if (ImGui.TreeNode("Capture tips"))
+        {
+            ImGui.BulletText("Compare 30–60 second captures in the same scene and camera position.");
+            ImGui.BulletText("For a clean baseline, keep Native Textures capture off.");
+            ImGui.BulletText("Compare culling off vs. on. Run texture-hook tests separately.");
+            ImGui.TreePop();
+        }
         ImGui.TextDisabled("Capture continues while this window is closed. Reopen it with /fpsbooster to stop and copy the report.");
         ImGui.TextDisabled("Capture limit: 18,000 framework updates (about 5 minutes at 60 FPS). The capture stops automatically at the limit.");
     }
@@ -394,7 +423,7 @@ public sealed class ConfigWindow : Window
     {
         var probe = _plugin.NativeVfx;
 
-        ImGui.TextWrapped("Spawn the game's native AVFX effects for research. These are real game-owned particle/VFX objects, not ImGui particles. Native interop is opt-in and uses version-sensitive client signatures.");
+        ImGui.TextDisabled("Inspect and spawn native game AVFX effects. Interop initializes only when requested.");
         ImGui.Separator();
 
         if (ImGui.Button("Initialize / scan native VFX interop", new Vector2(250f, 0f)))
@@ -410,15 +439,13 @@ public sealed class ConfigWindow : Window
         ImGui.SameLine();
         if (ImGui.Button("Browse VFX..."))
             OpenVfxSelector(VfxSelectorTarget.MainAsset);
-        ImGui.TextDisabled("Browse VFX to select, inspect, and optionally spawn an asset in one step. Manual paths are also supported; use Camera follow this path below for a manually entered resource.");
+        ImGui.TextDisabled("Browse to find an asset, or enter a game-relative AVFX path.");
         if (!string.IsNullOrEmpty(_vfxSelectorFeedback))
             ImGui.TextDisabled(_vfxSelectorFeedback);
-        ImGui.TextWrapped("Safety: the original game resource paths must be present in the vanilla game index. Modified output files are local loose AVFX copies supplied through Penumbra's temporary redirect; VfxObject.Create still receives the original indexed game path.");
+        ImGui.TextDisabled("Assets must exist in the vanilla game index. Modified copies use temporary Penumbra redirects.");
 
         ImGui.Separator();
-        ImGui.TextDisabled("Experiment 0 · inspect native AVFX binder metadata");
-        ImGui.TextWrapped("Reads the AVFX file through Lumina and parses its Binder blocks without modifying the asset. Camera binder type is BnVr=3. The report also separates AVFX-wide Camera Space (bCmS) and Draw Layer (DwLy) from binder behavior, and decodes the Dst/DstR distance-curve key samples.");
-        ImGui.TextWrapped("Use Browse VFX to search the expanded game-data catalogue: items, accessories, actions, emotes, zones, gimmicks, housing, NPC models/IDs, mounts, and cutscenes. Selecting an asset fills the path and inspects its binder metadata; the selector can also spawn immediately using the selected attachment mode.");
+        ImGui.TextDisabled("AVFX inspection · reads binder metadata without changing the source asset.");
         if (ImGui.Button("Inspect AVFX binders", new Vector2(185f, 0f)))
             probe.InspectAvfxBinders(_vfxPath);
         ImGui.SameLine();
@@ -431,13 +458,17 @@ public sealed class ConfigWindow : Window
         }
         if (!canSpawnCameraBinder) ImGui.EndDisabled();
         ImGui.TextDisabled(probe.BinderInspectionStatus);
-        ImGui.TextWrapped(probe.BinderInspectionReport);
-        if (ImGui.Button("Copy AVFX binder report", new Vector2(190f, 0f)))
+        if (ImGui.TreeNode("Binder report"))
         {
-            try { ImGui.SetClipboardText(new ImU8String(probe.BinderInspectionReport).Span); _vfxReportCopyStatus = "Copied AVFX binder report."; }
-            catch (Exception ex) { _vfxReportCopyStatus = "Binder report copy failed: " + ex.Message; }
+            ImGui.TextWrapped(probe.BinderInspectionReport);
+            if (ImGui.Button("Copy AVFX binder report", new Vector2(190f, 0f)))
+            {
+                try { ImGui.SetClipboardText(new ImU8String(probe.BinderInspectionReport).Span); _vfxReportCopyStatus = "Copied AVFX binder report."; }
+                catch (Exception ex) { _vfxReportCopyStatus = "Binder report copy failed: " + ex.Message; }
+            }
+            if (!string.IsNullOrEmpty(_vfxReportCopyStatus)) ImGui.TextDisabled(_vfxReportCopyStatus);
+            ImGui.TreePop();
         }
-        if (!string.IsNullOrEmpty(_vfxReportCopyStatus)) ImGui.TextDisabled(_vfxReportCopyStatus);
 
         if (probe.CameraTechniqueAutoTestRunning) ImGui.BeginDisabled();
         if (ImGui.Button("Camera follow this path", new Vector2(205f, 0f)))
@@ -450,8 +481,7 @@ public sealed class ConfigWindow : Window
         if (probe.CameraTechniqueAutoTestRunning) ImGui.EndDisabled();
 
         ImGui.Separator();
-        ImGui.TextDisabled("Native Camera-follow setup");
-        ImGui.TextWrapped("Camera follow uses the game's native AVFX Camera binder. If the selected asset already has a Camera binder, FPSBooster spawns it unchanged. Otherwise, only a zero-binder AVFX with at least one TmLn timeline is eligible for automatic Camera-binder injection. Assets with existing non-Camera binders are left unchanged.");
+        ImGui.TextDisabled("Camera follow · existing Camera binders spawn unchanged; zero-binder timeline assets may be injected.");
         ImGui.Text("Camera-binder template");
         ImGui.SetNextItemWidth(440f);
         ImGui.InputText("##VfxCameraBinderTemplatePath", ref _vfxCameraTemplatePath, 260);
@@ -462,14 +492,8 @@ public sealed class ConfigWindow : Window
         ImGui.InputInt("Camera binder index (0-based)", ref _vfxCameraTemplateBinderIndex);
         if (!string.IsNullOrEmpty(_vfxTemplateSelectorFeedback))
             ImGui.TextDisabled(_vfxTemplateSelectorFeedback);
-        ImGui.TextDisabled("Each injected asset keeps its own collection-scoped Penumbra replacement for the current plugin session, even after its visible VFX is cleared. This lets you select the same asset again without invalidating its cached AVFX data. Use the explicit removal button below to discard all mappings; closing this window or unloading the plugin also removes them.");
+        ImGui.TextDisabled("Temporary replacements remain available until removed or the window/plugin closes.");
 
-        ImGui.Separator();
-        ImGui.TextDisabled("Native Camera-binder offsets · reserved");
-        ImGui.TextWrapped("These offset values are kept for future tuning, but the current native AVFX Camera binder controls placement itself. Changing these sliders does not move or transform Camera-bound VFX yet.");
-        ImGui.SliderFloat("Camera distance offset", ref _vfxCameraDistance, 1f, 30f, "%.1f yalms");
-        ImGui.SliderFloat("Camera horizontal offset", ref _vfxCameraHorizontal, -10f, 10f, "%.1f yalms");
-        ImGui.SliderFloat("Camera vertical offset", ref _vfxCameraVertical, -10f, 10f, "%.1f yalms");
 
         var replacement = _plugin.PenumbraAvfxReplacement;
         ImGui.Separator();
@@ -492,12 +516,16 @@ public sealed class ConfigWindow : Window
             catch (Exception ex) { _vfxReplacementCopyStatus = "Replacement report copy failed: " + ex.Message; }
         }
         if (!string.IsNullOrEmpty(_vfxReplacementCopyStatus)) ImGui.TextDisabled(_vfxReplacementCopyStatus);
-        ImGui.TextWrapped("Camera-binder injection is intentionally limited to zero-binder AVFX files. Assets with existing actor/world binders are not modified; use their original actor-attached or world-space spawn modes, or select an asset that already contains a native Camera binder. Use a path the game has not already loaded this session; the native resource cache may retain earlier bytes even when ResolvePlayerPath verifies the redirect.");
+        ImGui.TextDisabled("Injection supports zero-binder timeline assets. Use a path not already loaded this game session.");
 
-        DrawCameraTechniqueAutoTest(probe);
+        if (ImGui.TreeNode("Camera-binder comparison test"))
+        {
+            DrawCameraTechniqueAutoTest(probe);
+            ImGui.TreePop();
+        }
 
         ImGui.Separator();
-        ImGui.TextDisabled("Experiment 1 · static/world-space and actor-attached spawn");
+        ImGui.TextDisabled("Spawn at player position or attach to player");
         ImGui.SliderFloat("Player offset X", ref _vfxOffsetX, -5f, 5f, "%.1f yalms");
         ImGui.SliderFloat("Player offset Y", ref _vfxOffsetY, -5f, 5f, "%.1f yalms");
         ImGui.SliderFloat("Player offset Z", ref _vfxOffsetZ, -5f, 5f, "%.1f yalms");
@@ -541,13 +569,6 @@ public sealed class ConfigWindow : Window
             ImGui.BulletText(description);
 
         ImGui.Separator();
-        ImGui.TextDisabled("Test notes");
-        ImGui.BulletText("Use a vanilla .avfx path known to exist. Actor-attached and player-position/world-space spawning remain available alongside native Camera-binder follow.");
-        ImGui.BulletText("Camera follow uses the AVFX's native Camera binder. Existing Camera-bound assets spawn unchanged; zero-binder timeline assets can receive a Camera binder through a temporary Penumbra replacement.");
-        ImGui.BulletText("The camera offset sliders are reserved only; they do not currently alter native Camera-binder placement.");
-        ImGui.BulletText("The VFX selector covers common VFX, status effects, direct Action-sheet links, and mount VFX resolved through each mount's IMC. It is not a complete reverse index of every AVFX in SqPack; use the path field for uncatalogued monster, housing, or other assets.");
-        ImGui.BulletText("bCmS Camera Space and DwLy Draw Layer are reported separately from Binder type. Dst/DstR are parsed as 16-byte curve keys and their time/value samples are shown. The original inspector remains read-only; modified copies are generated separately and redirected using Penumbra's temporary-mod API.");
-        ImGui.BulletText("Record whether the effect is clipped by the world, passes behind geometry, appears above/below UI, and changes behavior across camera zoom or resolution changes.");
 
         DrawVfxSelector();
     }
@@ -555,8 +576,7 @@ public sealed class ConfigWindow : Window
     private void DrawCameraTechniqueAutoTest(NativeVfxProbe probe)
     {
         ImGui.Separator();
-        ImGui.TextDisabled("Native vs injected Camera-binder comparison · 2 controlled phases");
-        ImGui.TextWrapped("Compares an existing Camera-binder asset against a zero-binder asset modified through Penumbra. Rotate the camera during both phases. The injection target must have been confirmed visible through normal static/world spawning in a previous game session; restart FFXIV and do not load that target path before the test, because the native resource cache may retain the original bytes.");
+        ImGui.TextDisabled("Compare a native Camera binder with a temporary injected binder. Rotate the camera during both phases.");
         bool running = probe.CameraTechniqueAutoTestRunning;
         if (running) ImGui.BeginDisabled();
 
@@ -569,8 +589,8 @@ public sealed class ConfigWindow : Window
         ImGui.InputInt("Template Camera binder index (0-based)", ref _vfxCameraTemplateBinderIndex);
         ImGui.SetNextItemWidth(220f);
         ImGui.SliderFloat("Seconds per phase", ref _vfxAutoTestPhaseSeconds, 3f, 20f, "%.0f s");
-        ImGui.Checkbox("Injection target was confirmed visible previously and has NOT been loaded this session", ref _vfxAutoTargetConfirmedFresh);
-        ImGui.TextDisabled("The target must contain zero Bind blocks and at least one TmLn timeline. The comparison validates the temporary redirect and generated AVFX before spawning.");
+        ImGui.Checkbox("Target was verified before this game session", ref _vfxAutoTargetConfirmedFresh);
+        ImGui.TextDisabled("Target must have zero Bind blocks and at least one TmLn timeline.");
         if (running) ImGui.EndDisabled();
 
         bool injectionTargetAlreadySpawned = !string.IsNullOrWhiteSpace(_vfxAutoInjectionTargetPath)
@@ -686,15 +706,15 @@ public sealed class ConfigWindow : Window
         var catalog = _plugin.VfxAssetCatalog;
         ImGui.Text(_vfxSelectorTarget switch
         {
-            VfxSelectorTarget.BinderTemplate => "Choose a native Camera-binder template",
-            VfxSelectorTarget.CameraBinderInjectionTarget => "Choose a non-Camera-bound injection target",
-            _ => "Choose an AVFX asset",
+            VfxSelectorTarget.BinderTemplate => "Camera-binder template",
+            VfxSelectorTarget.CameraBinderInjectionTarget => "Injection target",
+            _ => "AVFX assets",
         });
         ImGui.TextDisabled(_vfxSelectorTarget switch
         {
-            VfxSelectorTarget.BinderTemplate => "Choose an AVFX containing a Camera binder (BnVr=3). The selected binder index is detected automatically.",
-            VfxSelectorTarget.CameraBinderInjectionTarget => "Choose a zero-binder timeline asset confirmed to render when spawned normally.",
-            _ => "Selecting a row fills the path, inspects binder metadata, and can immediately spawn the effect.",
+            VfxSelectorTarget.BinderTemplate => "Choose an AVFX with a Camera binder (BnVr=3).",
+            VfxSelectorTarget.CameraBinderInjectionTarget => "Choose a visible zero-binder asset with a TmLn timeline.",
+            _ => "Select an asset to inspect it or spawn a preview.",
         });
 
         if (_vfxSelectorTarget == VfxSelectorTarget.BinderTemplate)
@@ -702,7 +722,7 @@ public sealed class ConfigWindow : Window
             if (ImGui.Button("Back to VFX assets"))
                 OpenVfxSelector(VfxSelectorTarget.MainAsset);
             ImGui.SameLine();
-            ImGui.TextDisabled("Selecting a template returns to the main asset list.");
+
         }
 
         if (_vfxSelectorTarget == VfxSelectorTarget.MainAsset)
@@ -715,8 +735,8 @@ public sealed class ConfigWindow : Window
                 ImGui.Checkbox("Clear previous VFX before auto-spawn", ref _vfxSelectorClearPrevious);
                 ImGui.SameLine();
                 ImGui.TextDisabled(_vfxSelectorClearPrevious
-                    ? "Only spawned VFX are cleared; reusable Penumbra replacements are retained."
-                    : "Keep previous previews active (up to 16); use Clear previews when finished.");
+                    ? "Clears previews; replacements stay available."
+                    : "Keeps previous previews active (up to 16).");
             }
 
             if (_vfxSelectorLoadMode == 3)
@@ -728,7 +748,7 @@ public sealed class ConfigWindow : Window
                     OpenVfxSelector(VfxSelectorTarget.BinderTemplate);
                 ImGui.SetNextItemWidth(100f);
                 ImGui.InputInt("Template binder index", ref _vfxCameraTemplateBinderIndex);
-                ImGui.TextDisabled("Already Camera-bound assets spawn unchanged. Zero-binder timeline assets are injected using this template. Prefer paths not yet loaded by the game this session.");
+                ImGui.TextDisabled("Existing Camera binders spawn unchanged; zero-binder timeline assets use this template.");
             }
         }
 
@@ -1056,7 +1076,7 @@ public sealed class ConfigWindow : Window
         var inspector = _plugin.TextureStreaming;
 
         ImGui.Text("Native texture capture");
-        ImGui.TextDisabled("Inspect a game-relative .tex path, acquire its native handle, then capture fresh loads.");
+        ImGui.TextDisabled("Inspect a game .tex path, acquire its native handle, then capture a fresh load.");
 
         ImGui.SetNextItemWidth(-1f);
         ImGui.InputText("Game resource path (.tex)", ref _texturePath, 512);
@@ -1119,7 +1139,7 @@ public sealed class ConfigWindow : Window
         else if (inspector.IsLoading)
             ImGui.TextDisabled("Reading vanilla SqPack reference metadata...");
         else if (inspector.Report == null)
-            ImGui.TextDisabled("Workflow: 1) Inspect path  2) Acquire handle  3) Start capture  4) Trigger a fresh texture load.");
+            ImGui.TextDisabled("Enter a game-relative path and select Inspect path to begin.");
 
         var report = inspector.Report;
         if (report == null)
@@ -1157,7 +1177,7 @@ public sealed class ConfigWindow : Window
 
         ImGui.Separator();
         ImGui.Text("Native resource");
-        ImGui.TextDisabled("Acquire uses FFXIV's normal asynchronous resource request. It may reuse a cached handle or begin a load.");
+        ImGui.TextDisabled("Uses FFXIV's normal asynchronous resource request; cached handles may be reused.");
 
         if (!probe.IsAcquired)
         {
@@ -1254,7 +1274,7 @@ public sealed class ConfigWindow : Window
         if (!string.IsNullOrEmpty(_diagnosticsCopyStatus))
             ImGui.TextDisabled(_diagnosticsCopyStatus);
         else
-            ImGui.TextDisabled("Copies the handle snapshot, hook status, and all retained lifecycle events.");
+            ImGui.TextDisabled("Copies the handle snapshot and recent lifecycle events.");
 
         if (!handleProbe.IsAcquired)
         {
@@ -1430,7 +1450,7 @@ public sealed class ConfigWindow : Window
 
         ImGui.Separator();
         ImGui.Text("Progressive shadow preview");
-        ImGui.TextDisabled("One-shot diagnostic: copies the selected native resource's BC7 payload, then builds a separate DEFAULT texture. Other BC7 resources are ignored. This temporarily adds a CPU copy and a second GPU texture; the live FFXIV texture is never replaced or modified.");
+        ImGui.TextDisabled("Copies the selected BC7 mip payload into a separate test texture. The live game texture is unchanged.");
 
         if (!preview.IsCreated)
         {
@@ -1843,8 +1863,8 @@ public sealed class ConfigWindow : Window
         bool manualFilePath = probe.Result?.IsManualFilePath == true;
         ImGui.TextDisabled(manualFilePath ? "Selected local .tex file" : "Penumbra-resolved replacement source (local player collection)");
         ImGui.TextWrapped(manualFilePath
-            ? "This is the exact absolute filesystem path supplied in the texture input field. FPSBooster reads its file metadata and small TEX/container header directly; it does not call Penumbra IPC or infer a game-relative path from the mod directory."
-            : "Resolve asks Penumbra's public ResolvePlayerPath IPC which file currently supplies this game path for the local player's active collection. It does not change mod settings. If the returned path is a normal disk file, FPSBooster reads only its file metadata, bounded Type-4 mip descriptors and shared stride table (when present), and the small TexHeader; no mip payload is loaded or decompressed. This resolver is player-collection scoped, not a universal resolver for every NPC or environment resource. A blank result is not treated as proof that no replacement exists.");
+            ? "Reads metadata from the selected local .tex file. No game path is inferred."
+            : "Resolves the local player's active Penumbra collection. Reads file/header metadata only; no mip payload is loaded.");
 
         if (_gpuSequenceActive)
             ImGui.BeginDisabled();
@@ -1965,7 +1985,7 @@ public sealed class ConfigWindow : Window
 
                 ImGui.Separator();
                 ImGui.TextDisabled(result.IsManualFilePath ? "Selective local loose-file mip read" : "Selective Penumbra loose-file mip read");
-                ImGui.TextWrapped("Each present mip is read from its explicit absolute OffsetToSurface entry in the 80-byte TexHeader. Gaps, padding, trailing bytes, and absent mip entries are allowed. Only the selected mip's exact range is read; a zero offset means that mip has no payload in this source.");
+                ImGui.TextDisabled("Reads only the selected mip range from its TexHeader offset. Zero offsets indicate absent mips.");
                 if (!string.IsNullOrEmpty(result.LooseMipOverlapWarning))
                     ImGui.TextColored(new Vector4(1f, .75f, .35f, 1f), result.LooseMipOverlapWarning);
 
@@ -2156,11 +2176,11 @@ public sealed class ConfigWindow : Window
 
         if (differs)
         {
-            ImGui.TextWrapped("The archive inspector reads the vanilla SqPack entry. ResourceHandle.GetAsync reports the effective texture resolved by the running game after resource-redirection hooks, including Penumbra in this setup. These values describe two different sources; the mismatch is expected for a higher-resolution replacement, not evidence of a SqPack parser error.");
+            ImGui.TextDisabled("SqPack shows vanilla data; the native handle shows the effective in-game resource. Higher-resolution replacements will differ.");
         }
         else
         {
-            ImGui.TextWrapped("The native texture metadata currently matches the vanilla SqPack dimensions, mip count, and format. This does not by itself prove that the underlying file bytes are identical.");
+            ImGui.TextDisabled("Dimensions, mip count, and format match. This does not verify identical file bytes.");
         }
     }
 
@@ -2205,7 +2225,7 @@ public sealed class ConfigWindow : Window
             ? "user-selected local .tex file"
             : fromLooseSource ? "Penumbra-resolved loose replacement file" : "vanilla SqPack archive";
         ImGui.TextDisabled("Plugin-owned GPU upload experiment");
-        ImGui.TextWrapped($"This creates a separate BC7 D3D11 texture owned by FPSBooster. The selected source is the {sourceName}. It does not access or modify the game's existing texture resources.");
+        ImGui.TextDisabled($"Uploads {sourceName} mips into a separate FPSBooster-owned BC7 texture. The game texture is unchanged.");
 
         if (!_gpuSequenceActive)
         {
@@ -2338,7 +2358,7 @@ public sealed class ConfigWindow : Window
                 float previewScale = Math.Min(420f / report.Width, 240f / report.Height);
                 previewScale = Math.Max(0.01f, previewScale);
                 ImGui.Image(probe.PreviewTextureId, new Vector2(report.Width * previewScale, report.Height * previewScale));
-                ImGui.TextDisabled("The preview becomes available after the first mip upload and refines as finer mips arrive. Its SRV exposes only a contiguous range of initialized levels. This is still a separate plugin-owned texture, not an FFXIV texture.");
+                ImGui.TextDisabled("Separate plugin-owned preview; finer mips appear as uploads finish.");
                 if (!string.IsNullOrEmpty(probe.PreviewError))
                     ImGui.TextColored(new Vector4(1f, .65f, .35f, 1f), "The preview could not expand to the newest mip range: " + probe.PreviewError);
             }
@@ -2395,7 +2415,14 @@ public sealed class ConfigWindow : Window
             }
         }
 
-        ImGui.TextWrapped($"Important: the test resource reserves the complete mip chain up front. Upload-only mode is the cleaner timing run. {(fromLooseSource ? "For a loose TEX source, each raw mip range is read directly without SqPack decompression." : "For vanilla assets, each SqPack group is read and decompressed independently.")} A single background reader uses a bounded pipeline: one pending mip held across a frame boundary, up to two queued mips, and one mip currently being read. Predictive frame-budget mode estimates the next mip CPU UpdateSubresource submission cost from payload size and recent uploads of at least 1 MiB; it defers a mip when its estimated cost would exceed the remaining budget. Individual mip uploads are indivisible, so a single large mip can exceed the budget when submitted alone. The budget measures CPU submission, not GPU execution/completion. The elapsed + large-mip-isolation mode uses the same elapsed-time batching but defers any mip at or above max(2 MiB, 50% of total mip payload) to a fresh frame when another mip has already been submitted that frame. The preview SRV is refreshed once after each upload batch, rather than once per mip. Verify mode remains one mip per frame because staging Map(Read) is synchronous and can stall the UI. Once a mip is uploaded, FPSBooster expands the preview SRV to include only the contiguous initialized range. This remains a plugin-owned test resource and does not demonstrate reduced VRAM residency or game texture streaming.");
+        if (ImGui.TreeNode("Upload test details"))
+        {
+            ImGui.BulletText("The full mip chain is allocated up front; the test does not measure reduced VRAM residency.");
+            ImGui.BulletText(fromLooseSource ? "Loose TEX mip ranges are read directly." : "Vanilla SqPack mip groups are read and decompressed independently.");
+            ImGui.BulletText("Upload budgets measure CPU submission, not GPU execution. A single mip can exceed the budget.");
+            ImGui.BulletText("Readback verification is limited to one mip per frame because staging Map(Read) is synchronous.");
+            ImGui.TreePop();
+        }
 
         AdvanceProgressiveSequence(report, looseSourcePath, loosePayloadOffset, looseFileLength, looseLastWriteUtc);
     }

@@ -107,7 +107,7 @@ public sealed unsafe class CollisionProbe : IDisposable
 
     public void Draw()
     {
-        ImGui.TextWrapped("Probe the game's native background-collision scene beneath or around the local player. The raycast and sphere sweep return real world-space contact points and surface data. The optional projected overlay helps inspect those results; the world-space values are the grounding inputs that RealDebuffs' existing 3D renderer could consume.");
+        ImGui.TextDisabled("Sample world collision, inspect surface normals, and preview projected contacts.");
         ImGui.Separator();
 
         var player = _objectTable.LocalPlayer;
@@ -161,7 +161,7 @@ public sealed unsafe class CollisionProbe : IDisposable
         _playerRotation = player.Rotation;
         if (_hasResult)
             ComputeSurfaceAnalysis();
-        ImGui.TextDisabled("Overlay projection is fixed to the tested Scene Camera ViewMatrix × Render Camera ProjectionMatrix combination. It is sampled live each frame; no world-position smoothing is applied. The overlay remains an ImGui diagnostic and is not depth-tested.");
+        ImGui.TextDisabled("Overlay uses the validated Scene View × Render Projection matrix. It is not depth-tested.");
 
         _hasFrameCameraMatrices = false;
         if (_showWorldOverlay)
@@ -263,7 +263,13 @@ public sealed unsafe class CollisionProbe : IDisposable
         }
 
         ImGui.Separator();
-        ImGui.TextWrapped("Interpretation: the center triangle normal describes the exact contact triangle, while the 3×3 fitted plane averages the neighborhood. On a smooth ramp they should agree. On stairs or irregular terrain, the fit error and normal difference reveal that one broad planar orientation may not describe the whole patch. The grounded frame projects the player's heading onto the selected surface plane and builds an orthogonal up/forward/right basis for a future RealDebuffs mesh attachment.");
+        if (ImGui.TreeNode("How to read the surface fit"))
+        {
+            ImGui.BulletText("Center normal: exact collision triangle.");
+            ImGui.BulletText("Plane normal: average of the 3×3 neighborhood. Differences reveal stairs or uneven terrain.");
+            ImGui.BulletText("Ground frame: player heading projected onto the selected surface plane.");
+            ImGui.TreePop();
+        }
 
         if (_showWorldOverlay)
         {
@@ -639,9 +645,15 @@ public sealed unsafe class CollisionProbe : IDisposable
 
     /// <summary>Samples the BGCollision scene directly below a world X/Z position and returns its usable up-facing normal.</summary>
     public static bool TrySampleGroundPoint(Vector3 position, float startHeight, float maxDistance, int layerMask, out Vector3 hitPoint, out Vector3 surfaceNormal)
+        => TrySampleGroundPoint(position, startHeight, maxDistance, layerMask, out hitPoint, out surfaceNormal, out _);
+
+    /// <summary>Samples BGCollision beneath a world X/Z point and also returns the raw native material ID.</summary>
+    public static bool TrySampleGroundPoint(Vector3 position, float startHeight, float maxDistance, int layerMask,
+        out Vector3 hitPoint, out Vector3 surfaceNormal, out ulong material)
     {
         hitPoint = default;
         surfaceNormal = default;
+        material = 0;
         try
         {
             var framework = Framework.Instance();
@@ -660,12 +672,14 @@ public sealed unsafe class CollisionProbe : IDisposable
                 return false;
 
             hitPoint = hit.Point;
+            material = hit.Material;
             return float.IsFinite(hitPoint.X) && float.IsFinite(hitPoint.Y) && float.IsFinite(hitPoint.Z);
         }
         catch
         {
             hitPoint = default;
             surfaceNormal = default;
+            material = 0;
             return false;
         }
     }

@@ -433,24 +433,15 @@ public sealed class FluidSimulationProbe : IDisposable
         }
     }
 
-    /// <summary>Draws the Fluid Lab UI. The plugin draw hook owns simulation advancement while a world overlay is active.</summary>
+    /// <summary>Draws the 2D Surface controls. The plugin draw hook owns simulation advancement while a world overlay is active.</summary>
     public void Draw()
     {
-        ImGui.TextWrapped("GPU fluid research on plugin-owned D3D11 textures. The thin-film solver tracks liquid depth and momentum, adds an experimental bottom-wall contact angle, and renders a translucent highlighted surface. The original transport solver remains available as a comparison. No FFXIV render targets are modified.");
+        ImGui.TextDisabled("2D liquid surface solver · baseline and thin-film modes.");
         ImGui.Separator();
 
         if (!IsCreated)
         {
-            ImGui.TextDisabled("Field: 256 × 144 · RGBA32F state · two ping-pong render targets + display target");
-            if (ImGui.Button("Create GPU fluid simulation", new Vector2(245f, 0f)))
-                Create();
-
-            ImGui.TextWrapped(_status);
-            if (!string.IsNullOrWhiteSpace(_error))
-                ImGui.TextColored(new Vector4(1f, 0.45f, 0.35f, 1f), _error);
-
-            ImGui.Separator();
-            ImGui.TextDisabled("Create allocates plugin-owned textures, compiles the embedded HLSL shaders, and requests a deferred context. If the game device does not support deferred contexts, the reason will appear here.");
+            ImGui.TextDisabled("Initialize shared GPU resources at the top of Liquid Lab to begin.");
             return;
         }
 
@@ -471,7 +462,7 @@ public sealed class FluidSimulationProbe : IDisposable
         if (ImGui.Button("Clear field"))
             ClearField();
         ImGui.SameLine();
-        if (ImGui.Button("Destroy simulation"))
+        if (ImGui.Button("Destroy shared resources"))
         {
             Reset();
             return;
@@ -495,7 +486,7 @@ public sealed class FluidSimulationProbe : IDisposable
             ImGui.SliderFloat("Contact angle", ref _contactAngleDegrees, 10f, 170f, "%.0f°");
             ImGui.SliderFloat("Drop impact speed", ref _dropImpactSpeed, 0f, 30f, "%.1f");
             ImGui.SliderFloat("Surface detail", ref _surfaceDetail, 2f, 28f, "%.1f");
-            ImGui.TextDisabled("90° is approximately neutral; lower angles favor bottom-wall wetting/spreading, while higher angles favor beading. Wetting strength blends this boundary effect. Surface detail affects preview highlights only.");
+            ImGui.TextDisabled("Lower contact angles spread; higher angles bead. Surface detail changes highlights only.");
         }
         else
         {
@@ -504,7 +495,7 @@ public sealed class FluidSimulationProbe : IDisposable
         }
         ImGui.SliderFloat("Simulation speed", ref _simulationSpeed, 0.25f, MaxSimulationSpeed, "%.2fx");
         ImGui.Checkbox("High-contrast dye view", ref _highContrastDye);
-        ImGui.TextDisabled("Thin-film solver: 120 Hz fixed steps, up to 16 steps per rendered frame. Drop speed adds initial downward momentum; dye view changes only the display texture.");
+        ImGui.TextDisabled("Thin-film: 120 Hz fixed step (up to 16/frame). Dye view affects display only.");
 
         if (ImGui.Button("Drop left"))
             QueueDrop(SimulationWidth * 0.28f, 10f, 9f, 0.95f);
@@ -517,8 +508,8 @@ public sealed class FluidSimulationProbe : IDisposable
 
         if (_externalDriverActive)
         {
-            // The Grounded Fluid tab advances this shared simulation from the plugin draw hook,
-            // even when the Fluid Lab tab is closed. Avoid submitting a second step here.
+            // The Grounded Patch subtab can advance this shared simulation from the plugin draw hook.
+            // Avoid submitting a second step here while that external driver is active.
             UpdateSettings();
         }
         else
@@ -541,9 +532,7 @@ public sealed class FluidSimulationProbe : IDisposable
             ImGui.Image(PreviewTextureId, new Vector2(512f, 288f));
         }
 
-        ImGui.TextDisabled(_solverMode == 1
-            ? "Model: conservative 2D shallow-water fluxes, gravity forcing, momentum viscosity, and a curvature-based capillary force. This is a thin-film approximation, not full 3D free-surface Navier–Stokes."
-            : "Model: fixed-step gravity transfer and lateral mass diffusion. Retained as the original baseline for visual comparison.");
+        ImGui.TextDisabled(_solverMode == 1 ? "Model: 2D shallow-water / thin-film approximation." : "Model: fixed-step gravity transfer and lateral diffusion.");
     }
 
 
@@ -563,14 +552,14 @@ public sealed class FluidSimulationProbe : IDisposable
         _externalGravityScale = Math.Clamp(scale, 0f, 1f);
     }
 
-    /// <summary>Sets the shared simulation run state without requiring the Fluid Lab tab to be open.</summary>
+    /// <summary>Sets the shared simulation run state without requiring the 2D Surface subtab to be open.</summary>
     public void SetRunning(bool running)
     {
         _isRunning = running;
         _lastFrameUtc = DateTime.UtcNow;
     }
 
-    /// <summary>Advances the GPU field once from the plugin draw hook, independently of the Fluid Lab window.</summary>
+    /// <summary>Advances the GPU field once from the plugin draw hook, independently of the Liquid Lab window.</summary>
     public void AdvanceExternalFrame()
     {
         if (!IsCreated)
@@ -640,7 +629,7 @@ public sealed class FluidSimulationProbe : IDisposable
         {
             nint borrowedDevice = _pluginInterface.UiBuilder.DeviceHandle;
             if (borrowedDevice == 0)
-                throw new InvalidOperationException("Dalamud has not exposed the D3D11 device yet. Try again while the Fluid Lab tab is drawing.");
+                throw new InvalidOperationException("Dalamud has not exposed the D3D11 device yet. Try again while Liquid Lab is open.");
 
             Guid iid = typeof(ID3D11Device).GUID;
             int queryResult = Marshal.QueryInterface(borrowedDevice, in iid, out ownedDeviceReference);
@@ -999,94 +988,5 @@ public sealed class FluidSimulationProbe : IDisposable
         _device = null;
     }
 
-    private static byte[] CompileShader(string entryPoint, string target)
-    {
-        byte[] source = Encoding.UTF8.GetBytes(ShaderSource);
-        IntPtr compiledBlob = IntPtr.Zero;
-        IntPtr errorBlob = IntPtr.Zero;
-        try
-        {
-            int result;
-            unsafe
-            {
-                fixed (byte* sourcePointer = source)
-                {
-                    result = D3DCompile(
-                        (IntPtr)sourcePointer,
-                        (nuint)source.Length,
-                        IntPtr.Zero,
-                        IntPtr.Zero,
-                        IntPtr.Zero,
-                        entryPoint,
-                        target,
-                        flags1: 1u << 11, // D3DCOMPILE_ENABLE_STRICTNESS
-                        flags2: 0,
-                        out compiledBlob,
-                        out errorBlob);
-                }
-            }
-
-            if (result < 0)
-            {
-                string details = errorBlob != IntPtr.Zero
-                    ? Encoding.UTF8.GetString(CopyCompilerBlob(errorBlob)).TrimEnd('\0', '\r', '\n')
-                    : "No compiler diagnostic was returned.";
-                throw new InvalidOperationException($"HLSL compilation failed for {entryPoint} ({target}): {details} (HRESULT 0x{result:X8}).");
-            }
-
-            if (compiledBlob == IntPtr.Zero)
-                throw new InvalidOperationException($"HLSL compiler returned no bytecode for {entryPoint} ({target}).");
-
-            return CopyCompilerBlob(compiledBlob);
-        }
-        catch (DllNotFoundException ex)
-        {
-            throw new InvalidOperationException("d3dcompiler_47.dll is unavailable; FPSBooster could not compile the Fluid Lab shaders on this system.", ex);
-        }
-        catch (EntryPointNotFoundException ex)
-        {
-            throw new InvalidOperationException("D3DCompile was not found in d3dcompiler_47.dll.", ex);
-        }
-        finally
-        {
-            if (compiledBlob != IntPtr.Zero)
-                Marshal.Release(compiledBlob);
-            if (errorBlob != IntPtr.Zero)
-                Marshal.Release(errorBlob);
-        }
-    }
-
-    private static unsafe byte[] CopyCompilerBlob(IntPtr blob)
-    {
-        if (blob == IntPtr.Zero)
-            return Array.Empty<byte>();
-
-        void** vtable = *(void***)blob;
-        var getBufferPointer = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)vtable[3];
-        var getBufferSize = (delegate* unmanaged[Stdcall]<IntPtr, nuint>)vtable[4];
-        IntPtr data = getBufferPointer(blob);
-        nuint nativeSize = getBufferSize(blob);
-        if (nativeSize > int.MaxValue)
-            throw new InvalidOperationException("The HLSL compiler returned an unexpectedly large blob.");
-
-        int size = checked((int)nativeSize);
-        byte[] copy = new byte[size];
-        if (size > 0)
-            Marshal.Copy(data, copy, 0, size);
-        return copy;
-    }
-
-    [DllImport("d3dcompiler_47.dll", EntryPoint = "D3DCompile", ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
-    private static extern int D3DCompile(
-        IntPtr sourceData,
-        nuint sourceDataSize,
-        IntPtr sourceName,
-        IntPtr defines,
-        IntPtr include,
-        [MarshalAs(UnmanagedType.LPStr)] string entryPoint,
-        [MarshalAs(UnmanagedType.LPStr)] string target,
-        uint flags1,
-        uint flags2,
-        out IntPtr code,
-        out IntPtr errorMessages);
+    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
 }

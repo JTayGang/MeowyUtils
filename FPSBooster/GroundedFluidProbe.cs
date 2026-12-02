@@ -136,18 +136,13 @@ public sealed class GroundedFluidProbe : IDisposable
 
     public void Draw()
     {
-        ImGui.TextWrapped("Combine the existing GPU fluid field with native BGCollision grounding. The fluid simulation remains 2D internally, but its display texture is mapped onto a subdivided grid of collision-sampled world points. Optional scene-depth compositing compares each liquid fragment against FFXIV's captured reversed-Z depth so characters, rocks, and other foreground geometry can hide the liquid.");
+        ImGui.TextDisabled("Project the 2D surface onto sampled ground, with optional scene-depth occlusion.");
         ImGui.Separator();
 
         if (!_fluid.IsCreated)
         {
-            ImGui.TextColored(new Vector4(1f, 0.72f, 0.32f, 1f), "The shared Fluid Lab simulation has not been created yet.");
-            if (ImGui.Button("Create GPU fluid simulation"))
-                _fluid.Create();
-        }
-        else
-        {
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Shared Fluid Lab GPU simulation is ready.");
+            ImGui.TextDisabled("Initialize shared GPU resources at the top of Liquid Lab to begin.");
+            return;
         }
 
         bool enabled = _enabled;
@@ -193,7 +188,7 @@ public sealed class GroundedFluidProbe : IDisposable
         if (_depthOcclusionEnabled)
         {
             ImGui.SliderFloat("Reversed-Z depth bias", ref _depthBias, 0f, 0.00001f, "%.8f");
-            ImGui.TextDisabled("Uses the raw device-depth ordering from the matching scene projection. Larger reversed-Z values are closer. Keep this bias very small; it is not measured in yalms.");
+            ImGui.TextDisabled("Reversed-Z bias is a device-depth value, not yalms.");
             string[] depthModes =
             {
                 "Composite liquid",
@@ -206,13 +201,17 @@ public sealed class GroundedFluidProbe : IDisposable
                 "Projected liquid depth (raw)",
             };
             ImGui.Combo("Depth diagnostic view", ref _depthDebugMode, depthModes, depthModes.Length);
-            ImGui.TextDisabled("Depth projection: DSV-bound Control.ViewProjection. This validated full matrix supplies both screen placement and reversed-Z device depth.");
-            ImGui.TextWrapped(_depthProjectionDiagnostics);
+            ImGui.TextDisabled("Projection: DSV-bound Control.ViewProjection.");
+            if (ImGui.TreeNode("Depth projection diagnostics"))
+            {
+                ImGui.TextWrapped(_depthProjectionDiagnostics);
+                ImGui.TreePop();
+            }
             string[] sampleModes = { "Exact pixel sample", "2x2 maximum (conservative)" };
             ImGui.Combo("Depth sampling", ref _depthSampleMode, sampleModes, sampleModes.Length);
-            ImGui.TextDisabled("Exact-pixel sampling is the default. The 2x2 maximum can hide liquid near character/terrain silhouettes. Diagnostic views bypass normal depth rejection so the comparison can be inspected.");
-            ImGui.TextDisabled("The full DSV-bound Control matrix is used for both screen X/Y and device depth. Alternate projection modes were removed after in-client testing showed this source gives the correct occlusion.");
-            ImGui.TextDisabled("Requires Scene Depth Capture to remain running with a selected single-sample SRV. If unavailable, the current depthless overlay is used as a fallback.");
+            ImGui.TextDisabled("Exact-pixel is sharper; 2×2 maximum is more conservative at edges. Diagnostic views bypass occlusion.");
+            
+            ImGui.TextDisabled("Requires Scene Depth Capture and a single-sample SRV; otherwise the depthless overlay is used.");
         }
         if (ImGui.Checkbox("Follow player after placement", ref _followPlayer))
             _lastSampleUtc = DateTime.MinValue;
@@ -237,16 +236,17 @@ public sealed class GroundedFluidProbe : IDisposable
         ImGui.TextDisabled($"Depth composite: {_depthCompositeStatus}");
         ImGui.TextDisabled($"Anchor: {Format(_anchor)} · surface normal: {Format(_surfaceNormal)} · downhill: {Format(_downhill)}");
         ImGui.TextDisabled($"Slope: {MathF.Asin(Math.Clamp(_surfaceGravityScale, 0f, 1f)) * (180f / MathF.PI):0.0}° · tangential gravity scale: {_surfaceGravityScale:0.000}");
-        ImGui.TextDisabled("The overlay is drawn from the plugin draw hook and remains visible when the FPSBooster window is closed, as long as it is enabled and a patch is placed. Fixed patches sample once at placement (or manual refresh); follow-player patches resample at the configured interval.");
+        ImGui.TextDisabled("The overlay stays active while enabled, even when this window is closed. Fixed patches sample once; follow-player patches resample on the chosen interval.");
         if (_depthOcclusionEnabled)
             ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Scene-depth occlusion is enabled. The plugin reads the captured scene depth and composites into its own texture; it never writes to FFXIV's depth buffer.");
         else
             ImGui.TextColored(new Vector4(1f, 0.72f, 0.32f, 1f), "Scene-depth occlusion is disabled. The liquid is drawn as a depthless ImGui overlay and may appear through foreground geometry.");
         ImGui.TextDisabled(_depthRenderer.Status);
         if (_depthOcclusionEnabled && !_sceneDepth.IsCapturing)
-            ImGui.TextColored(new Vector4(1f, 0.72f, 0.32f, 1f), "Depth capture is stopped. Start Scene Depth Capture below; until a selected SRV is available, the visible liquid uses the depthless fallback.");
+            ImGui.TextColored(new Vector4(1f, 0.72f, 0.32f, 1f), "Depth capture is stopped. Open Scene depth tools below to start it.");
 
-        _sceneDepth.Draw();
+        if (ImGui.CollapsingHeader("Scene depth tools"))
+            _sceneDepth.Draw();
 
         if (_fluid.IsCreated)
         {
@@ -259,7 +259,7 @@ public sealed class GroundedFluidProbe : IDisposable
     private void SetEnabled(bool enabled)
     {
         _enabled = enabled;
-        // Only take over Fluid Lab's frame driver when there is a world patch to display.
+        // Only take over Liquid Lab's frame driver when there is a world patch to display.
         _fluid.SetExternalDriverActive(enabled && _hasAnchor);
         if (enabled && _hasAnchor)
             _lastSampleUtc = DateTime.MinValue;
@@ -352,8 +352,8 @@ public sealed class GroundedFluidProbe : IDisposable
 
         if (!_fluid.IsCreated)
         {
-            _projectionStatus = "Waiting for the Fluid Lab GPU field to be created.";
-            _depthCompositeStatus = "Inactive; create the shared Fluid Lab simulation.";
+            _projectionStatus = "Waiting for shared GPU resources.";
+            _depthCompositeStatus = "Inactive; initialize shared GPU resources.";
             return;
         }
 

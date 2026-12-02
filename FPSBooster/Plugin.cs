@@ -30,7 +30,7 @@ public sealed class Plugin : IDalamudPlugin
     public VfxAssetCatalog VfxAssetCatalog { get; }
     public RealDebuffsResearch Research { get; }
     public LiquidLab Liquid { get; }
-    public GpuTentacleLab GpuTentacles { get; }
+    public HousingGrassResearch HousingGrass { get; }
 
     private readonly ICommandManager _cmd;
     private readonly IChatGui _chat;
@@ -60,7 +60,7 @@ public sealed class Plugin : IDalamudPlugin
         Fluid3D = new Fluid3DProbe(FluidSimulation, GroundedFluid.SceneDepth, ot);
         Research = new RealDebuffsResearch(ot, fw, textures, interop, sigScanner, log, GroundedFluid.SceneDepth);
         Liquid = new LiquidLab(ot, cs, data, Research, GroundedFluid.SceneDepth, FluidSimulation);
-        GpuTentacles = new GpuTentacleLab(FluidSimulation);
+        HousingGrass = new HousingGrassResearch(ot, fw, log, FluidSimulation, GroundedFluid.SceneDepth);
         PenumbraTextureSource = new PenumbraTextureSourceProbe(pi);
         PenumbraAvfxReplacement = new PenumbraAvfxReplacementProbe(pi, data, ot, fw, log);
         PerformanceProfiler = new PerformanceProfiler(fw, Culling, NativeTextureLifecycle);
@@ -77,6 +77,7 @@ public sealed class Plugin : IDalamudPlugin
         // Scene-depth snapshots run after the 3D scene pass but before FPSBooster emits ImGui
         // commands, so replacing a captured SRV cannot invalidate an image queued this frame.
         pi.UiBuilder.Draw += GroundedFluid.ProcessSceneDepthFrame;
+        pi.UiBuilder.Draw += HousingGrass.DrawOverlay;
         pi.UiBuilder.Draw += _ws.Draw;
         pi.UiBuilder.Draw += GroundedFluid.DrawOverlay;
         pi.UiBuilder.Draw += Fluid3D.DrawOverlay;
@@ -88,6 +89,7 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         PluginInterface.UiBuilder.Draw -= GroundedFluid.ProcessSceneDepthFrame;
+        PluginInterface.UiBuilder.Draw -= HousingGrass.DrawOverlay;
         PluginInterface.UiBuilder.Draw -= _ws.Draw;
         PluginInterface.UiBuilder.Draw -= GroundedFluid.DrawOverlay;
         PluginInterface.UiBuilder.Draw -= Fluid3D.DrawOverlay;
@@ -97,7 +99,7 @@ public sealed class Plugin : IDalamudPlugin
         _cmd.RemoveHandler(CommandName);
         _cfgWin.Shutdown();
         _ws.RemoveAllWindows();
-        GpuTentacles.Dispose();
+        HousingGrass.Dispose();
         Liquid.Dispose();
         Research.Dispose();
         PerformanceProfiler.Dispose();

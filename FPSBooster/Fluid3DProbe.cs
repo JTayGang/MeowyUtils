@@ -83,18 +83,13 @@ public sealed unsafe class Fluid3DProbe : IDisposable
 
     public void Draw()
     {
-        ImGui.TextWrapped("A separate 3D liquid experiment. Particles move in world space using a Position-Based Fluids solver. A two-pass GPU bilateral reconstruction smooths the particle depth/normal field and bridges tiny coherent gaps so the result reads as a continuous liquid surface instead of separate spheres. Native BGCollision supplies the floor and FFXIV scene depth hides the liquid behind foreground geometry. This remains a screen-space liquid renderer, not full GPU SPH or physically complete water rendering.");
+        ImGui.TextDisabled("3D world-space particles with a reconstructed liquid surface.");
         ImGui.Separator();
 
         if (!_sharedFluid.IsCreated)
         {
-            ImGui.TextColored(new Vector4(1f, 0.72f, 0.32f, 1f), "The shared FPSBooster D3D11 device is not initialized.");
-            if (ImGui.Button("Initialize shared D3D11 resources"))
-                _sharedFluid.Create();
-        }
-        else
-        {
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Shared D3D11 device is ready.");
+            ImGui.TextDisabled("Initialize shared GPU resources at the top of Liquid Lab to begin.");
+            return;
         }
 
         bool enabled = _enabled;
@@ -140,7 +135,7 @@ public sealed unsafe class Fluid3DProbe : IDisposable
         if (ImGui.SliderFloat("Particle radius", ref _particleRadius, 0.045f, 0.16f, "%.3f yalms"))
             _solver.ParticleRadius = _particleRadius;
         ImGui.SliderFloat("Simulation speed", ref _simulationSpeed, 0.25f, 2.5f, "%.2fx");
-        ImGui.TextDisabled("Solver: CPU Position-Based Fluids · 4 density/constraint iterations · spatial-hash neighbor search · 60 Hz fixed step. Particle count is capped at 900; surface smoothing is GPU-side.");
+        ImGui.TextDisabled("CPU Position-Based Fluids · 4 solver iterations · 60 Hz · max 900 particles.");
 
         ImGui.Separator();
         ImGui.Text("Player interaction");
@@ -152,14 +147,14 @@ public sealed unsafe class Fluid3DProbe : IDisposable
         }
         ImGui.TextDisabled(_playerColliderStatus);
         ImGui.TextDisabled($"Solver contacts: {_solver.PlayerCollisionLastStepContacts:N0} this step · {_solver.PlayerCollisionTotalContacts:N0} total · max push {_solver.PlayerCollisionTotalMaxPush:F3} yalms.");
-        ImGui.TextDisabled("The collider base is aligned to a live BGCollision ground sample beneath the player, rather than assuming GameObject.Position.Y is the feet. The solver reports actual particle pushes above.");
+        ImGui.TextDisabled("Player collider base uses a BGCollision ground sample. Contacts above are actual solver pushes.");
 
         ImGui.Separator();
         ImGui.Text("Surface reconstruction / appearance");
         ImGui.SliderFloat("Surface merge", ref _surfaceMerge, 0f, 1f, "%.2f");
-        ImGui.TextDisabled("GPU bilateral depth smoothing + tiny-gap filling. Higher values merge nearby particle surfaces more strongly.");
+        ImGui.TextDisabled("GPU depth smoothing and small-gap filling; higher values merge nearby surfaces.");
         ImGui.SliderFloat("Visual surface radius", ref _visualRadiusScale, 0.95f, 1.45f, "%.2fx");
-        ImGui.TextDisabled("Rendering-only radius inflation; particle physics and collision radius are unchanged.");
+        ImGui.TextDisabled("Visual only; physics and collision radii are unchanged.");
         ImGui.SliderFloat("Normal smoothing", ref _normalSmoothing, 0f, 1f, "%.2f");
         ImGui.SliderFloat("Water roughness", ref _roughness, 0.025f, 0.45f, "%.3f");
         ImGui.SliderFloat("Water opacity", ref _opacity, 0.15f, 1f, "%.2f");
@@ -168,7 +163,7 @@ public sealed unsafe class Fluid3DProbe : IDisposable
             ImGui.SliderFloat("Reversed-Z depth bias", ref _depthBias, 0f, 0.00001f, "%.8f");
         string[] debugViews = { "Glossy water surface", "Occlusion mask" };
         ImGui.Combo("Surface diagnostic", ref _debugMode, debugViews, debugViews.Length);
-        ImGui.TextDisabled("The renderer ray-intersects 3D particle spheres, then runs horizontal + vertical GPU bilateral depth/normal filters before water shading. Nearby sphere caps are smoothed together and only small same-depth pinholes are filled. The 2D Fluid Lab texture is not used. Refraction and true environment reflections remain future work.");
+        ImGui.TextDisabled("GPU reconstruction merges nearby particle surfaces; this solver is independent of the 2D surface field.");
 
         ImGui.Separator();
         ImGui.Text("3D simulation status");
@@ -177,7 +172,7 @@ public sealed unsafe class Fluid3DProbe : IDisposable
         ImGui.TextDisabled($"Simulation: {_stepsThisFrame} step(s)/frame · last step batch: {_lastStepMilliseconds:F2} ms · pouring: {(_pouring ? "active" : "off")}");
         ImGui.TextWrapped(_renderStatus);
         ImGui.TextDisabled($"Anchor: {_anchor.X:F3}, {_anchor.Y:F3}, {_anchor.Z:F3} · ground normal: {_groundNormal.X:F3}, {_groundNormal.Y:F3}, {_groundNormal.Z:F3}");
-        ImGui.TextDisabled("The patch and particles remain at their saved world positions when the camera moves. Scene-depth occlusion is available when Scene Depth Capture is running with its automatic viewport-matching SRV selected.");
+        ImGui.TextDisabled("Particles stay in world space. Occlusion requires Scene Depth Capture.");
 
         if (_renderer.HasOutput)
         {

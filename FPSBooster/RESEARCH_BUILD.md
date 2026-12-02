@@ -1,105 +1,105 @@
-# FPSBooster 0.3.0.84: GPU Disease Tentacle Shape Port and previous research
+# FPSBooster — development handoff
 
-## GPU Tentacle Lab — Disease profile fidelity pass (0.3.0.84)
+This file is the compact source of truth for future coding sessions. It records working implementation patterns and current unknowns. It intentionally does not repeat release-by-release changelogs, temporary test transcripts, or abandoned experiments.
 
-This update tightens the synthetic GPU tentacle against the November 29 `StrokeParasite` implementation.
+**Baseline:** source archive `0.3.0.103` (December 2, 2026). The Windows/Dalamud build and in-game behavior must be verified on the development PC; this baseline has not yet had a successful end-to-end Housing Grass validation.
 
-- `Taper(u)` uses the production open-arm profile. The tip dome uses the production cap length (`Radius * Taper(reveal)`; fully revealed in this specimen) and a flush root.
-- The 3D tube frame now uses the production pitch law and `Row.SinA` / `Row.CosA` basis. The path remains a 2D synthetic centerline; depth/pitch is reconstructed by the shader.
-- `Noise.Value` is ported with the same 256×256 deterministic hash table, quintic interpolation, 256-cell wrap and 1.25 amplitude. `FillRow`'s scroll direction, lump field and wet field use the same scale/thresholds, seeded phase values and offsets.
-- Papilla spatial frequency is derived from the production thick-tier `step` and `BumpWave` formulas. The density control scales that production baseline. Papilla capsules preserve the production lattice dimensions, jitter/shear, dorsal boundary and 0.80 axial-length multiplier.
-- Sucker sites use the production 96-step taper/tip-spacing distribution, half-pitch row offset, root spacing, tip cutoff, radius fraction and lift. The selected ten rings and their normals are taken from the production fifteen-ring cup profile.
-- Parameter texture is now 7×1 `float4`; control data remains 64×4 `float4`. CPU work is still limited to the 64 synthetic path samples and compact cup-site arrays. GPU body and cup surface geometry is reconstructed from vertex/instance IDs.
+## Build and working rules
 
-Validation still required on Windows: `dotnet build -c Release`, first-run shader compilation, cup/backface/depth inspection, and CPU/GPU timestamp capture. The live Disease `Row` snapshot is not integrated yet. Production RealDebuffs code remains untouched.
+- Target: `net10.0-windows`; Dalamud SDK 15; Vortice.Direct3D11 3.8.3; Penumbra.Api 5.19.2.
+- Requires .NET 10 SDK 10.0.101+ and `DALAMUD_HOME`.
+- Build: `dotnet build -c Release`.
+- Keep native hooks opt-in, bounded, and observational unless a task explicitly requires otherwise. Detours must call the original function. Do not retain temporary native pointers or dereference opaque object pointers just for diagnostics.
+- Keep test D3D11 resources plugin-owned. Dispose resources on reset/unload and restore immediate-context state after custom work.
+- Distinguish CPU submission time from GPU execution time. Do not label one as the other.
+- Prefer one small change per workpack and preserve the current working behavior of unrelated tabs.
+- Keep config UI concise: one-line purpose text, primary controls first, and verbose diagnostics/test notes in collapsed sections. Do not repeat implementation notes already documented here.
 
----
+## Source map
 
-## GPU Tentacle Lab — Disease shape port (0.3.0.83)
+| Area | Main files | Responsibility |
+|---|---|---|
+| Plugin and UI | `Plugin.cs`, `Configuration.cs`, `ConfigWindow.cs` | Service setup, settings, tabs and top-level UI |
+| Housing culling | `CullingService.cs`, `ViewFrustum.cs` | Furniture visibility, camera/frustum tests and culling policy |
+| Housing Grass | `HousingGrassResearch.cs` | Outdoor plot detection, anchor inference, ground sampling and GPU grass preview |
+| Collision / grounding | `CollisionProbe.cs` | BGCollision queries, world-space contacts and validated world projection |
+| Liquid Lab | `FluidSimulationProbe.cs`, `GroundedFluidProbe.cs`, `GroundedFluidDepthRenderer.cs`, `SceneDepthCaptureProbe.cs`, `SceneDepthPreviewRenderer.cs`, `Fluid3DProbe.cs`, `Fluid3DSolver.cs`, `Fluid3DRenderer.cs`, `LiquidLab.cs`, `LiquidLabDepthRenderer.cs` | One UI tab with 2D Surface, Grounded Patch, 3D Particles, and Character Drips subtabs. Shared GPU resources initialize at the top; scene-depth controls are under Grounded Patch. |
+| GPU liquid rendering | `LiquidLabPuddleShader.cs` plus the Liquid Lab files above | GPU puddle compositor and shared rendering helpers |
+| Native textures | `NativeTextureHandleProbe.cs`, `PenumbraTextureSourceProbe.cs`, `TextureStreamingService.cs`, `TextureMipPrefetchQueue.cs`, `NativeProgressiveTexturePreview.cs`, `NativeTextureLifecycleProbe.cs`, `TextureGpuUploadProbe.cs` | SqPack inspection, mip reads/uploads and lifecycle observation |
+| Native VFX | `NativeVfxProbe.cs`, `AvfxBinderInspector.cs`, `VfxAssetCatalog.cs`, `PenumbraAvfxReplacementProbe.cs` | AVFX inspection, asset catalogue, native spawns and temporary replacements |
+| RealDebuffs research | `RealDebuffsResearch.cs` | Isolated experiments and reports for RealDebuffs investigations |
 
-Purpose: move the existing Disease/`StrokeParasite` body and sucker morphology onto the GPU while keeping the experiment isolated from the production plugin. The GPU specimen still uses its own animated synthetic centerline; it is not yet connected to the live Disease rig.
+Do not remove a probe merely because it is named “Research”, “Lab”, or “Probe”: the UI still exposes these as working tools. Remove a probe only after confirming it is unused, its experiment is superseded, and no other area depends on its services or helper methods.
 
-### Ported production shape rules
+## Verified implementation patterns
 
-- Open-arm taper: `Lerp(0.075, 1, Pow(Saturate(1-u), 0.78))`.
-- Body radius: slow swell, pitch/perspective modulation and a low-frequency lump field based on the `StrokeParasite.FillRow` profile.
-- Papillae: deterministic capsule field from `PapillaHeight`, with `pitchAlong=1.48`, `pitchAround=0.62`, bounded row/cell jitter, shear, the same rounded-end distance construction, and the latest `0.80` axial-length multiplier. The dorsal gate uses the boundary derived from `SuckerRowAngle=0.72`, `SuckerRadiusFrac=0.51` and the extra `0.10` rad margin; the sucker-bearing ventrum remains smooth.
-- Suckers: 96-step taper-aware site distribution, `SuckerPitch=0.884`, `SuckerFirst=1.35`, second row offset by half a pitch, `0.51` static radius fraction and `1.20` lift. The shader uses the same selected 10 rings from the production 15-ring cup profile and the corresponding profile normals.
+### Housing culling
 
-### GPU data contract
+- Keep culling decisions in `CullingService`; keep camera/frustum math in `ViewFrustum`.
+- Preserve safety behavior: restore hidden furniture when culling is disabled, paused, or the plugin unloads. Temporary hide-all tests must remain hold-to-apply.
+- Spotlight protection is based on the native light type and facing direction; explicit distance/height limits may still override that protection. Do not reintroduce broad object-type heuristics without testing them against live housing scenes.
 
-- Parameter texture: 5 `float4` entries (time/pose, tessellation/count/irregularity, papilla profile, ventral/material values/path length, cup scale/roughness).
-- Control texture: 64×4 `float4` entries. Rows 0/1 contain path positions/radius and tangents. Rows 2/3 contain per-row sucker U coordinates and the static-profile cup scale.
-- CPU prepares only the 64 control samples and the compact sucker site lists. Body surface vertices and the 10×32 cup grids are generated in the vertex shaders using `SV_VertexID` and `SV_InstanceID`.
-- The body and cups render into the existing plugin-owned target with a private depth buffer; GPU timestamps remain asynchronous.
+### BGCollision and world projection
 
-### Build / test
+- Use `CollisionProbe.TrySampleGroundPoint` for world-space ground point/normal data. A character's current Y is not a reliable ground height when jumping, falling, or entering a plot.
+- The validated screen-space overlay transform is **active Scene Camera `ViewMatrix × Render Camera `ProjectionMatrix`**. The game uses row-vector transforms (`world * viewProjection`). `CollisionProbe.TryCaptureWorldProjection` is the shared entry point.
+- Do not substitute Control's combined ViewProjection or Render Camera's ViewMatrix for overlay screen XY; those alternatives produced alignment/jitter errors in testing.
+- Depth comparison is a separate problem. `TryCaptureDepthProjectionCandidates` exists for the depth renderer's matched depth-space candidates; do not simplify it to the overlay matrix without revalidating the depth-buffer convention and reversed-Z behavior.
+- The collision probe returns physical contact information; it is not a world renderer and should not grow a second general-purpose mesh renderer.
 
-1. `dotnet build -c Release`.
-2. Open **GPU Tentacle**, initialize shared D3D11 resources, and enable animation/rendering.
-3. Compare the dorsal papillae distribution, smooth sucker zone, both offset cup rows, tapered tip and cup shrink/fade near the tip.
-4. Try low and maximum tessellation; report CPU setup/submission, GPU execution, actual rendered cup count, and a screenshot.
+### Liquid Lab and GPU simulation
 
-Do not describe this as a live Disease port yet. The CPU centerline is still synthetic. Once the shape/shader and timing are validated, replace only that path input with the production `Row` snapshot (`P`, `T`, `Radius`, `Psi`, `SinA`, `CosA`, `LumpTilt`, caps/reveal), preserving the GPU mesh generation.
+- Fluid state and display textures are plugin-owned. The 2D Surface solver is a thin-film/shallow-water approximation, not a full 3D free-surface solver.
+- The Liquid Lab UI groups four experiments: a 2D thin-film surface, its BGCollision-grounded projected patch, a separate 3D particle solver, and character-anchored drips/pools. Grounded Patch owns scene-depth capture controls.
+- Grounded Patch maps sampled BGCollision hits/normals to projected quads. Scene-depth occlusion is an optional D3D11 composite; if unavailable, the depthless projected overlay is the fallback.
+- Keep the simulation state separate from the display target so visualization changes cannot mutate the simulation. Preserve fixed-step accumulation and avoid double-stepping when more than one tab shares the simulation.
+- Report CPU command submission and GPU execution separately. No GPU timing/readback should be claimed unless an actual GPU query/readback is implemented.
 
-The current build environment has no .NET/Dalamud SDK or Windows D3D shader compiler, so this source package is structurally checked but not compiled or runtime-validated here. D3DCompile runs at plugin startup in game; send any exact compiler diagnostic if the shader fails.
+### Native texture research
 
+- SqPack inspection and selective mip reads are analysis of archive data. The progressive upload demonstration targets a **plugin-owned** D3D11 texture.
+- The native lifecycle probe is observational: it captures copied metadata and pointer values while calling original functions. It is not a native progressive uploader and must not be described as modifying FFXIV's texture streaming.
+- Keep hooks opt-in and dispose them on stop/unload. Avoid dereferencing or retaining transient native buffer pointers.
 
----
+### Native AVFX Camera binder
 
-Purpose: turn the open questions in the RealDebuffs plan (Part III, section III.5 and the gate table III.8) into data. Nothing here changes RealDebuffs.
+- A native AVFX Camera binder (`BnVr = 3`) is the verified camera-follow mechanism. If an asset already has one, spawn it unchanged.
+- For the tested injection path, only modify a zero-binder AVFX with `TmLn` timeline blocks: copy a known-good Camera binder, insert it in canonical root order, repair `BdCn`, and assign its index through each timeline's `BnNo`.
+- Supply modified AVFX through a uniquely tagged temporary Penumbra replacement and verify the effective player path before spawning. Keep replacement files/mappings available across preview clears so the same path can be reused in-session.
+- Native resource caching matters: do not inject a path that has already been loaded unmodified in the current game session. After explicitly removing a replacement, restart FFXIV before relying on the original cached resource being restored.
+- Asset compatibility is not universal. Existing actor/world binders are not rewritten; use their original spawn modes. The camera-binder comparison utility is still useful for validating new asset classes.
 
-**Build.** Target is net10 with your Dalamud dev setup. This 0.3.0.79 skeleton-anchor change has not been build-verified in this environment; run `dotnet build -c Release` first and send the first errors if any. It uses the current FFXIVClientStructs `CharacterBase.Skeleton`, `PartialSkeleton.GetHavokPose(0)`, and `hkaPose.AccessBoneModelSpace` APIs. A missing-member error may mean your ClientStructs/Dalamud SDK is older.
+### Character attachment anchors
 
-## 0.3.0.78 stability fix
+- For the W0 mouth/face attachment work, use the native DrawObject attachment transform path. The manual face-to-body coordinate bridge and pose-slot sweep did not locate the mouth reliably; do not revive them as the primary method.
+- Keep live bone/attachment markers as validation tools when changing preferred anchors or fallback order.
 
-The 0.3.0.77 depth-renderer crash was traced to two resource-lifetime issues:
+## Retired approaches — do not repeat without new evidence
 
-- `TryRender` originally allocated the frame textures before `EnsurePipeline`. On the first frame (or after a D3D device change), `EnsurePipeline` detected the new device and released those just-created textures, leaving the subsequent `UpdateSubresource` calls with disposed/null targets. The order is now pipeline first, then frame targets.
-- The current raster dimensions were also reused as the texture-allocation dimensions. Because those fields were overwritten before the allocation check, the renderer could reuse a texture whose actual size no longer matched its upload buffer. Allocated dimensions now have separate tracking, and upload buffers are checked against the requested dimensions before calling D3D11.
+- Collision overlay XY from Control ViewProjection or Render ViewMatrix: replaced by Scene ViewMatrix × Render ProjectionMatrix.
+- Guessing ground height from player Y: unsuitable for jumping/uneven terrain; use BGCollision samples.
+- Manual face/body coordinate bridging and pose-slot-only mouth searches: superseded by native DrawObject attachment transforms.
+- Camera-parenting/injected VFX binders that do not produce a visible camera-follow effect: use the native AVFX Camera binder route instead.
+- Choosing a housing plot by whichever entrance VFX is nearest to the player: can select a neighboring plot and changes with player position.
+- Assuming layout array slots `N-1` and `N+1` are the plot's physical neighbors: ClientStructs does not establish that ordering as a geometry contract.
 
+## Current open work: Housing Grass auto-fit
 
-**Safety.** Read-only. Native reads are range-checked. Off by default: both hooks, the capture, the blur. The `E5b` button calls one native function once. Disable hooks before leaving the tab.
+**Status: unresolved. Do not describe automatic fit as reliable.** The housing-fit implementation is unchanged from `0.3.0.101` through `0.3.0.103` UI-only updates. User testing of earlier iterations found incorrect cyan plot boundaries and rotation on multiple plots. In `0.3.0.100`, the exact plot slot resolved but frontage inference failed with: `frontage axis could not be inferred from its neighboring plot records`. The 0.3.0.101 change removes sequential-neighbor assumptions and searches same-division entrance anchors, but it has not yet been validated in game.
 
-**How to report.** Open the **RD Research** tab, do the scenario, press **Copy report**, paste the text back. Screenshots help for E7, E14, E16. Sections that you collapse are left out of the report. For cost tests turn vsync off and keep the scene still.
+Known constraints and facts:
 
-| Do this | Section | Tell me |
-| --- | --- | --- |
-| Stand still outdoors 10 s; then set the game FPS cap to 30 and 60 | E3 | The "looks like" unit, and whether `FrametimeAverage` tracks the measured ms |
-| Midday, dusk, night; indoors; across a weather change | E4 | Which sign of the shadow-camera axis gives y < 0 at midday; do rain and transition values move smoothly |
-| Normal play; then a zone, duty or cutscene with a visible colour grade; GPose filters; press `E5b` once | E5/E5b | Is the matrix identity in normal play; does it change with the grade; the BuildMatrix output |
-| In the **Grounded Fluid** tab enable scene-depth capture, come back, pan and zoom the camera continuously for 10+ s. Repeat in GPose, a cutscene, with DLSS/FSR on, with dynamic resolution | E1/E2 | The verdict lines (live matrix vs bind-time vs previous frame; heuristic depth vs `RenderTargetManager.DepthStencil`), thread ids |
-| Page through the texture list (or tick "show all") | E7 | Which entries show the clean scene without HUD, normals, light, a character mask, the HUD; any that look wrong or crash. Screenshots |
-| Run a DoT, a buff or any timed status for 10+ s | E13 | The smooth/held/step percentages |
-| Log rows while standing, mounted, emoting/sitting, swimming; other races if you can | E10 | The logged rows |
-| Enable blur, move the sliders and the camera; run "Measure blur cost" | E16 | Does it look right, any error text, the ms cost. Screenshot |
-| Capture on with KeepTransparency checked; look at the magenta panel; try the cost test; try without KeepTransparency | E6/E14 | Are HUD pixels opaque and scene pixels magenta (alpha encodes the HUD); the cost; the capture size. Screenshot |
-| Enable the `Draw2D` hook for ~10 s, then disable | E11 | The thread ids vs the UI draw thread, calls per frame |
-| Enable the `ProcessHotDot` hook; take a DoT yourself, then put one on a target | E15 | The logged lines (status id, value, damage type, LOCAL PLAYER flag) |
+- `HousingManager.GetCurrentPlot()` and `GetCurrentDivision()` are the intended identity inputs. Keep raw values visible while validating the mapping.
+- The ward layout contains 60 plot records: Main and Subdivision each occupy a 30-record slice. Treat division-local versus ward-global indexing explicitly; verify the mapping against live values rather than silently coercing out-of-range values.
+- `OutdoorPlotLayoutData.EntrancePosition` is an entrance VFX position. It is not a plot polygon, inward normal, frontage vector, or lawn-ground height.
+- Do not infer physical adjacency from record order. Any spatial inference must be based on validated positions in the correct division and must be tested on more than one plot and both divisions.
+- Do not use player position to determine frontage yaw. Player position may disambiguate which side of the entrance is inside the yard only after the plot/axis are correct.
+- Do not use player Y as the lawn height. Use ground samples, but ensure they hit the lawn surface rather than terrain or geometry beneath the plot.
 
-**Not in this build:** E8 (draw-list texture), E9 (mixed textures, 100k vertices), E12 (decals). **Hooks note:** the hook objects are created once and only enabled/disabled, and disposed on plugin unload.
+Next validation should capture, for the same plot: raw plot/division values, normalized slot, ActiveLayout and GlobalLayout candidate validity, valid anchor count, nearest anchor distance, selected anchor positions, inferred frontage axis/yaw, both candidate inward vectors, BGCollision hit count and height range, and a top-down screenshot. Test a Main plot, a Subdivision plot, and at least one plot approached from a side/rear path. Fix identity/layout source first, then frontage axis, then inward sign, then footprint size/offset, then ground plane. Do not compensate for an incorrect transform with arbitrary offsets.
 
-**What each answer decides** (plan §III.8): E1/E2 whether the depth hook can be removed (L0); E4/E5 the scene-matched lighting and grade (J3); E13 and E15 the lifecycle and tick-reactive effects (J1, J5); E16 and E6/E14 the blur, refraction and behind-the-HUD routes (K1, U1); E7 the character mask and light buffers (L5, K5); E10 the collider rule (W, L2).
+## Session handoff rules
 
-
-## W0 Liquid Lab (0.3.0.76–0.3.0.79)
-
-Purpose: see the plan's flagship slice before anything touches RealDebuffs: liquid from your character falls, lands on the real ground and forms pools that persist. Open the **W0 Liquid Lab** tab, tick **Overlay on**, leave Mode on Manual with Blood and the Chest anchor on.
-
-In 0.3.0.79, anchors are resolved from the local player's live Havok skeleton pose rather than guessed from the player root. The Anchors section displays the actual matched bone names and `partial skeleton / bone` indices. The preferred matches are `j_kao` (head), `j_sebo_c` (upper spine/chest), `j_te_l` / `j_te_r` (hands), and `j_kosi` (waist/hem), with nearby standard alternatives used when the preferred bone is absent. The primary body partial is searched first; secondary partials are considered only when a candidate is absent from it. Press **Rescan character skeleton** after changing body/skeleton mods or if the map reports missing bones. Missing bones individually fall back to the old offset estimate. Marker drawing reuses the same pose snapshot used by the simulation update, so it does not re-propagate Havok pose data a second time in the render pass.
-
-| Do this | Tell me |
-| --- | --- |
-| Stand still 20 s, then press **Burst of 20** | Check the live bone map (Head/Chest/Left hand/Right hand/Hem); do the markers sit on those body parts, including during an emote? Do drops appear to originate from the markers? Do drops land on the visible floor? Does a pool form, spread, thin out and slowly dry/darken? |
-| Walk, then run in a straight line | Do drops trail behind you? Does a line of pools persist on the ground? |
-| Pan the camera around a pool; cycle **Matrix** (Live / Previous / Bind snapshot) while panning (Bind needs scene-depth capture on in the Grounded Fluid tab) | Which mode keeps the pool planted on the ground; does any mode slide or jitter? (This is E2 judged by eye.) |
-| Toggle **game's light axis**; look at the highlights; try the manual sun sliders | Does the highlight sit on the sun side with the game light on? If wrong, which direction was right? |
-| Switch Kind to Water and Slime; try **Auto from statuses** while a Bleeding or Dropsy-type status is on you | Does auto mode react, and do stacks raise the rate? |
-| Enable the **ProcessHotDot hook** (checkbox in the tab) with a DoT on you | Does blood burst about every 3 s? (`Burst on your DoT ticks`) |
-| Stairs, slopes, ramps, bridges, indoors, housing, over water, mounted | Where do drops or pools float, sink, or vanish? |
-| Leave the area and come back; change zones | Pools should persist nearby (until the fade distance) and clear on a zone change |
-| Look at the Stats section | The ledger line should say "exact"; note update/draw ms and raycasts/s. Press **Copy W0 report** and paste it back |
-
-Scene-depth test added in 0.3.0.77: open **Grounded Fluid**, start **Scene Depth Capture** and leave it running; initialize the shared **Fluid Lab GPU simulation** once to provide the plugin-owned D3D11 device. In **W0 Liquid Lab**, keep **Use scene-depth occlusion** enabled, then move behind walls/columns and stand in front of the puddle. Puddles, drops, splashes and trails should disappear behind foreground geometry. Exact-pixel sampling is the default; enable **Conservative 2x2 depth sample** only if you see edge leaks (it can over-occlude thin drips). If any required resource is unavailable, the tab reports why and uses its original depthless ImGui fallback.
-
-Remaining limits: pools are flat 2.4-yalm tiles (a pool that outgrows its tile saturates and clips square rather than spilling), no refraction or thickness shading, and splash droplets are cosmetic. Any unmapped bones still use the legacy approximate offset. Build and in-game visual/performance validation are required.
+- Read this file and the current implementation before using old release artifacts or old chat summaries.
+- Treat the current source as authoritative; historical ZIPs are snapshots, not competing design references.
+- When a task is complete, update only the relevant verified pattern/current status. Do not append another long release diary or preserve every failed test transcript here.

@@ -200,10 +200,9 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
     {
         UpdateFrameTiming();
         _report.Clear();
-        _report.Append("RealDebuffs research report, FPSBooster 0.3.0.75, ").AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        _report.Append("RealDebuffs research report, FPSBooster 0.3.0.103, ").AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
 
-        ImGui.TextWrapped("Read-only experiments for the RealDebuffs plan (Part III, section III.5). Each section ends with a one-line verdict where possible. "
-            + "Press 'Copy report' after exercising a section and paste the text back. Hooks and capture are opt-in and log-only.");
+        ImGui.TextDisabled("Read-only engine experiments for RealDebuffs. Run a test, then use Copy report to share results. Hooks are opt-in.");
         if (ImGui.Button("Copy report"))
         {
             try { ImGui.SetClipboardText(new ImU8String(_lastReport).Span); _copyStatus = "Copied " + _lastReport.Length.ToString(CultureInfo.InvariantCulture) + " characters."; }
@@ -211,7 +210,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
         }
         ImGui.SameLine();
         ImGui.TextDisabled(_copyStatus);
-        ImGui.Text($"UI frame interval: {_frameMs:F2} ms avg over {_frameRingCount} frames ({(_frameMs > 0 ? 1000.0 / _frameMs : 0):F0} fps). Turn vsync off and keep the scene still for cleaner cost tests.");
+        ImGui.TextDisabled($"UI frame interval: {_frameMs:F2} ms avg · {(_frameMs > 0 ? 1000.0 / _frameMs : 0):F0} FPS");
         ImGui.Separator();
 
         Safe("Environment and post effects (E3, E4, E5)", DrawEnvironment);
@@ -230,7 +229,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
 
     private void Safe(string title, SectionBody body)
     {
-        if (!ImGui.CollapsingHeader(title, ImGuiTreeNodeFlags.DefaultOpen))
+        if (!ImGui.CollapsingHeader(title))
             return;
         try { body(); }
         catch (Exception ex)
@@ -453,7 +452,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
 
         if (!_depth.IsCapturing)
         {
-            ImGui.TextColored(Warn, "Depth capture is off. Enable scene-depth capture in the Grounded Fluid tab, then return here and pan the camera.");
+            ImGui.TextColored(Warn, "Depth capture is off. Start capture in Liquid Lab > Grounded Patch > Scene depth tools, then return here and pan the camera.");
         }
         else
         {
@@ -590,8 +589,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
             Add(list, "PostEffect Depth", (nint)pem->Depth);
         }
 
-        ImGui.TextWrapped("Shows each game texture through its own shader-resource view with ImGui.Image (Dalamud's renderer binds the handle as an SRV). "
-            + "Black or garbage usually means a typeless/depth format or a buffer that is not alive at this point of the frame. Note which ones show the clean scene (no HUD), normals, light, a character mask, and the HUD.");
+        ImGui.TextDisabled("Preview valid game texture SRVs. Note scene, normals, lighting, character masks, and HUD buffers.");
         ImGui.Checkbox("Show all valid textures as a list##texall", ref _texShowAll);
         ImGui.SliderFloat("Preview width##texw", ref _texWidth, 120f, 900f, "%.0f px");
 
@@ -682,8 +680,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
             track.Last = remaining;
         }
 
-        ImGui.TextWrapped("Smooth = remaining time dropped by about one frame; Held = unchanged; Step = another drop; Refresh = jumped up (reapplied). "
-            + "A smooth timer needs no interpolation for status-driven ageing; a mostly Held/Step timer needs smoothing. Let a DoT or other debuff run for 10+ seconds.");
+        ImGui.TextDisabled("Smooth = normal countdown · Held/Step = timer pauses or jumps · Refresh = reapplied. Sample for 10+ seconds.");
         foreach (var track in _statusTracks.Values)
         {
             if (track.Frames == 0) continue;
@@ -730,7 +727,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
 
     private void DrawBlur()
     {
-        ImGui.TextWrapped("ImGuiHelpers.AddBlurBehind blurs what is already in the render target inside a rounded rectangle. Each call does a full-render-target copy and six passes, so cost should not depend on the rectangle size.");
+        ImGui.TextDisabled("Tests Dalamud blur-behind cost and appearance on a screen-space rectangle.");
         ImGui.Checkbox("Blur enabled##blur", ref _blurEnabled);
         ImGui.SliderFloat("Strength##blurs", ref _blurStrength, 0.05f, 8f, "%.2f");
         ImGui.SliderFloat("Rounding##blurr", ref _blurRounding, 0f, 80f, "%.0f px");
@@ -777,8 +774,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
 
     private void DrawCapture()
     {
-        ImGui.TextWrapped("Captures the game screen with Dalamud's CreateFromImGuiViewportAsync. With 'keep transparency' on, the preview below sits on a magenta panel: "
-            + "if HUD pixels are opaque and scene pixels show magenta, the backbuffer alpha encodes the HUD (E14). Toggle off and on to apply changed options.");
+        ImGui.TextDisabled("Captures the game viewport. With Keep transparency on, magenta shows transparent scene pixels.");
         ImGui.Checkbox("AutoUpdate##capauto", ref _capAuto);
         ImGui.SameLine();
         ImGui.Checkbox("TakeBeforeImGuiRender##capbefore", ref _capBeforeImGui);
@@ -852,7 +848,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
 
     private void DrawHooks()
     {
-        ImGui.TextWrapped("Both hooks only count and log, then call the original with unchanged arguments. Enable one at a time and leave it on briefly.");
+        ImGui.TextDisabled("Opt-in, log-only hooks. Test one at a time, then turn it off.");
         bool draw2D = _draw2DEnabled;
         if (ImGui.Checkbox("E11: hook UIModule.Draw2D (log only)##d2d", ref draw2D))
         {

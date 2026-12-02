@@ -236,7 +236,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
         ID3D11ShaderResourceView? fluidSrv = _fluid.DisplayShaderResourceView;
         if (device == null || immediate == null || fluidSrv == null)
         {
-            _status = "Fluid Lab device, immediate context, or display SRV is unavailable.";
+            _status = "Shared GPU device, immediate context, or display SRV is unavailable.";
             return false;
         }
 
@@ -594,62 +594,7 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
         _devicePointer = 0;
     }
 
-    private static byte[] CompileShader(string entryPoint, string target)
-    {
-        byte[] source = Encoding.UTF8.GetBytes(ShaderSource);
-        IntPtr compiledBlob = IntPtr.Zero;
-        IntPtr errorBlob = IntPtr.Zero;
-        try
-        {
-            int result;
-            unsafe
-            {
-                fixed (byte* sourcePointer = source)
-                {
-                    result = D3DCompile((IntPtr)sourcePointer, (nuint)source.Length, IntPtr.Zero, IntPtr.Zero,
-                        IntPtr.Zero, entryPoint, target, 1u << 11, 0, out compiledBlob, out errorBlob);
-                }
-            }
-
-            if (result < 0)
-            {
-                string details = errorBlob != IntPtr.Zero
-                    ? Encoding.UTF8.GetString(CopyCompilerBlob(errorBlob)).TrimEnd('\0', '\r', '\n')
-                    : "No compiler diagnostic was returned.";
-                throw new InvalidOperationException($"HLSL compilation failed for {entryPoint} ({target}): {details} (HRESULT 0x{result:X8}).");
-            }
-            if (compiledBlob == IntPtr.Zero)
-                throw new InvalidOperationException($"D3DCompile returned no bytecode for {entryPoint} ({target}).");
-            return CopyCompilerBlob(compiledBlob);
-        }
-        finally
-        {
-            if (compiledBlob != IntPtr.Zero)
-                Marshal.Release(compiledBlob);
-            if (errorBlob != IntPtr.Zero)
-                Marshal.Release(errorBlob);
-        }
-    }
-
-    private static unsafe byte[] CopyCompilerBlob(IntPtr blob)
-    {
-        void** vtable = *(void***)blob;
-        var getBufferPointer = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr>)vtable[3];
-        var getBufferSize = (delegate* unmanaged[Stdcall]<IntPtr, nuint>)vtable[4];
-        IntPtr data = getBufferPointer(blob);
-        nuint nativeSize = getBufferSize(blob);
-        if (nativeSize > int.MaxValue)
-            throw new InvalidOperationException("D3DCompile returned an unexpectedly large blob.");
-        byte[] bytes = new byte[checked((int)nativeSize)];
-        if (bytes.Length > 0)
-            Marshal.Copy(data, bytes, 0, bytes.Length);
-        return bytes;
-    }
-
-    [DllImport("d3dcompiler_47.dll", EntryPoint = "D3DCompile", ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
-    private static extern int D3DCompile(IntPtr sourceData, nuint sourceDataSize, IntPtr sourceName, IntPtr defines,
-        IntPtr include, [MarshalAs(UnmanagedType.LPStr)] string entryPoint, [MarshalAs(UnmanagedType.LPStr)] string target,
-        uint flags1, uint flags2, out IntPtr code, out IntPtr errors);
+    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
 
     public void Dispose()
     {

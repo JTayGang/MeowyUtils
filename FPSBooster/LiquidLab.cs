@@ -8,11 +8,15 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using ControlStruct = FFXIVClientStructs.FFXIV.Client.Game.Control.Control;
+using CameraManager = FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager;
+using GameCamera = FFXIVClientStructs.FFXIV.Client.Game.Camera;
+using SceneCamera = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Camera;
+using FfxivVector2 = FFXIVClientStructs.FFXIV.Common.Math.Vector2;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using CharacterBase = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase;
+using DrawObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.DrawObject;
 using Skeleton = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Skeleton;
 using HavokPose = FFXIVClientStructs.Havok.Animation.Rig.hkaPose;
-using NativeMatrix4x4 = FFXIVClientStructs.FFXIV.Common.Math.Matrix4x4;
 
 namespace FPSBooster;
 
@@ -43,6 +47,11 @@ public sealed unsafe class LiquidLab : IDisposable
     private const int MaxRaysPerFrame = 8;
     private const int MaxSpawnPerFrame = 6;
     private const int GridVerts = (N + 1) * (N + 1);
+    private const int EmbeddedSceneCameraOffset = 0x10;
+    // SimpleHeels LivePose's BrioCharacterBase overlay reads these two scale factors
+    // from the CharacterBase allocation and multiplies them into DrawObject.Scale.
+    private const int LivePoseScaleFactor1Offset = 0x2A0;
+    private const int LivePoseScaleFactor2Offset = 0x2A4;
 
     private static readonly string[] BloodKeywords = { "bleed", "hemorrhage" };
     private static readonly string[] WaterKeywords = { "dropsy", "drowning", "drenched", "waterlogged", "flooded" };
@@ -55,6 +64,8 @@ public sealed unsafe class LiquidLab : IDisposable
     // lower mouth edge. Other lip pairs remain as compatibility fallbacks for older/custom rigs.
     private static readonly (string Left, string Right)[] MouthBonePairs =
     {
+        // Some YAS/Rue+ builds expose the left lower-lip bone with a numeric suffix ("_1").
+        ("j_f_dlip_02_1", "j_f_dlip_02_r"),
         ("j_f_dlip_02_l", "j_f_dlip_02_r"),
         ("j_f_dlip_01_l", "j_f_dlip_01_r"),
         ("j_f_dlip_l", "j_f_dlip_r"),
@@ -67,7 +78,7 @@ public sealed unsafe class LiquidLab : IDisposable
     };
     private static readonly string[] MouthSingleBoneCandidates =
     {
-        "j_f_dlip_02_l", "j_f_dlip_02_r", "j_f_dlip_01_l", "j_f_dlip_01_r",
+        "j_f_dlip_02_1", "j_f_dlip_02_l", "j_f_dlip_02_r", "j_f_dlip_01_l", "j_f_dlip_01_r",
         "j_f_dlip_l", "j_f_dlip_r", "j_f_dlip",
         "j_f_ulip_02_l", "j_f_ulip_02_r", "j_f_ulip_01_l", "j_f_ulip_01_r",
         "n_f_ulip_l", "n_f_ulip_r", "j_f_ulip_l", "j_f_ulip_r",
@@ -118,6 +129,8 @@ public sealed unsafe class LiquidLab : IDisposable
     {
         public Vector3 Position, Forward, Right, Velocity;
         public Vector3 MouthAnchor, ChestAnchor, LeftHandAnchor, RightHandAnchor, HemAnchor;
+        public Vector3 MouthLeftReference, MouthRightReference;
+        public bool HasMouthPairReferences;
         public float Height;
         public int BloodStacks, WaterStacks, SkeletonAnchorMask;
 
@@ -169,13 +182,9 @@ public sealed unsafe class LiquidLab : IDisposable
     private readonly int[] _anchorSecondaryPartialSkeleton = { -1, -1, -1, -1, -1 };
     private readonly int[] _anchorSecondaryBoneIndex = { -1, -1, -1, -1, -1 };
     private readonly string[] _anchorSecondaryBoneName = { "", "", "", "", "" };
-    private Vector3 _lastMouthAnchor;
-    private bool _hasLastMouthAnchor;
-    private bool _showMouthAttachmentDiagnostics = true;
-    private Vector3 _mouthAttachWorld;
-    private bool _mouthAttachWorldValid;
-    private string _mouthAttachmentStatus = "Waiting for native attachment data.";
-    private string _mouthAnchorSource = "Waiting for a live lower-lip bone pose.";
+    private const string MouthAttachmentSafetyStatus =
+        "Native CharacterBase attachment virtuals remain disabled because GetAttachBoneWorldTransform crashed in-game. The mouth uses a read-only mathematical reproduction of LivePose partial reparenting: child target Propagate × inverse(child root Propagate) × cached P0 parent DontPropagate. DrawObject world scale includes CharacterBase scale factors at 0x2A0 and 0x2A4; markers use the active SceneCamera.WorldToScreen. The game-owned Havok pose is never modified.";
+    private string _mouthAnchorSource = "Waiting for live lower-lip bones.";
     private PlayerState _framePlayerState;
     private bool _hasFramePlayerState;
     private string _skeletonStatus = "Waiting for the local character skeleton.";
@@ -255,6 +264,13 @@ public sealed unsafe class LiquidLab : IDisposable
 
     private static uint Pack(float r, float g, float b, float a) =>
         ((uint)(Saturate(a) * 255f + 0.5f) << 24) | ((uint)(Saturate(b) * 255f + 0.5f) << 16) | ((uint)(Saturate(g) * 255f + 0.5f) << 8) | (uint)(Saturate(r) * 255f + 0.5f);
+
+    // Shared finite-value guard for the LivePose matrix diagnostics and world-space candidates.
+    private static bool IsFinite(Vector2 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y);
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     private static bool UsableHeight(float h) => float.IsFinite(h) && h > 0.3f && h < 6f;
 
@@ -520,13 +536,32 @@ public sealed unsafe class LiquidLab : IDisposable
         Array.Fill(_anchorSecondaryPartialSkeleton, -1);
         Array.Fill(_anchorSecondaryBoneIndex, -1);
         Array.Fill(_anchorSecondaryBoneName, string.Empty);
-        _lastMouthAnchor = default;
-        _hasLastMouthAnchor = false;
-        _mouthAttachWorld = default;
-        _mouthAttachWorldValid = false;
-        _mouthAttachmentStatus = "Waiting for native attachment data.";
-        _mouthAnchorSource = "Waiting for a live lower-lip bone pose.";
+        _mouthAnchorSource = "Waiting for live lower-lip bones.";
         _skeletonStatus = "Skeleton map reset; waiting for a live pose.";
+    }
+
+    private static bool TryGetBestPose(Skeleton* skeleton, int partialIndex, out HavokPose* pose, out int poseSlot)
+    {
+        pose = null;
+        poseSlot = -1;
+        if (skeleton == null || skeleton->PartialSkeletons == null
+            || partialIndex < 0 || partialIndex >= skeleton->PartialSkeletonCount)
+            return false;
+
+        // SimpleHeels LivePose keeps every available Havok pose (slots 0..3) and uses the
+        // first valid one for its live transform cache. Match that behavior per partial.
+        var partial = &skeleton->PartialSkeletons[partialIndex];
+        for (int slot = 0; slot < 4; slot++)
+        {
+            HavokPose* candidate = partial->GetHavokPose(slot);
+            if (candidate == null || candidate->Skeleton == null
+                || candidate->Skeleton->Bones.Data == null || candidate->Skeleton->Bones.Length <= 0)
+                continue;
+            pose = candidate;
+            poseSlot = slot;
+            return true;
+        }
+        return false;
     }
 
     private void EnsureAnchorBoneMap(CharacterBase* characterBase)
@@ -545,7 +580,6 @@ public sealed unsafe class LiquidLab : IDisposable
         {
             bool complete = true;
             for (int i = 0; i < 5; i++) complete &= _anchorBoneIndex[i] >= 0;
-            // If the mouth bones are not present yet, retry periodically as the face partial can load later.
             if (complete || (++_anchorMapRetryCounter % 90) != 0) return;
         }
 
@@ -558,8 +592,7 @@ public sealed unsafe class LiquidLab : IDisposable
         Array.Fill(_anchorSecondaryPartialSkeleton, -1);
         Array.Fill(_anchorSecondaryBoneIndex, -1);
         Array.Fill(_anchorSecondaryBoneName, string.Empty);
-        _mouthAnchorSource = "Scanning loaded partial skeletons for lower-lip bones.";
-        _hasLastMouthAnchor = false;
+        _mouthAnchorSource = "Scanning partial skeletons for lower-lip bones.";
 
         int partialCount = Math.Min((int)skeleton->PartialSkeletonCount, 32);
         if (skeleton->PartialSkeletons == null || partialCount == 0)
@@ -569,22 +602,25 @@ public sealed unsafe class LiquidLab : IDisposable
         }
 
         int validPoses = 0;
+        var poseSlots = new int[partialCount];
+        Array.Fill(poseSlots, -1);
         for (int partialIndex = 0; partialIndex < partialCount; partialIndex++)
         {
-            var partial = &skeleton->PartialSkeletons[partialIndex];
-            HavokPose* pose = partial->GetHavokPose(0);
-            if (pose == null || pose->Skeleton == null) continue;
-            if (pose->Skeleton->Bones.Length <= 0) continue;
-            validPoses++;
+            if (TryGetBestPose(skeleton, partialIndex, out _, out int slot))
+            {
+                validPoses++;
+                poseSlots[partialIndex] = slot;
+            }
         }
 
-        // Resolve the mouth from the lower-center opening-lip pair first. Averaging the pair
-        // centers the drip origin on the lower mouth edge; other lip pairs are compatibility fallbacks.
+        // Prefer the exact lower-lip pair. The left/right pair must belong to the same
+        // partial so both positions are read from one coherent Havok pose.
         bool mouthPairFound = false;
         foreach (var pair in MouthBonePairs)
         {
             if (!TryFindSkeletonBone(skeleton, partialCount, pair.Left, out int leftPartial, out int leftBone)) continue;
             if (!TryFindSkeletonBone(skeleton, partialCount, pair.Right, out int rightPartial, out int rightBone)) continue;
+            if (leftPartial != rightPartial) continue;
 
             _anchorPartialSkeleton[0] = leftPartial;
             _anchorBoneIndex[0] = leftBone;
@@ -611,9 +647,6 @@ public sealed unsafe class LiquidLab : IDisposable
         for (int anchor = 1; anchor < 5; anchor++)
         {
             string[] candidates = AnchorBoneCandidates[anchor];
-
-            // Body anchors prefer the primary body partial (index 0). Only fall back to secondary
-            // partials when the active model does not expose the bone there.
             foreach (string candidate in candidates)
             {
                 if (!TryFindSkeletonBone(skeleton, partialCount, candidate, out int partialIndex, out int boneIndex)) continue;
@@ -624,52 +657,48 @@ public sealed unsafe class LiquidLab : IDisposable
             }
         }
 
-        // Never substitute a jaw/chin bone for the mouth. If this rig exposes no lip bone,
-        // AnchorPosition uses the height-based mouth estimate instead. A chin bone can sit
-        // visibly below the lips and was indistinguishable from a failed mouth placement.
         if (_anchorBoneIndex[0] >= 0)
         {
             _mouthAnchorSource = _anchorSecondaryBoneIndex[0] >= 0
-                ? $"Lip pair {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]} (P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]} and P{_anchorSecondaryPartialSkeleton[0]}/B{_anchorSecondaryBoneIndex[0]})"
-                : $"Single lip bone {_anchorBoneName[0]} (P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]})";
+                ? $"LivePose-compatible lower-lip pair: {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]} (P{_anchorPartialSkeleton[0]}, pose slot {poseSlots[_anchorPartialSkeleton[0]]}); midpoint used."
+                : $"LivePose-compatible lower-lip bone: {_anchorBoneName[0]} (P{_anchorPartialSkeleton[0]}, pose slot {poseSlots[_anchorPartialSkeleton[0]]}).";
         }
         else
         {
-            _mouthAnchorSource = "No matching lip bones found; using the height-based mouth estimate (no jaw/chin fallback).";
+            _mouthAnchorSource = "No usable lower-lip bone found; using torso fallback.";
         }
 
         int resolved = 0;
-        var details = new StringBuilder(256);
-        for (int anchor = 0; anchor < 5; anchor++)
+        var details = new StringBuilder(320);
+        details.Append("Mouth=");
+        if (_anchorBoneIndex[0] >= 0)
+        {
+            resolved++;
+            details.Append(_anchorBoneName[0]).Append(" (P").Append(_anchorPartialSkeleton[0])
+                .Append("/B").Append(_anchorBoneIndex[0]).Append(", slot ")
+                .Append(poseSlots[_anchorPartialSkeleton[0]]).Append(')');
+            if (_anchorSecondaryBoneIndex[0] >= 0)
+                details.Append(" + ").Append(_anchorSecondaryBoneName[0]).Append(" (P")
+                    .Append(_anchorSecondaryPartialSkeleton[0]).Append("/B").Append(_anchorSecondaryBoneIndex[0]).Append(')');
+            details.Append("; ");
+        }
+        else details.Append("torso fallback; ");
+
+        for (int anchor = 1; anchor < 5; anchor++)
         {
             if (_anchorBoneIndex[anchor] < 0)
             {
-                details.Append(AnchorNames[anchor]).Append(anchor == 0
-                    ? "=height estimate (no lip bone found); "
-                    : "=height estimate; ");
+                details.Append(AnchorNames[anchor]).Append("=height estimate; ");
                 continue;
             }
             resolved++;
             details.Append(AnchorNames[anchor]).Append('=').Append(_anchorBoneName[anchor])
                 .Append(" (P").Append(_anchorPartialSkeleton[anchor]).Append("/B")
-                .Append(_anchorBoneIndex[anchor]).Append(')');
-            if (_anchorSecondaryBoneIndex[anchor] >= 0)
-            {
-                details.Append(" + ").Append(_anchorSecondaryBoneName[anchor])
-                    .Append(" (P").Append(_anchorSecondaryPartialSkeleton[anchor]).Append("/B")
-                    .Append(_anchorSecondaryBoneIndex[anchor]).Append(')');
-            }
-            if (anchor == 0 && _anchorPartialSkeleton[0] > 0)
-            {
-                var facePartial = &skeleton->PartialSkeletons[_anchorPartialSkeleton[0]];
-                details.Append(" [P").Append(_anchorPartialSkeleton[0])
-                    .Append(" attached to P0: face bone ").Append(facePartial->ConnectedBoneIndex)
-                    .Append(" -> body bone ").Append(facePartial->ConnectedParentBoneIndex).Append(']');
-            }
-            details.Append("; ");
+                .Append(_anchorBoneIndex[anchor]).Append(", slot ")
+                .Append(poseSlots[_anchorPartialSkeleton[anchor]]).Append("); ");
         }
 
-        _skeletonStatus = $"Live skeleton: {resolved}/5 anchors mapped across {partialCount} partial skeletons ({validPoses} partials have pose slot 0). {details}";
+        _skeletonStatus = $"LivePose-style anchors: {resolved}/5 mapped across {partialCount} partial skeletons ({validPoses} have an available pose in slots 0–3). {details}";
     }
 
     private static bool TryFindSkeletonBone(Skeleton* skeleton, int partialCount, string candidate, out int partialIndex, out int boneIndex)
@@ -678,12 +707,9 @@ public sealed unsafe class LiquidLab : IDisposable
         boneIndex = -1;
         if (skeleton == null || skeleton->PartialSkeletons == null) return false;
 
-        for (int partialPass = 0; partialPass < partialCount; partialPass++)
+        for (int currentPartial = 0; currentPartial < partialCount; currentPartial++)
         {
-            int currentPartial = partialPass == 0 ? 0 : partialPass;
-            var partial = &skeleton->PartialSkeletons[currentPartial];
-            HavokPose* pose = partial->GetHavokPose(0);
-            if (pose == null || pose->Skeleton == null) continue;
+            if (!TryGetBestPose(skeleton, currentPartial, out HavokPose* pose, out _)) continue;
             int boneCount = Math.Min(pose->Skeleton->Bones.Length, 2048);
             for (int index = 0; index < boneCount; index++)
             {
@@ -697,208 +723,321 @@ public sealed unsafe class LiquidLab : IDisposable
         return false;
     }
 
-    // A character's face is normally a separate partial skeleton (commonly P1) attached to
-    // the body skeleton (P0). AccessBoneModelSpace returns coordinates in that partial's own
-    // model space, so convert through its ConnectedBoneIndex/ConnectedParentBoneIndex pair
-    // before applying the character draw object's world transform.
-    private static Matrix4x4 BoneTransformToMatrix(FFXIVClientStructs.Havok.Common.Base.Math.QsTransform.hkQsTransformf* transform)
+    // Convert one current Havok model-space bone transform to the same row-vector matrix
+    // convention used by SimpleHeels LivePose's Transform.ToMatrix().
+    private static bool TryGetHavokBoneModelMatrix(
+        HavokPose* pose, int boneIndex, HavokPose.PropagateOrNot propagation, out Matrix4x4 matrix)
     {
-        var translation = new Vector3(transform->Translation.X, transform->Translation.Y, transform->Translation.Z);
-        var rotation = new Quaternion(transform->Rotation.X, transform->Rotation.Y, transform->Rotation.Z, transform->Rotation.W);
-        var scale = new Vector3(transform->Scale.X, transform->Scale.Y, transform->Scale.Z);
-        Matrix4x4 matrix = Matrix4x4.CreateScale(scale) * Matrix4x4.CreateFromQuaternion(rotation);
-        matrix.Translation = translation;
-        return matrix;
+        matrix = Matrix4x4.Identity;
+        if (pose == null || pose->Skeleton == null || boneIndex < 0
+            || boneIndex >= pose->Skeleton->Bones.Length)
+            return false;
+
+        // Read one Havok model-space transform using the same propagation mode as the
+        // corresponding step in LivePose's cache/reparent sequence.
+        var transform = pose->AccessBoneModelSpace(boneIndex, propagation);
+        if (transform == null) return false;
+
+        Vector3 translation = new(transform->Translation.X, transform->Translation.Y, transform->Translation.Z);
+        Quaternion rotation = new(transform->Rotation.X, transform->Rotation.Y, transform->Rotation.Z, transform->Rotation.W);
+        Vector3 scale = new(transform->Scale.X, transform->Scale.Y, transform->Scale.Z);
+        if (!IsFinite(translation) || !IsFinite(scale)
+            || !float.IsFinite(rotation.X) || !float.IsFinite(rotation.Y)
+            || !float.IsFinite(rotation.Z) || !float.IsFinite(rotation.W))
+            return false;
+
+        matrix = Matrix4x4.CreateScale(scale)
+            * Matrix4x4.CreateFromQuaternion(rotation)
+            * Matrix4x4.CreateTranslation(translation);
+        return IsFinite(Vector3.Transform(Vector3.Zero, matrix));
     }
 
-    // Resolve a native attach-table slot back to the owning partial-skeleton bone.
-    private static bool TryFindAttachBoneIndex(
-        Skeleton* skeleton, int partialIndex, int boneIndex, out int attachBoneIndex)
+    // Reproduce the exact transform relationship used by SimpleHeels LivePose without writing
+    // into the game-owned Havok pose. LivePose's sequence is:
+    //   1) Cache P0 Bone.LastTransform from AccessBoneModelSpace(DontPropagate).
+    //   2) Read a child partial root with Propagate and replace that root's model transform
+    //      with its mapped P0 parent's cached LastTransform.
+    //   3) Refresh the model-space cache and display each bone.LastTransform.Position.
+    // For a read-only query, replacing the root is equivalent to applying:
+    //   targetModel * inverse(originalRootModel) * cachedParentModel.
+    private static bool TryGetLivePoseBoneModelPosition(
+        Skeleton* skeleton, int partialIndex, int boneIndex,
+        out Vector3 modelPosition, out int poseSlot, out string hierarchyInfo)
     {
-        attachBoneIndex = -1;
-        if (skeleton == null || skeleton->AttachBoneMasks == null || skeleton->AttachBones == null)
+        modelPosition = default;
+        poseSlot = -1;
+        hierarchyInfo = "pose unavailable";
+
+        if (!TryGetBestPose(skeleton, partialIndex, out HavokPose* pose, out poseSlot)
+            || pose == null || pose->Skeleton == null
+            || boneIndex < 0 || boneIndex >= pose->Skeleton->Bones.Length)
             return false;
 
-        int count = Math.Min((int)skeleton->AttachBoneCount, 2048);
-        for (int i = 0; i < count; i++)
+        // LivePose's first partial is the skeleton root. Its cached bone transforms are
+        // direct DontPropagate model-space reads; no partial-root bridge is applied.
+        if (partialIndex == 0)
         {
-            var mask = skeleton->AttachBoneMasks[i];
-            if (mask.PartialSkeletonIdx != partialIndex || mask.BoneIdx != boneIndex) continue;
-            attachBoneIndex = i;
-            return true;
+            if (!TryGetHavokBoneModelMatrix(pose, boneIndex,
+                HavokPose.PropagateOrNot.DontPropagate, out Matrix4x4 bodyBoneLastTransform))
+            {
+                hierarchyInfo = $"P0/B{boneIndex} LastTransform (DontPropagate) unavailable";
+                return false;
+            }
+
+            modelPosition = Vector3.Transform(Vector3.Zero, bodyBoneLastTransform);
+            hierarchyInfo = $"P0/B{boneIndex} LastTransform (slot {poseSlot}; DontPropagate)";
+            return IsFinite(modelPosition);
         }
-        return false;
-    }
 
-    private static bool TryGetNativeAttachWorldMatrix(
-        CharacterBase* characterBase, Skeleton* skeleton, int partialIndex, int boneIndex,
-        out Matrix4x4 worldMatrix, out int attachBoneIndex)
-    {
-        worldMatrix = Matrix4x4.Identity;
-        attachBoneIndex = -1;
-        if (characterBase == null || !TryFindAttachBoneIndex(skeleton, partialIndex, boneIndex, out attachBoneIndex))
-            return false;
-
-        // The index passed to GetAttachBoneWorldTransform is the native attach-table slot,
-        // not the raw Havok bone index. TryFindAttachBoneIndex resolves that mapping.
-        if (!characterBase->HasAttachBone(attachBoneIndex))
-            return false;
-
-        NativeMatrix4x4 nativeMatrix = default;
-        NativeMatrix4x4* result = characterBase->GetAttachBoneWorldTransform(&nativeMatrix, attachBoneIndex);
-        if (result == null) return false;
-        worldMatrix = (Matrix4x4)(*result);
-        return IsFinite(worldMatrix);
-    }
-
-    // The face partial's lip bones are in face-model space. First ask DrawObject for the
-    // native world transform of the face partial's own connected bone. This is preferable
-    // to rebuilding the partial-skeleton hierarchy ourselves. If that face bone is not
-    // exposed in the native attach table, use the parent body attachment as a fallback.
-    private bool TryGetNativeAttachedMouthWorld(
-        CharacterBase* characterBase, Skeleton* skeleton, out Vector3 worldPosition)
-    {
-        worldPosition = default;
-        _mouthAttachWorldValid = false;
-        if (characterBase == null || skeleton == null || skeleton->PartialSkeletons == null)
+        if (skeleton == null || skeleton->PartialSkeletons == null
+            || partialIndex >= skeleton->PartialSkeletonCount)
         {
-            _mouthAttachmentStatus = "Native mouth attachment unavailable: character skeleton is missing.";
+            hierarchyInfo = $"P{partialIndex} partial table unavailable";
             return false;
         }
 
-        int faceIndex = _anchorPartialSkeleton[0];
-        int leftBone = _anchorBoneIndex[0];
-        int rightBone = _anchorSecondaryBoneIndex[0];
-        if (faceIndex <= 0 || leftBone < 0 || rightBone < 0 || faceIndex >= skeleton->PartialSkeletonCount)
+        var partial = &skeleton->PartialSkeletons[partialIndex];
+        var partialSkeleton = pose->Skeleton;
+        int boneCount = partialSkeleton->Bones.Length;
+        if (partialSkeleton->ParentIndices.Data == null
+            || partialSkeleton->ParentIndices.Length < boneCount)
         {
-            _mouthAttachmentStatus = "Native mouth attachment requires a paired lower-lip mapping on a face partial skeleton.";
+            hierarchyInfo = $"P{partialIndex} ParentIndices unavailable";
             return false;
         }
 
-        var facePartial = &skeleton->PartialSkeletons[faceIndex];
-        int faceAttachBone = facePartial->ConnectedBoneIndex;
-        int bodyAttachBone = facePartial->ConnectedParentBoneIndex;
-        HavokPose* facePose = facePartial->GetHavokPose(0);
-        if (facePose == null || facePose->Skeleton == null
-            || faceAttachBone < 0 || faceAttachBone >= facePose->Skeleton->Bones.Length
-            || leftBone >= facePose->Skeleton->Bones.Length || rightBone >= facePose->Skeleton->Bones.Length)
+        // Build the ancestor chain exactly as LivePose does from ParentIndices.
+        int rootIndex = boneIndex;
+        bool reachedRoot = false;
+        for (int depth = 0; depth < boneCount; depth++)
         {
-            _mouthAttachmentStatus = "Native mouth attachment unavailable: face pose slot 0 or connection bones are invalid.";
+            short parent = partialSkeleton->ParentIndices[rootIndex];
+            if (parent < 0)
+            {
+                reachedRoot = true;
+                break;
+            }
+            if (parent >= boneCount)
+            {
+                hierarchyInfo = $"P{partialIndex}/B{rootIndex} has invalid ParentIndices[{rootIndex}]={parent}";
+                return false;
+            }
+            rootIndex = parent;
+        }
+        if (!reachedRoot)
+        {
+            hierarchyInfo = $"P{partialIndex}/B{boneIndex} did not reach a partial root";
             return false;
         }
 
-        var faceAttachTransform = facePose->AccessBoneModelSpace(faceAttachBone, HavokPose.PropagateOrNot.Propagate);
-        var leftTransform = facePose->AccessBoneModelSpace(leftBone, HavokPose.PropagateOrNot.Propagate);
-        var rightTransform = facePose->AccessBoneModelSpace(rightBone, HavokPose.PropagateOrNot.Propagate);
-        if (faceAttachTransform == null || leftTransform == null || rightTransform == null)
-        {
-            _mouthAttachmentStatus = "Native mouth attachment unavailable: face model-space transforms are null.";
-            return false;
-        }
+        int rootCount = 0;
+        for (int i = 0; i < boneCount; i++)
+            if (partialSkeleton->ParentIndices[i] < 0) rootCount++;
 
-        Matrix4x4 faceAttachModel = BoneTransformToMatrix(faceAttachTransform);
-        if (!Matrix4x4.Invert(faceAttachModel, out Matrix4x4 faceModelToAttach))
+        int parentBoneIndex = -1;
+        string connectionKind;
+        if (rootCount == 1)
         {
-            _mouthAttachmentStatus = "Native mouth attachment unavailable: face attachment transform is singular.";
-            return false;
-        }
-
-        Vector3 leftFaceModel = new(leftTransform->Translation.X, leftTransform->Translation.Y, leftTransform->Translation.Z);
-        Vector3 rightFaceModel = new(rightTransform->Translation.X, rightTransform->Translation.Y, rightTransform->Translation.Z);
-        Vector3 leftAttachLocal = Vector3.Transform(leftFaceModel, faceModelToAttach);
-        Vector3 rightAttachLocal = Vector3.Transform(rightFaceModel, faceModelToAttach);
-        Vector3 mouthAttachLocal = (leftAttachLocal + rightAttachLocal) * 0.5f;
-
-        Matrix4x4 attachWorld;
-        int nativeAttachSlot;
-        string attachSource;
-        if (TryGetNativeAttachWorldMatrix(characterBase, skeleton, faceIndex, faceAttachBone,
-                out attachWorld, out nativeAttachSlot))
-        {
-            attachSource = $"native face attachment P{faceIndex}/B{faceAttachBone}, slot {nativeAttachSlot}";
-        }
-        else if (TryGetNativeAttachWorldMatrix(characterBase, skeleton, 0, bodyAttachBone,
-                     out attachWorld, out nativeAttachSlot))
-        {
-            attachSource = $"native parent attachment P0/B{bodyAttachBone}, slot {nativeAttachSlot}";
+            // Skeleton.cs maps ConnectedBoneIndex -> ConnectedParentBoneIndex on P0.
+            // ReparentPartials only replaces an actual partial-root bone when that root
+            // has a Parent. If the connected index does not identify this root, LivePose
+            // would not reparent this root, so do not invent a bridge.
+            int connectedBoneIndex = partial->ConnectedBoneIndex;
+            parentBoneIndex = partial->ConnectedParentBoneIndex;
+            if (connectedBoneIndex != rootIndex)
+            {
+                hierarchyInfo = $"P{partialIndex}/B{rootIndex} is not ConnectedBoneIndex B{connectedBoneIndex}; LivePose root has no matching parent";
+                return false;
+            }
+            connectionKind = "single-root ConnectedBoneIndex/ConnectedParentBoneIndex";
         }
         else
         {
-            _mouthAttachmentStatus = $"Native mouth attachment unavailable: neither face P{faceIndex}/B{faceAttachBone} "
-                + $"nor parent P0/B{bodyAttachBone} resolved to a valid native attach-table entry.";
+            // Skeleton.cs maps each root in a multi-root partial by exact bone name to P0.
+            string? rootName;
+            try { rootName = partialSkeleton->Bones[rootIndex].Name.String; }
+            catch { rootName = null; }
+            if (string.IsNullOrEmpty(rootName)
+                || !TryGetBestPose(skeleton, 0, out HavokPose* bodyPoseForName, out _)
+                || bodyPoseForName == null || bodyPoseForName->Skeleton == null)
+            {
+                hierarchyInfo = $"P{partialIndex}/B{rootIndex} multi-root name mapping unavailable";
+                return false;
+            }
+
+            int bodyBoneCount = Math.Min(bodyPoseForName->Skeleton->Bones.Length, 2048);
+            for (int i = 0; i < bodyBoneCount; i++)
+            {
+                string? bodyName;
+                try { bodyName = bodyPoseForName->Skeleton->Bones[i].Name.String; }
+                catch { continue; }
+                if (!string.Equals(bodyName, rootName, StringComparison.Ordinal)) continue;
+                parentBoneIndex = i;
+                break;
+            }
+            if (parentBoneIndex < 0)
+            {
+                hierarchyInfo = $"P{partialIndex}/B{rootIndex} root '{rootName}' has no exact P0 name match";
+                return false;
+            }
+            connectionKind = $"multi-root exact name '{rootName}'";
+        }
+
+        if (!TryGetBestPose(skeleton, 0, out HavokPose* bodyPose, out int bodyPoseSlot)
+            || bodyPose == null || bodyPose->Skeleton == null
+            || parentBoneIndex < 0 || parentBoneIndex >= bodyPose->Skeleton->Bones.Length)
+        {
+            hierarchyInfo = $"P0/B{parentBoneIndex} parent pose unavailable";
             return false;
         }
 
-        worldPosition = Vector3.Transform(mouthAttachLocal, attachWorld);
-        if (!IsFinite(worldPosition))
+        // LivePose's first UpdateCachedTransforms pass stores the P0 parent's
+        // DontPropagate model-space transform in Bone.LastTransform.
+        if (!TryGetHavokBoneModelMatrix(bodyPose, parentBoneIndex,
+            HavokPose.PropagateOrNot.DontPropagate, out Matrix4x4 cachedParentModel))
         {
-            _mouthAttachmentStatus = "Native mouth attachment produced a non-finite world position.";
+            hierarchyInfo = $"P0/B{parentBoneIndex} cached LastTransform unavailable";
             return false;
         }
 
-        _mouthAttachWorld = new Vector3(attachWorld.M41, attachWorld.M42, attachWorld.M43);
-        _mouthAttachWorldValid = IsFinite(_mouthAttachWorld);
-        _mouthAttachmentStatus = $"Using {attachSource}; face connection P{faceIndex}/B{faceAttachBone} -> "
-            + $"P0/B{bodyAttachBone}. Lower-lip offset in face-attach space: "
-            + $"{mouthAttachLocal.X:F3}, {mouthAttachLocal.Y:F3}, {mouthAttachLocal.Z:F3}.";
-        return true;
-    }
-
-    private static bool IsFinite(Matrix4x4 value) =>
-        float.IsFinite(value.M11) && float.IsFinite(value.M12) && float.IsFinite(value.M13) && float.IsFinite(value.M14)
-        && float.IsFinite(value.M21) && float.IsFinite(value.M22) && float.IsFinite(value.M23) && float.IsFinite(value.M24)
-        && float.IsFinite(value.M31) && float.IsFinite(value.M32) && float.IsFinite(value.M33) && float.IsFinite(value.M34)
-        && float.IsFinite(value.M41) && float.IsFinite(value.M42) && float.IsFinite(value.M43) && float.IsFinite(value.M44);
-
-    private static bool TryGetPrimaryModelBonePosition(
-        Skeleton* skeleton, int partialIndex, int boneIndex, out Vector3 modelPosition)
-    {
-        modelPosition = default;
-        if (skeleton == null || skeleton->PartialSkeletons == null
-            || partialIndex < 0 || partialIndex >= skeleton->PartialSkeletonCount) return false;
-
-        var partial = &skeleton->PartialSkeletons[partialIndex];
-        HavokPose* pose = partial->GetHavokPose(0);
-        if (pose == null || pose->Skeleton == null || boneIndex < 0 || boneIndex >= pose->Skeleton->Bones.Length) return false;
-
-        var targetTransform = pose->AccessBoneModelSpace(boneIndex, HavokPose.PropagateOrNot.Propagate);
-        if (targetTransform == null) return false;
-
-        Vector3 partialModelPosition = new(targetTransform->Translation.X, targetTransform->Translation.Y, targetTransform->Translation.Z);
-        if (!IsFinite(partialModelPosition)) return false;
-
-        // P0 is the character's primary/body model space and needs no partial-skeleton bridge.
-        if (partialIndex == 0)
+        // If SimpleHeels LivePose has already completed its root replacement and refreshed
+        // the pose cache this frame, the partial root's DontPropagate transform will equal
+        // the mapped P0 parent's cached LastTransform. In that case read the target cache
+        // directly, exactly as Skeleton.UpdateCachedTransforms does for Bone.LastTransform.
+        if (TryGetHavokBoneModelMatrix(pose, rootIndex,
+                HavokPose.PropagateOrNot.DontPropagate, out Matrix4x4 cachedPartialRoot)
+            && AreLivePoseTransformsEquivalent(cachedPartialRoot, cachedParentModel))
         {
-            modelPosition = partialModelPosition;
-            return true;
+            if (!TryGetHavokBoneModelMatrix(pose, boneIndex,
+                    HavokPose.PropagateOrNot.DontPropagate, out Matrix4x4 cachedTarget))
+            {
+                hierarchyInfo = $"P{partialIndex}/B{boneIndex} cached LastTransform unavailable after LivePose reparent";
+                return false;
+            }
+
+            modelPosition = Vector3.Transform(Vector3.Zero, cachedTarget);
+            hierarchyInfo = $"P{partialIndex}/B{rootIndex} already matches P0/B{parentBoneIndex}; direct LivePose LastTransform (DontPropagate; slots {poseSlot}/{bodyPoseSlot})";
+            return IsFinite(modelPosition);
         }
 
-        short childConnectionBone = partial->ConnectedBoneIndex;
-        short parentConnectionBone = partial->ConnectedParentBoneIndex;
-        if (childConnectionBone < 0 || parentConnectionBone < 0) return false;
+        // Otherwise LivePose has not reparented this partial yet. Reproduce its result
+        // without writing to the game pose: replace the root with the cached parent and
+        // resolve the target's original model transform relative to that root.
+        if (!TryGetHavokBoneModelMatrix(pose, rootIndex,
+                HavokPose.PropagateOrNot.Propagate, out Matrix4x4 originalRootModel)
+            || !TryGetHavokBoneModelMatrix(pose, boneIndex,
+                HavokPose.PropagateOrNot.Propagate, out Matrix4x4 originalTargetModel)
+            || !Matrix4x4.Invert(originalRootModel, out Matrix4x4 inverseOriginalRoot))
+        {
+            hierarchyInfo = $"P{partialIndex} root/target Propagate transform unavailable or singular";
+            return false;
+        }
 
-        HavokPose* parentPose = skeleton->PartialSkeletons[0].GetHavokPose(0);
-        if (parentPose == null || parentPose->Skeleton == null
-            || childConnectionBone >= pose->Skeleton->Bones.Length
-            || parentConnectionBone >= parentPose->Skeleton->Bones.Length) return false;
-
-        var childConnectionTransform = pose->AccessBoneModelSpace(childConnectionBone, HavokPose.PropagateOrNot.Propagate);
-        var parentConnectionTransform = parentPose->AccessBoneModelSpace(parentConnectionBone, HavokPose.PropagateOrNot.Propagate);
-        if (childConnectionTransform == null || parentConnectionTransform == null) return false;
-
-        Matrix4x4 childConnection = BoneTransformToMatrix(childConnectionTransform);
-        Matrix4x4 parentConnection = BoneTransformToMatrix(parentConnectionTransform);
-        if (!Matrix4x4.Invert(childConnection, out Matrix4x4 inverseChildConnection)) return false;
-
-        // Row-vector convention: child-model -> child attach bone -> body attach bone -> body model.
-        Matrix4x4 childToBody = inverseChildConnection * parentConnection;
-        modelPosition = Vector3.Transform(partialModelPosition, childToBody);
+        Matrix4x4 reparentedTargetModel = originalTargetModel * inverseOriginalRoot * cachedParentModel;
+        modelPosition = Vector3.Transform(Vector3.Zero, reparentedTargetModel);
+        hierarchyInfo = $"P{partialIndex}/B{rootIndex} -> P0/B{parentBoneIndex} ({connectionKind}; read-only LivePose root replacement; target/root Propagate; parent LastTransform DontPropagate; slots {poseSlot}/{bodyPoseSlot})";
         return IsFinite(modelPosition);
     }
 
-    private static bool IsFinite(Vector3 value) =>
-        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
+    private static bool AreLivePoseTransformsEquivalent(in Matrix4x4 a, in Matrix4x4 b)
+    {
+        const float positionTolerance = 0.005f;
+        const float basisTolerance = 0.003f;
+        Vector3 aPosition = new(a.M41, a.M42, a.M43);
+        Vector3 bPosition = new(b.M41, b.M42, b.M43);
+        if (Vector3.DistanceSquared(aPosition, bPosition) > positionTolerance * positionTolerance)
+            return false;
+
+        return MathF.Abs(a.M11 - b.M11) <= basisTolerance
+            && MathF.Abs(a.M12 - b.M12) <= basisTolerance
+            && MathF.Abs(a.M13 - b.M13) <= basisTolerance
+            && MathF.Abs(a.M21 - b.M21) <= basisTolerance
+            && MathF.Abs(a.M22 - b.M22) <= basisTolerance
+            && MathF.Abs(a.M23 - b.M23) <= basisTolerance
+            && MathF.Abs(a.M31 - b.M31) <= basisTolerance
+            && MathF.Abs(a.M32 - b.M32) <= basisTolerance
+            && MathF.Abs(a.M33 - b.M33) <= basisTolerance;
+    }
+
+    // Same DrawObject model-to-world matrix used by LivePose's PosingOverlayWindow:
+    // Position + Rotation + (DrawObject.Scale * BrioCharacterBase.ScaleFactor).
+    private static bool TryTransformModelPositionToWorld(
+        CharacterBase* characterBase, Vector3 modelPosition,
+        out Vector3 worldPosition, out float livePoseScaleFactor)
+    {
+        worldPosition = default;
+        livePoseScaleFactor = 1f;
+        if (characterBase == null || !IsFinite(modelPosition)) return false;
+
+        DrawObject* drawObject = (DrawObject*)characterBase;
+        Vector3 rootPosition = drawObject->Position;
+        Quaternion rootRotation = drawObject->Rotation;
+        Vector3 drawObjectScale = drawObject->Scale;
+
+        // BrioCharacterBase exposes these two adjacent factors at these exact offsets;
+        // LivePose multiplies them before applying the model matrix.
+        float scaleFactor1 = *((float*)((byte*)characterBase + LivePoseScaleFactor1Offset));
+        float scaleFactor2 = *((float*)((byte*)characterBase + LivePoseScaleFactor2Offset));
+        livePoseScaleFactor = scaleFactor1 * scaleFactor2;
+
+        if (!IsFinite(rootPosition) || !IsFinite(drawObjectScale)
+            || !float.IsFinite(rootRotation.X) || !float.IsFinite(rootRotation.Y)
+            || !float.IsFinite(rootRotation.Z) || !float.IsFinite(rootRotation.W)
+            || !float.IsFinite(scaleFactor1) || !float.IsFinite(scaleFactor2)
+            || !float.IsFinite(livePoseScaleFactor) || livePoseScaleFactor <= 0f || livePoseScaleFactor > 8f)
+            return false;
+
+        Vector3 rootScale = drawObjectScale * livePoseScaleFactor;
+        Matrix4x4 modelToWorld = Matrix4x4.CreateScale(rootScale)
+            * Matrix4x4.CreateFromQuaternion(rootRotation)
+            * Matrix4x4.CreateTranslation(rootPosition);
+        worldPosition = Vector3.Transform(modelPosition, modelToWorld);
+        return IsFinite(worldPosition);
+    }
+
+    private static bool TryGetLivePoseBoneWorldPosition(
+        CharacterBase* characterBase, Skeleton* skeleton, int partialIndex, int boneIndex,
+        out Vector3 worldPosition, out int poseSlot, out string hierarchyInfo)
+    {
+        worldPosition = default;
+        poseSlot = -1;
+        hierarchyInfo = "character transform unavailable";
+        if (characterBase == null || !TryGetLivePoseBoneModelPosition(
+            skeleton, partialIndex, boneIndex, out Vector3 modelPosition, out poseSlot, out hierarchyInfo))
+            return false;
+
+        if (!TryTransformModelPositionToWorld(characterBase, modelPosition, out worldPosition, out float scaleFactor))
+        {
+            hierarchyInfo += "; DrawObject world transform/LivePose scale factor invalid";
+            return false;
+        }
+
+        hierarchyInfo += $"; DrawObject world transform (ScaleFactor1×ScaleFactor2={scaleFactor:F3})";
+        return true;
+    }
+
+    // LivePose projects through the active Game.Camera's embedded Scene.Camera and adds
+    // MainViewport.Pos. Do not project bone markers with Control.ViewProjectionMatrix.
+    private static bool TryProjectLivePoseWorld(Vector3 worldPosition, Vector2 viewportPos, out Vector2 screenPosition)
+    {
+        screenPosition = default;
+        if (!IsFinite(worldPosition)) return false;
+
+        CameraManager* cameraManager = CameraManager.Instance();
+        if (cameraManager == null) return false;
+        GameCamera* gameCamera = cameraManager->GetActiveCamera();
+        if (gameCamera == null) return false;
+
+        SceneCamera* sceneCamera = (SceneCamera*)((byte*)gameCamera + EmbeddedSceneCameraOffset);
+        if (sceneCamera == null || !sceneCamera->WorldToScreen(worldPosition, out FfxivVector2 cameraScreenNative))
+            return false;
+
+        // FFXIVClientStructs exposes its own Vector2 type here; convert explicitly to System.Numerics.Vector2
+        // used by the ImGui overlay and the rest of LiquidLab.
+        Vector2 cameraScreen = new(cameraScreenNative.X, cameraScreenNative.Y);
+        screenPosition = viewportPos + cameraScreen;
+        return IsFinite(screenPosition);
+    }
 
     private void TryPopulateSkeletonAnchors(GameObject* obj, ref PlayerState state)
     {
@@ -913,43 +1052,18 @@ public sealed unsafe class LiquidLab : IDisposable
         Skeleton* skeleton = characterBase->Skeleton;
         if (skeleton == null || (nint)skeleton != _anchorSkeleton) return;
 
-        Matrix4x4 rotation = Matrix4x4.CreateFromQuaternion(characterBase->Rotation);
-        Vector3 rootPosition = characterBase->Position;
-        Vector3 rootScale = characterBase->Scale;
-        if (!IsFinite(rootPosition) || !IsFinite(rootScale)) return;
-
-        // Mouth now uses the native DrawObject attach transform. The previous manual face/body pose-slot probe placed every candidate away from the mouth.
-        if (_anchorBoneIndex[0] >= 0)
-        {
-            if (TryGetNativeAttachedMouthWorld(characterBase, skeleton, out Vector3 nativeMouthWorld))
-            {
-                _lastMouthAnchor = nativeMouthWorld;
-                _hasLastMouthAnchor = true;
-                _mouthAnchorSource = $"Native face attachment + lower-lip offset ({_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]})";
-                state.MouthAnchor = nativeMouthWorld;
-                state.SkeletonAnchorMask |= 1;
-            }
-            else
-            {
-                _hasLastMouthAnchor = false;
-                _mouthAnchorSource = "Native face attachment unresolved; using body-relative height estimate. " + _mouthAttachmentStatus;
-            }
-        }
-        else
-        {
-            _hasLastMouthAnchor = false;
-        }
-
+        // All P0 anchors use the first available LivePose pose and its cached
+        // DontPropagate LastTransform path. Connected partials use the exact same
+        // parent mapping and root replacement semantics as LivePose.
         for (int anchor = 1; anchor < 5; anchor++)
         {
             int partialIndex = _anchorPartialSkeleton[anchor];
             int boneIndex = _anchorBoneIndex[anchor];
             if (partialIndex < 0 || boneIndex < 0) continue;
-            if (!TryGetPrimaryModelBonePosition(skeleton, partialIndex, boneIndex, out Vector3 modelPosition))
+            if (!TryGetLivePoseBoneWorldPosition(characterBase, skeleton, partialIndex, boneIndex,
+                out Vector3 worldPosition, out _, out _))
                 continue;
 
-            Vector3 worldPosition = rootPosition + Vector3.Transform(modelPosition * rootScale, rotation);
-            if (!IsFinite(worldPosition)) continue;
             switch (anchor)
             {
                 case 1: state.ChestAnchor = worldPosition; break;
@@ -958,6 +1072,83 @@ public sealed unsafe class LiquidLab : IDisposable
                 case 4: state.HemAnchor = worldPosition; break;
             }
             state.SkeletonAnchorMask |= 1 << anchor;
+        }
+
+        Vector3 mouthWorld = default;
+        bool mouthFound = false;
+        Vector3 leftLipWorld = default;
+        Vector3 rightLipWorld = default;
+        int leftPoseSlot = -1;
+        int rightPoseSlot = -1;
+        string leftHierarchy = "unavailable";
+        string rightHierarchy = "unavailable";
+
+        bool hasLeftLip = _anchorPartialSkeleton[0] >= 0 && _anchorBoneIndex[0] >= 0
+            && TryGetLivePoseBoneWorldPosition(characterBase, skeleton,
+                _anchorPartialSkeleton[0], _anchorBoneIndex[0], out leftLipWorld, out leftPoseSlot, out leftHierarchy);
+        bool hasRightLip = _anchorSecondaryPartialSkeleton[0] >= 0 && _anchorSecondaryBoneIndex[0] >= 0
+            && TryGetLivePoseBoneWorldPosition(characterBase, skeleton,
+                _anchorSecondaryPartialSkeleton[0], _anchorSecondaryBoneIndex[0], out rightLipWorld, out rightPoseSlot, out rightHierarchy);
+
+        if (hasLeftLip && hasRightLip)
+        {
+            state.MouthLeftReference = leftLipWorld;
+            state.MouthRightReference = rightLipWorld;
+            state.HasMouthPairReferences = true;
+            mouthWorld = (leftLipWorld + rightLipWorld) * 0.5f;
+            mouthFound = IsFinite(mouthWorld);
+            if (mouthFound)
+                _mouthAnchorSource = $"LivePose lower-lip midpoint: {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]}; {leftHierarchy}; {rightHierarchy}.";
+        }
+        else if (hasLeftLip || hasRightLip)
+        {
+            mouthWorld = hasLeftLip ? leftLipWorld : rightLipWorld;
+            mouthFound = IsFinite(mouthWorld);
+            if (mouthFound)
+                _mouthAnchorSource = $"LivePose single lip bone: {(hasLeftLip ? _anchorBoneName[0] : _anchorSecondaryBoneName[0])}; {(hasLeftLip ? leftHierarchy : rightHierarchy)}.";
+        }
+
+        // Safe fallback only when the exact live lip pose cannot be resolved.
+        if (!mouthFound)
+        {
+            bool hasChest = (state.SkeletonAnchorMask & (1 << 1)) != 0;
+            bool hasHem = (state.SkeletonAnchorMask & (1 << 4)) != 0;
+            float forwardOffset = 0.06f * (state.Height / 1.8f);
+
+            if (hasChest && hasHem)
+            {
+                Vector3 torsoAxis = state.ChestAnchor - state.HemAnchor;
+                float torsoLength = torsoAxis.Length();
+                if (float.IsFinite(torsoLength) && torsoLength >= 0.20f && torsoLength <= 2.5f
+                    && torsoAxis.Y >= torsoLength * 0.35f)
+                {
+                    Vector3 upAlongTorso = torsoAxis / torsoLength;
+                    float rise = Math.Clamp(torsoLength * 0.58f, state.Height * 0.16f, state.Height * 0.30f);
+                    mouthWorld = state.ChestAnchor + upAlongTorso * rise + state.Forward * forwardOffset;
+                    mouthFound = IsFinite(mouthWorld);
+                    if (mouthFound)
+                        _mouthAnchorSource = $"Torso fallback: {rise:F2} yalms above live chest; live lip pose unavailable.";
+                }
+            }
+
+            if (!mouthFound && hasChest)
+            {
+                mouthWorld = state.ChestAnchor + Vector3.UnitY * (state.Height * 0.23f) + state.Forward * forwardOffset;
+                mouthFound = IsFinite(mouthWorld);
+                if (mouthFound) _mouthAnchorSource = "Chest fallback; live lip pose unavailable.";
+            }
+            else if (!mouthFound && hasHem)
+            {
+                mouthWorld = state.HemAnchor + Vector3.UnitY * (state.Height * 0.56f) + state.Forward * forwardOffset;
+                mouthFound = IsFinite(mouthWorld);
+                if (mouthFound) _mouthAnchorSource = "Hem fallback; live lip pose unavailable.";
+            }
+        }
+
+        if (mouthFound)
+        {
+            state.MouthAnchor = mouthWorld;
+            state.SkeletonAnchorMask |= 1 << 0;
         }
     }
 
@@ -1412,7 +1603,7 @@ public sealed unsafe class LiquidLab : IDisposable
                     if (_depthRenderer.TryRender(depthSrv, depthWidth, depthHeight, _conservativeDepthSample, out Vector2 imageMin, out Vector2 imageMax))
                     {
                         dl.AddImage(_depthRenderer.TextureId, viewportPos + imageMin, viewportPos + imageMax, Vector2.Zero, _depthRenderer.ImageUvMax, 0xFFFFFFFF);
-                        if (_showAnchors) DrawAnchors(dl, depthControlVp, viewportPos, viewportSize);
+                        if (_showAnchors) DrawAnchors(dl, viewportPos);
                         if (_showPoolBounds)
                             for (int i = 0; i < MaxPools; i++)
                                 if (_pools[i].Alive) DrawPoolBounds(dl, _pools[i], depthControlVp, viewportPos, viewportSize);
@@ -1481,7 +1672,7 @@ public sealed unsafe class LiquidLab : IDisposable
         DrawDropsAndSplashes(dl, vp, viewportPos, viewportSize, light, depthRenderer);
         if (drawGuides)
         {
-            if (_showAnchors) DrawAnchors(dl, vp, viewportPos, viewportSize);
+            if (_showAnchors) DrawAnchors(dl, viewportPos);
             if (_showPoolBounds)
                 for (int i = 0; i < MaxPools; i++)
                     if (_pools[i].Alive) DrawPoolBounds(dl, _pools[i], vp, viewportPos, viewportSize);
@@ -1790,26 +1981,38 @@ public sealed unsafe class LiquidLab : IDisposable
         }
     }
 
-    private void DrawAnchors(ImDrawListPtr dl, in Matrix4x4 vp, Vector2 viewportPos, Vector2 viewportSize)
+    private void DrawAnchors(ImDrawListPtr dl, Vector2 viewportPos)
     {
         if (!_hasFramePlayerState) return;
         PlayerState state = _framePlayerState;
-        for (int a = 0; a < 5; a++)
+
+        if (state.HasMouthPairReferences)
         {
-            if (!CollisionProbe.TryProjectWorldPoint(AnchorPosition(a, state), vp, viewportPos, viewportSize, out Vector2 screen, out _)) continue;
-            uint col = _anchorOn[a] ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
-            dl.AddCircle(screen, 5f, col, 12, 1.5f);
-            dl.AddText(screen + new Vector2(7f, -7f), col, AnchorNames[a]);
+            if (TryProjectLivePoseWorld(state.MouthLeftReference, viewportPos, out Vector2 leftScreen))
+            {
+                uint leftColor = Pack(0.25f, 0.85f, 1f, 0.95f);
+                dl.AddCircleFilled(leftScreen, 3.5f, leftColor, 10);
+                dl.AddText(leftScreen + new Vector2(6f, -6f), leftColor, "Lip L");
+            }
+            if (TryProjectLivePoseWorld(state.MouthRightReference, viewportPos, out Vector2 rightScreen))
+            {
+                uint rightColor = Pack(0.8f, 0.45f, 1f, 0.95f);
+                dl.AddCircleFilled(rightScreen, 3.5f, rightColor, 10);
+                dl.AddText(rightScreen + new Vector2(6f, -6f), rightColor, "Lip R");
+            }
         }
 
-        if (_showMouthAttachmentDiagnostics && _mouthAttachWorldValid
-            && CollisionProbe.TryProjectWorldPoint(_mouthAttachWorld, vp, viewportPos, viewportSize, out Vector2 parentScreen, out _))
+        // All character anchors are projected using the exact active SceneCamera path
+        // used by SimpleHeels LivePose, not the liquid mesh's Control.ViewProjection.
+        for (int anchor = 0; anchor < 5; anchor++)
         {
-            uint parentColor = Pack(0.2f, 0.85f, 1f, 0.95f);
-            dl.AddCircle(parentScreen, 4.5f, parentColor, 12, 1.7f);
-            dl.AddText(parentScreen + new Vector2(6f, -8f), parentColor, "Face attach");
+            if (!TryProjectLivePoseWorld(AnchorPosition(anchor, state), viewportPos, out Vector2 screen)) continue;
+            uint color = _anchorOn[anchor] ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
+            dl.AddCircle(screen, 5f, color, 12, 1.5f);
+            dl.AddText(screen + new Vector2(7f, -7f), color, AnchorNames[anchor]);
         }
     }
+
 
 
     // ------------------------------------------------------------------ UI
@@ -1860,17 +2063,12 @@ public sealed unsafe class LiquidLab : IDisposable
             ImGui.TextDisabled("Yellow = active source · gray = disabled.");
             ImGui.TextWrapped(_skeletonStatus);
             ImGui.TextWrapped("Mouth source: " + _mouthAnchorSource);
-            ImGui.TextDisabled(_hasLastMouthAnchor
-                ? $"Live mouth anchor world position: {_lastMouthAnchor.X:F3}, {_lastMouthAnchor.Y:F3}, {_lastMouthAnchor.Z:F3}"
-                : "Mouth is currently using its height-based estimate; no live lip-bone position was accepted.");
-            ImGui.TextDisabled("Mouth uses its native attachment transform; other anchors use live poses or height-based estimates.");
-            if (ImGui.CollapsingHeader("Mouth attachment diagnostics##liqmouthprobe"))
+            ImGui.TextDisabled("Cyan = left lip · Purple = right lip · Yellow = active drip source · Gray = disabled.");
+            if (ImGui.CollapsingHeader("Mouth pose details and safety##liqmouthprobe"))
             {
-                ImGui.Checkbox("Show native attachment marker##liqmouthprobe", ref _showMouthAttachmentDiagnostics);
-                ImGui.TextWrapped(_mouthAttachmentStatus);
-                if (_mouthAttachWorldValid)
-                    ImGui.TextDisabled($"Native attachment world position: {_mouthAttachWorld.X:F3}, {_mouthAttachWorld.Y:F3}, {_mouthAttachWorld.Z:F3}");
-                ImGui.TextDisabled("The cyan marker is the native world-space attachment transform used for the face partial. Mouth is the live lower-lip offset transformed through that matrix; the resolver tries the face connection first, then its body parent.");
+                ImGui.TextWrapped(MouthAttachmentSafetyStatus);
+                ImGui.TextDisabled("The displayed lip markers use the same active SceneCamera.WorldToScreen conversion as LivePose. The drop origin is the midpoint of the two live lower-lip positions.");
+                ImGui.TextDisabled("If the lip bones or their partial-to-body connection cannot be resolved, the torso estimate remains the fallback.");
             }
         }
 
@@ -1973,21 +2171,19 @@ public sealed unsafe class LiquidLab : IDisposable
     private string BuildReport(double present, double error)
     {
         var sb = new StringBuilder(1024);
-        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.103");
+        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.112");
         sb.AppendLine($"mode={_mode} kind={_manualKind} activeKind={_activeKind} dripping={_activeDripping} status='{_status}'");
         sb.Append("anchors=");
         for (int a = 0; a < 5; a++) sb.Append(AnchorNames[a]).Append(_anchorOn[a] ? "(on " + _anchorRate[a].ToString("F1", CultureInfo.InvariantCulture) + "/s) " : "(off) ");
         sb.AppendLine();
         sb.AppendLine($"dropRadius={_dropRadius:F3} inherit={_inheritVelocity:F2} spread={_jitter:F2} dryMul={_dryMultiplier:F2} crust={_crustSeconds:F0}s");
         sb.AppendLine($"skeletonAnchors='{_skeletonStatus}'");
-        string mouthX = _hasLastMouthAnchor ? _lastMouthAnchor.X.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
-        string mouthY = _hasLastMouthAnchor ? _lastMouthAnchor.Y.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
-        string mouthZ = _hasLastMouthAnchor ? _lastMouthAnchor.Z.ToString("F3", CultureInfo.InvariantCulture) : "estimate";
-        sb.AppendLine($"mouthAnchorSource='{_mouthAnchorSource}' mouthWorld=({mouthX},{mouthY},{mouthZ})");
-        sb.AppendLine($"mouthAttachmentStatus='{_mouthAttachmentStatus}' nativeAttachWorld="
-            + (_mouthAttachWorldValid
-                ? $"({_mouthAttachWorld.X.ToString("F3", CultureInfo.InvariantCulture)},{_mouthAttachWorld.Y.ToString("F3", CultureInfo.InvariantCulture)},{_mouthAttachWorld.Z.ToString("F3", CultureInfo.InvariantCulture)})"
-                : "unavailable"));
+        Vector3 mouthWorld = _hasFramePlayerState ? AnchorPosition(0, _framePlayerState) : Vector3.Zero;
+        Vector3 chestWorld = _hasFramePlayerState ? AnchorPosition(1, _framePlayerState) : Vector3.Zero;
+        Vector3 hemWorld = _hasFramePlayerState ? AnchorPosition(4, _framePlayerState) : Vector3.Zero;
+        sb.AppendLine($"mouthAnchorSource='{_mouthAnchorSource}' mouthWorld=({mouthWorld.X:F3},{mouthWorld.Y:F3},{mouthWorld.Z:F3}) chestWorld=({chestWorld.X:F3},{chestWorld.Y:F3},{chestWorld.Z:F3}) hemWorld=({hemWorld.X:F3},{hemWorld.Y:F3},{hemWorld.Z:F3})");
+        sb.AppendLine($"mouthBones='{_anchorBoneName[0]}' P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]} + '{_anchorSecondaryBoneName[0]}' P{_anchorSecondaryPartialSkeleton[0]}/B{_anchorSecondaryBoneIndex[0]} mouthAttachmentSafety='{MouthAttachmentSafetyStatus}'");
+        sb.AppendLine("mouthWorldPath='LivePose read-only partial-root replacement; target Propagate * inverse(root Propagate) * cached P0 DontPropagate; DrawObject.Scale * ScaleFactor1 * ScaleFactor2; active SceneCamera.WorldToScreen'");
         sb.AppendLine($"matrix=Live depthOcclusion={_depthOcclusionEnabled} depth2x2={_conservativeDepthSample} depth='{_depthStatus}' light='{_lightStatus}' gloss={_gloss:F2} shininess={_shininess:F0} relief={_relief:F1}");
         sb.AppendLine($"gpuPuddles={_gpuPuddles} (shader failed={_depthRenderer.PuddleShaderFailed}: {_depthRenderer.PuddleStatus}) rimPos={_puddleEdge:F2} rimSoft={_puddleSoft:F2} showRejects={_showDepthRejects}");
         sb.AppendLine($"drops={_dropsAlive} splashes={_splashAlive} pools={_poolsAlive} vertices={_vertsDrawn} updateMs={_updateMs:F3} drawMs={_drawMs:F3} spawnRays/s={_raysPerSecond:F0}");

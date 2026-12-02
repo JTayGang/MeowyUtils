@@ -200,7 +200,7 @@ public sealed unsafe class RealDebuffsResearch : IDisposable
     {
         UpdateFrameTiming();
         _report.Clear();
-        _report.Append("RealDebuffs research report, FPSBooster 0.3.0.103, ").AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        _report.Append("RealDebuffs research report, FPSBooster 0.3.0.104, ").AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
 
         ImGui.TextDisabled("Read-only engine experiments for RealDebuffs. Run a test, then use Copy report to share results. Hooks are opt-in.");
         if (ImGui.Button("Copy report"))

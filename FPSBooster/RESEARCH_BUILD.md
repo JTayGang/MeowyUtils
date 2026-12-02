@@ -2,7 +2,7 @@
 
 This file is the compact source of truth for future coding sessions. It records working implementation patterns and current unknowns. It intentionally does not repeat release-by-release changelogs, temporary test transcripts, or abandoned experiments.
 
-**Baseline:** source archive `0.3.0.103` (December 2, 2026). The Windows/Dalamud build and in-game behavior must be verified on the development PC; this baseline has not yet had a successful end-to-end Housing Grass validation.
+**Baseline:** source archive `0.3.0.112` (December 2, 2026). The Windows/Dalamud build and in-game behavior must be verified on the development PC; this baseline has not yet had a successful end-to-end Housing Grass validation.
 
 ## Build and working rules
 
@@ -71,14 +71,20 @@ Do not remove a probe merely because it is named “Research”, “Lab”, or �
 
 ### Character attachment anchors
 
-- For the W0 mouth/face attachment work, use the native DrawObject attachment transform path. The manual face-to-body coordinate bridge and pose-slot sweep did not locate the mouth reliably; do not revive them as the primary method.
-- Keep live bone/attachment markers as validation tools when changing preferred anchors or fallback order.
+- Native `CharacterBase.HasAttachBone` and `GetAttachBoneWorldTransform` are disabled for Liquid Lab. The latter crashed the client; do not re-enable it.
+- The tested YAS/Rue+ mouth pair is `j_f_dlip_02_1` + `j_f_dlip_02_r` (P1/B64 and P1/B65). Select the first available Havok pose in slots 0–3 per partial, as LivePose does.
+- Build the partial hierarchy from `ParentIndices`: single-root partials map `ConnectedBoneIndex` to P0 `ConnectedParentBoneIndex`; multi-root partials map root names exactly to P0. Read P0 cached transforms with `AccessBoneModelSpace(DontPropagate)`.
+- Reproduce LivePose's root replacement read-only: `targetModel(Propagate) * inverse(rootModel(Propagate)) * parentLastTransform(DontPropagate)`. If a partial root already matches the mapped P0 parent, use the target's cached `DontPropagate` transform directly. Never modify the game's Havok pose.
+- Match LivePose's world matrix: DrawObject position + rotation + `DrawObject.Scale * (ScaleFactor1 * ScaleFactor2)`; Brio scale factors are at CharacterBase offsets `0x2A0` and `0x2A4`. Project only the character bone markers through the active SceneCamera `WorldToScreen` and add `ImGui.GetMainViewport().Pos`. Keep the liquid mesh/depth projection path separate.
+- Use the midpoint of the lower-lip pair as the drip origin. Keep left/right references visible for in-game comparison. If the pair or connection is unavailable, use the existing torso/chest/hem fallback. This path is still unverified until the user confirms alignment with SimpleHeels LivePose during movement.
 
 ## Retired approaches — do not repeat without new evidence
 
 - Collision overlay XY from Control ViewProjection or Render ViewMatrix: replaced by Scene ViewMatrix × Render ProjectionMatrix.
 - Guessing ground height from player Y: unsuitable for jumping/uneven terrain; use BGCollision samples.
-- Manual face/body coordinate bridging and pose-slot-only mouth searches: superseded by native DrawObject attachment transforms.
+- Native `CharacterBase` attach-transform virtuals: rejected for the Liquid Lab update path because they crashed the client. Do not re-enable. The earlier raw P1-to-world read omitted LivePose's partial-root connection step and was not a valid final world position.
+- Synthetic `j_kao` head-local mouth offsets and the hand-built local-pose chain: retired; use the LivePose-equivalent cached-parent path above.
+- Passing the `AttachBoneMasks` row ordinal to DrawObject attach virtuals: incorrect; pass the corresponding `AttachBones[i].BoneIndex` key instead.
 - Camera-parenting/injected VFX binders that do not produce a visible camera-follow effect: use the native AVFX Camera binder route instead.
 - Choosing a housing plot by whichever entrance VFX is nearest to the player: can select a neighboring plot and changes with player position.
 - Assuming layout array slots `N-1` and `N+1` are the plot's physical neighbors: ClientStructs does not establish that ordering as a geometry contract.
@@ -103,3 +109,9 @@ Next validation should capture, for the same plot: raw plot/division values, nor
 - Read this file and the current implementation before using old release artifacts or old chat summaries.
 - Treat the current source as authoritative; historical ZIPs are snapshots, not competing design references.
 - When a task is complete, update only the relevant verified pattern/current status. Do not append another long release diary or preserve every failed test transcript here.
+
+## 0.3.0.113 — SceneCamera Vector2 API compile fix
+
+- `SceneCamera.WorldToScreen` returns `FFXIV.Common.Math.Vector2`, not `System.Numerics.Vector2`.
+- The LivePose marker projection now receives the native struct type and explicitly converts its X/Y values to `System.Numerics.Vector2` for ImGui.
+- No projection math, skeleton mapping, pose propagation, or runtime behavior changed.

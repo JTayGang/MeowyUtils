@@ -2,7 +2,7 @@
   "Author": "Meowmeowmeow Cat",
   "Name": "FPSBooster",
   "Punchline": "Reduce unnecessary rendering work for smoother gameplay.",
-  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, an experimental 3D PBF particle-fluid surface renderer, and procedural GPU world-space housing grass research.",
+  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, an experimental 3D PBF particle-fluid surface renderer, character-anchored water, drool and slime strands, and procedural GPU world-space housing grass research.",
   "Tags": [
     "performance",
     "fps",
@@ -28,7 +28,7 @@
     "shaders"
   ],
   "InternalName": "FPSBooster",
-  "AssemblyVersion": "0.3.0.113",
+  "AssemblyVersion": "0.3.0.116",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "RepoUrl": "https://github.com/JTayGang/MeowyUtils",

@@ -2,7 +2,7 @@
 
 This file is the compact source of truth for future coding sessions. It records working implementation patterns and current unknowns. It intentionally does not repeat release-by-release changelogs, temporary test transcripts, or abandoned experiments.
 
-**Baseline:** source archive `0.3.0.112` (December 2, 2026). The Windows/Dalamud build and in-game behavior must be verified on the development PC; this baseline has not yet had a successful end-to-end Housing Grass validation.
+**Baseline:** source archive `0.3.0.116` (December 2, 2026). The Windows/Dalamud build and in-game behavior must be verified on the development PC; this baseline has not yet had a successful end-to-end Housing Grass validation.
 
 ## Build and working rules
 
@@ -23,7 +23,7 @@ This file is the compact source of truth for future coding sessions. It records 
 | Housing culling | `CullingService.cs`, `ViewFrustum.cs` | Furniture visibility, camera/frustum tests and culling policy |
 | Housing Grass | `HousingGrassResearch.cs` | Outdoor plot detection, anchor inference, ground sampling and GPU grass preview |
 | Collision / grounding | `CollisionProbe.cs` | BGCollision queries, world-space contacts and validated world projection |
-| Liquid Lab | `FluidSimulationProbe.cs`, `GroundedFluidProbe.cs`, `GroundedFluidDepthRenderer.cs`, `SceneDepthCaptureProbe.cs`, `SceneDepthPreviewRenderer.cs`, `Fluid3DProbe.cs`, `Fluid3DSolver.cs`, `Fluid3DRenderer.cs`, `LiquidLab.cs`, `LiquidLabDepthRenderer.cs` | One UI tab with 2D Surface, Grounded Patch, 3D Particles, and Character Drips subtabs. Shared GPU resources initialize at the top; scene-depth controls are under Grounded Patch. |
+| Liquid Lab | `FluidSimulationProbe.cs`, `GroundedFluidProbe.cs`, `GroundedFluidDepthRenderer.cs`, `SceneDepthCaptureProbe.cs`, `SceneDepthPreviewRenderer.cs`, `Fluid3DProbe.cs`, `Fluid3DSolver.cs`, `Fluid3DRenderer.cs`, `LiquidLab.cs`, `LiquidStrandSolver.cs`, `LiquidLabDepthRenderer.cs` | One UI tab with 2D Surface, Grounded Patch, 3D Particles, and Character Drips subtabs. Shared GPU resources initialize at the top; scene-depth controls are under Grounded Patch. |
 | GPU liquid rendering | `LiquidLabPuddleShader.cs` plus the Liquid Lab files above | GPU puddle compositor and shared rendering helpers |
 | Native textures | `NativeTextureHandleProbe.cs`, `PenumbraTextureSourceProbe.cs`, `TextureStreamingService.cs`, `TextureMipPrefetchQueue.cs`, `NativeProgressiveTexturePreview.cs`, `NativeTextureLifecycleProbe.cs`, `TextureGpuUploadProbe.cs` | SqPack inspection, mip reads/uploads and lifecycle observation |
 | Native VFX | `NativeVfxProbe.cs`, `AvfxBinderInspector.cs`, `VfxAssetCatalog.cs`, `PenumbraAvfxReplacementProbe.cs` | AVFX inspection, asset catalogue, native spawns and temporary replacements |
@@ -76,7 +76,9 @@ Do not remove a probe merely because it is named “Research”, “Lab”, or �
 - Build the partial hierarchy from `ParentIndices`: single-root partials map `ConnectedBoneIndex` to P0 `ConnectedParentBoneIndex`; multi-root partials map root names exactly to P0. Read P0 cached transforms with `AccessBoneModelSpace(DontPropagate)`.
 - Reproduce LivePose's root replacement read-only: `targetModel(Propagate) * inverse(rootModel(Propagate)) * parentLastTransform(DontPropagate)`. If a partial root already matches the mapped P0 parent, use the target's cached `DontPropagate` transform directly. Never modify the game's Havok pose.
 - Match LivePose's world matrix: DrawObject position + rotation + `DrawObject.Scale * (ScaleFactor1 * ScaleFactor2)`; Brio scale factors are at CharacterBase offsets `0x2A0` and `0x2A4`. Project only the character bone markers through the active SceneCamera `WorldToScreen` and add `ImGui.GetMainViewport().Pos`. Keep the liquid mesh/depth projection path separate.
-- Use the midpoint of the lower-lip pair as the drip origin. Keep left/right references visible for in-game comparison. If the pair or connection is unavailable, use the existing torso/chest/hem fallback. This path is still unverified until the user confirms alignment with SimpleHeels LivePose during movement.
+- Character Drips keeps the verified lower-lip pair as its permanent Mouth anchor. Other fixed chest/hand/hem anchors were removed; users add arbitrary bones through the **Add bone** picker (partial skeleton + bone name/index). Each selected bone uses the same LivePose-compatible world-position resolver as the mouth, with its own enable toggle and drip rate.
+- The picker enumerates names from the first available Havok pose (slots 0–3) on each partial. It is refreshed from the Character Drips UI even when the overlay is disabled. Selections are session-local and are remapped by exact bone name if the character skeleton pointer changes.
+- Native `CharacterBase` attachment virtuals remain disabled. If the lower-lip pair cannot be resolved, only the mouth uses a body-root height estimate; custom anchors report an unavailable transform rather than silently substituting another bone.
 
 ## Retired approaches — do not repeat without new evidence
 
@@ -115,3 +117,22 @@ Next validation should capture, for the same plot: raw plot/division values, nor
 - `SceneCamera.WorldToScreen` returns `FFXIV.Common.Math.Vector2`, not `System.Numerics.Vector2`.
 - The LivePose marker projection now receives the native struct type and explicitly converts its X/Y values to `System.Numerics.Vector2` for ImGui.
 - No projection math, skeleton mapping, pose propagation, or runtime behavior changed.
+
+
+## 0.3.0.114 — Dynamic character bone anchors
+
+- Character Drips now exposes the lower-lip pair as its permanent Mouth anchor plus an **Add bone** picker for arbitrary partial-skeleton bones. Removed the fixed Chest, Left hand, Right hand and Hem anchor mapping/UI.
+- User-selected bones share the existing LivePose-compatible pose-slot, partial-root mapping, DrawObject world matrix and SceneCamera projection path. Each custom bone has its own enable toggle and drip rate.
+- Bone enumeration is available from the configuration UI even while the overlay is disabled. Bone selections are session-local and are re-resolved by exact name when the character's skeleton changes.
+- No liquid simulation, GPU rendering, collision, or pool behavior was intentionally changed.
+
+
+## Character Drips liquid motion (0.3.0.116)
+
+- The manual material dropdown offers Blood, Water, Drool and Slime. Auto-status mapping remains Blood/Dropsy→Water; Drool is intentionally manual for tongue-out testing.
+- Water remains a free droplet: trajectory uses a small air-drag term and the renderer aligns a tapered tail with instantaneous velocity, then layers a translucent body, rim and specular glint.
+- Water uses analytic gravity plus air drag, velocity-aligned translucent beads, five satellite impact droplets and an expanding two-line impact ripple. Water remains a free-drop material; do not route it through the strand solver.
+- Drool emits an anchored filament from each enabled bone. `LiquidStrandSolver.cs` is a bounded Verlet/PBD solver (24 strands maximum, 12 nodes each, six constraint passes); it grows a cohesive thread, preserves velocity while enforcing segment lengths, and releases a detached viscous bead at the tip. Constraint corrections are mirrored into previous positions to avoid injecting artificial velocity. The bead uses the same BGCollision/pool path as water.
+- Drool and Slime already share the material-agnostic strand solver. Slime uses a longer, thicker and slower profile; keep future slime-strand work on this solver rather than adding another rope implementation. Both materials share the existing pool transport.
+- Water, Drool and Slime have distinct free-drop/strand behavior, splashes, viscosity/evaporation and CPU/GPU puddle shading. Keep `LiquidLab.Kind` numeric IDs stable: Blood=0, Water=1, Slime=2, Drool=3; `PuddleShader` and `PuddleGpuData` consume those IDs.
+- This is a stylized real-time overlay with improved motion and optical cues, not a full volumetric refractive renderer. Keep strand counts, solver nodes and collision ray budget bounded.

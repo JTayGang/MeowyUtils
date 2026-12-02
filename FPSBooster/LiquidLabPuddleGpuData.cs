@@ -7,7 +7,7 @@ namespace FPSBooster;
 internal struct PuddleInstance
 {
     public Vector3 Center, AxisX, AxisZ, Normal;
-    public int Kind;                    // 0 blood, 1 water, 2 slime (LiquidLab.Kind order)
+    public int Kind;                    // 0 blood, 1 water, 2 slime, 3 drool (LiquidLab.Kind order)
     public float Wet, Fade;
     public float EdgeThickness;         // film thickness (yalms) at which the rim is drawn
     public float EdgeSoftness;          // thickness range (yalms) over which opacity ramps in above the rim

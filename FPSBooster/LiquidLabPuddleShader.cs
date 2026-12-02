@@ -248,6 +248,12 @@ internal static class PuddleShader
                     baseAlpha = 0.20 + 0.25 * thick;
                     gloss = 1.0;
                 }
+                else if (kind == 3)
+                {
+                    baseColor = float3(lerp(0.48, 0.68, thick), lerp(0.66, 0.86, thick), lerp(0.76, 0.94, thick));
+                    baseAlpha = 0.30 + 0.34 * thick;
+                    gloss = 1.25 + 0.35 * wet;
+                }
                 else
                 {
                     baseColor = float3(lerp(0.40, 0.25, thick), lerp(0.80, 0.55, thick), lerp(0.18, 0.10, thick));

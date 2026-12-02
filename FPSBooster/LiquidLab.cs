@@ -27,11 +27,15 @@ namespace FPSBooster;
 /// </summary>
 public sealed unsafe class LiquidLab : IDisposable
 {
-    private enum Kind { Blood, Water, Slime }
+    private enum Kind { Blood = 0, Water = 1, Slime = 2, Drool = 3 }
     private enum Mode { Manual, AutoStatus }
+
+    private static readonly string[] ManualKindLabels = { "Blood", "Water", "Drool (tongue out)", "Slime" };
 
     private const int MaxDrops = 192;
     private const int MaxSplash = 256;
+    private const int MaxStrands = 24;
+    private const int MaxRippleDraws = 6;
     private const int MaxPools = 8;
     private const int N = 40;                       // cells per pool side
     private const float CellSize = 0.06f;           // yalms
@@ -56,10 +60,6 @@ public sealed unsafe class LiquidLab : IDisposable
     private static readonly string[] BloodKeywords = { "bleed", "hemorrhage" };
     private static readonly string[] WaterKeywords = { "dropsy", "drowning", "drenched", "waterlogged", "flooded" };
 
-    private static readonly string[] AnchorNames = { "Mouth", "Chest", "Left hand", "Right hand", "Hem" };
-    private static readonly float[] AnchorRight = { 0.00f, 0.00f, -0.40f, 0.40f, 0.00f };
-    private static readonly float[] AnchorUp = { 0.90f, 0.68f, 0.50f, 0.50f, 0.28f };
-    private static readonly float[] AnchorForward = { 0.06f, 0.14f, 0.12f, 0.12f, 0.05f };
     // Prefer the Dawntrail lower-center opening-lip pair: it places the drip origin on the
     // lower mouth edge. Other lip pairs remain as compatibility fallbacks for older/custom rigs.
     private static readonly (string Left, string Right)[] MouthBonePairs =
@@ -84,16 +84,6 @@ public sealed unsafe class LiquidLab : IDisposable
         "n_f_ulip_l", "n_f_ulip_r", "j_f_ulip_l", "j_f_ulip_r",
         "j_f_ulip", "n_f_ulip", "j_f_lip_l", "j_f_lip_r", "n_f_lip_l", "n_f_lip_r",
     };
-    private static readonly string[][] AnchorBoneCandidates =
-    {
-        // Mouth is resolved separately from lip bones; it never uses a jaw/chin substitute.
-        Array.Empty<string>(),
-        new[] { "j_sebo_c", "j_sebo_b", "j_sebo_a", "n_hara" },
-        new[] { "j_te_l", "n_hte_l", "n_hhiji_l", "j_ude_b_l", "j_ude_a_l" },
-        new[] { "j_te_r", "n_hte_r", "n_hhiji_r", "j_ude_b_r", "j_ude_a_r" },
-        new[] { "j_kosi", "n_hara", "j_sebo_a" },
-    };
-
     private struct Drop
     {
         public bool Alive;
@@ -105,9 +95,9 @@ public sealed unsafe class LiquidLab : IDisposable
 
     private struct Splash
     {
-        public bool Alive;
+        public bool Alive, Ripple;
         public Kind Kind;
-        public Vector3 P0, V0;
+        public Vector3 P0, V0, Normal;
         public float T0, Life, Radius;
     }
 
@@ -127,21 +117,33 @@ public sealed unsafe class LiquidLab : IDisposable
 
     private struct PlayerState
     {
-        public Vector3 Position, Forward, Right, Velocity;
-        public Vector3 MouthAnchor, ChestAnchor, LeftHandAnchor, RightHandAnchor, HemAnchor;
-        public Vector3 MouthLeftReference, MouthRightReference;
-        public bool HasMouthPairReferences;
+        public Vector3 Position, Forward, Velocity;
+        public Vector3 MouthAnchor, MouthLeftReference, MouthRightReference;
+        public bool HasMouthAnchor, HasMouthPairReferences;
         public float Height;
-        public int BloodStacks, WaterStacks, SkeletonAnchorMask;
+        public int BloodStacks, WaterStacks;
+    }
 
-        public readonly Vector3 GetSkeletonAnchor(int anchor) => anchor switch
-        {
-            0 => MouthAnchor,
-            1 => ChestAnchor,
-            2 => LeftHandAnchor,
-            3 => RightHandAnchor,
-            _ => HemAnchor,
-        };
+    private sealed class BoneChoice
+    {
+        public int PartialIndex;
+        public int BoneIndex;
+        public int PoseSlot;
+        public string Name = string.Empty;
+    }
+
+    private sealed class BoneAnchor
+    {
+        public int PartialIndex;
+        public int BoneIndex;
+        public int PoseSlot = -1;
+        public string BoneName = string.Empty;
+        public bool Enabled = true;
+        public float Rate = 1f;
+        public float Accumulator;
+        public Vector3 WorldPosition;
+        public bool HasWorldPosition;
+        public string TransformInfo = string.Empty;
     }
 
     // services
@@ -156,8 +158,11 @@ public sealed unsafe class LiquidLab : IDisposable
     // state
     private readonly Drop[] _drops = new Drop[MaxDrops];
     private readonly Splash[] _splashes = new Splash[MaxSplash];
+    private readonly LiquidStrand[] _strands = new LiquidStrand[MaxStrands];
     private readonly Pool[] _pools = new Pool[MaxPools];
-    private readonly float[] _anchorAcc = new float[5];
+    private readonly List<BoneChoice> _availableBoneChoices = new();
+    private readonly List<BoneAnchor> _customBoneAnchors = new();
+    private float _mouthAccumulator;
     private readonly Vector2[] _sx = new Vector2[GridVerts];
     private readonly uint[] _sc = new uint[GridVerts];
     private readonly float[] _sz = new float[GridVerts];
@@ -176,12 +181,18 @@ public sealed unsafe class LiquidLab : IDisposable
     private nint _anchorCharacterBase, _anchorSkeleton;
     private bool _anchorMapBuilt;
     private int _anchorMapRetryCounter;
-    private readonly int[] _anchorPartialSkeleton = { -1, -1, -1, -1, -1 };
-    private readonly int[] _anchorBoneIndex = { -1, -1, -1, -1, -1 };
-    private readonly string[] _anchorBoneName = { "", "", "", "", "" };
-    private readonly int[] _anchorSecondaryPartialSkeleton = { -1, -1, -1, -1, -1 };
-    private readonly int[] _anchorSecondaryBoneIndex = { -1, -1, -1, -1, -1 };
-    private readonly string[] _anchorSecondaryBoneName = { "", "", "", "", "" };
+    private int _partialSkeletonCount;
+    private int _mouthPartialSkeleton = -1;
+    private int _mouthLeftBoneIndex = -1;
+    private string _mouthLeftBoneName = string.Empty;
+    private int _mouthRightPartialSkeleton = -1;
+    private int _mouthRightBoneIndex = -1;
+    private string _mouthRightBoneName = string.Empty;
+    private bool _mouthAnchorOn = true;
+    private float _mouthAnchorRate = 1f;
+    private int _bonePickerPartial;
+    private int _selectedBoneChoice = -1;
+    private string _bonePickerSearch = string.Empty;
     private const string MouthAttachmentSafetyStatus =
         "Native CharacterBase attachment virtuals remain disabled because GetAttachBoneWorldTransform crashed in-game. The mouth uses a read-only mathematical reproduction of LivePose partial reparenting: child target Propagate × inverse(child root Propagate) × cached P0 parent DontPropagate. DrawObject world scale includes CharacterBase scale factors at 0x2A0 and 0x2A4; markers use the active SceneCamera.WorldToScreen. The game-owned Havok pose is never modified.";
     private string _mouthAnchorSource = "Waiting for live lower-lip bones.";
@@ -196,7 +207,7 @@ public sealed unsafe class LiquidLab : IDisposable
     private long _raysAtLastSecond;
     private float _secondAccumulator;
     private double _updateMs, _drawMs;
-    private int _vertsDrawn, _dropsAlive, _splashAlive, _poolsAlive;
+    private int _vertsDrawn, _dropsAlive, _splashAlive, _strandsAlive, _poolsAlive;
     private double _ledgerAdded, _ledgerEvaporated, _ledgerEvicted;
     private string _status = "Off.";
     private string _lightStatus = "";
@@ -211,12 +222,13 @@ public sealed unsafe class LiquidLab : IDisposable
     private Mode _mode = Mode.Manual;
     private Kind _manualKind = Kind.Blood;
     private bool _manualDripping = true;
-    private readonly bool[] _anchorOn = { true, false, false, false, false };
-    private readonly float[] _anchorRate = { 1f, 1.5f, 1f, 1f, 1f };
     private bool _showAnchors = true;
     private float _dropRadius = 0.03f;
     private float _inheritVelocity = 0.8f;
     private float _jitter = 0.25f;
+    private float _strandLength = 0.62f;
+    private float _strandLife = 0.95f;
+    private float _strandDamping = 0.82f;
     private bool _burstOnTick = true;
     private int _tickBurst = 5;
     private float _dryMultiplier = 1f;
@@ -246,6 +258,7 @@ public sealed unsafe class LiquidLab : IDisposable
         _fluid = fluid;
         _depthRenderer = new LiquidLabDepthRenderer(fluid);
         for (int i = 0; i < MaxPools; i++) _pools[i] = new Pool();
+        for (int i = 0; i < MaxStrands; i++) _strands[i] = new LiquidStrand();
     }
 
     // ------------------------------------------------------------------ small helpers
@@ -384,7 +397,6 @@ public sealed unsafe class LiquidLab : IDisposable
         float height = UsableHeight(virtualHeight) ? virtualHeight : (UsableHeight(fieldHeight) ? fieldHeight : FallbackAnchorHeight);
 
         Vector3 forward = new(MathF.Sin(rotation), 0f, MathF.Cos(rotation));
-        Vector3 right = new(-MathF.Cos(rotation), 0f, MathF.Sin(rotation));
 
         Vector3 velocity = Vector3.Zero;
         if (_hasPrevPosition && dt > 1e-4f)
@@ -416,7 +428,7 @@ public sealed unsafe class LiquidLab : IDisposable
             }
         }
 
-        state = new PlayerState { Position = position, Forward = forward, Right = right, Velocity = velocity, Height = height, BloodStacks = blood, WaterStacks = water };
+        state = new PlayerState { Position = position, Forward = forward, Velocity = velocity, Height = height, BloodStacks = blood, WaterStacks = water };
         TryPopulateSkeletonAnchors(obj, ref state);
         _framePlayerState = state;
         _hasFramePlayerState = true;
@@ -462,66 +474,90 @@ public sealed unsafe class LiquidLab : IDisposable
             int spawned = 0;
             if (_activeDripping)
             {
-                for (int a = 0; a < 5 && spawned < MaxSpawnPerFrame; a++)
+                if (_mouthAnchorOn && player.HasMouthAnchor)
                 {
-                    if (!_anchorOn[a]) { _anchorAcc[a] = 0f; continue; }
-                    _anchorAcc[a] = MathF.Min(_anchorAcc[a] + _anchorRate[a] * intensity * dt, 3f);
-                    while (_anchorAcc[a] >= 1f && spawned < MaxSpawnPerFrame)
+                    _mouthAccumulator = MathF.Min(_mouthAccumulator + _mouthAnchorRate * intensity * dt, 3f);
+                    while (_mouthAccumulator >= 1f && spawned < MaxSpawnPerFrame)
                     {
-                        if (!TrySpawn(a, kind, player)) break;
-                        _anchorAcc[a] -= 1f;
+                        if (!TrySpawnAtAnchor(0, player.MouthAnchor, kind, player)) break;
+                        _mouthAccumulator -= 1f;
+                        spawned++;
+                    }
+                }
+                else _mouthAccumulator = 0f;
+
+                for (int i = 0; i < _customBoneAnchors.Count; i++)
+                {
+                    if (spawned >= MaxSpawnPerFrame) break;
+                    BoneAnchor anchor = _customBoneAnchors[i];
+                    if (!anchor.Enabled || !anchor.HasWorldPosition)
+                    {
+                        anchor.Accumulator = 0f;
+                        continue;
+                    }
+
+                    anchor.Accumulator = MathF.Min(anchor.Accumulator + anchor.Rate * intensity * dt, 3f);
+                    while (anchor.Accumulator >= 1f && spawned < MaxSpawnPerFrame)
+                    {
+                        if (!TrySpawnAtAnchor(i + 1, anchor.WorldPosition, kind, player)) break;
+                        anchor.Accumulator -= 1f;
                         spawned++;
                     }
                 }
             }
             while (_pendingBurst > 0 && spawned < MaxSpawnPerFrame)
             {
-                int anchor = PickEnabledAnchor();
-                if (!TrySpawn(anchor, kind, player)) break;
+                int anchor = PickEnabledAnchor(player);
+                if (anchor < 0 || !TrySpawnEnabledAnchor(anchor, kind, player)) break;
                 _pendingBurst--;
                 spawned++;
             }
             if (_pendingBurst > 64) _pendingBurst = 64;
         }
 
+        UpdateStrands(dt, player, havePlayer);
         UpdateDrops();
         UpdatePools(dt, havePlayer ? player.Position : default, havePlayer);
 
-        int dropsAlive = 0, splashAlive = 0, poolsAlive = 0;
+        int dropsAlive = 0, splashAlive = 0, strandsAlive = 0, poolsAlive = 0;
         for (int i = 0; i < MaxDrops; i++) if (_drops[i].Alive) dropsAlive++;
         for (int i = 0; i < MaxSplash; i++) if (_splashes[i].Alive) splashAlive++;
+        for (int i = 0; i < MaxStrands; i++) if (_strands[i].Alive) strandsAlive++;
         for (int i = 0; i < MaxPools; i++) if (_pools[i].Alive) poolsAlive++;
         _dropsAlive = dropsAlive;
         _splashAlive = splashAlive;
+        _strandsAlive = strandsAlive;
         _poolsAlive = poolsAlive;
         _status = havePlayer ? (_activeDripping ? $"Dripping {kind} (intensity {intensity:F1})." : "Idle.") : "Local player unavailable.";
     }
 
-    private int PickEnabledAnchor()
+    // Anchor index 0 is the fixed lower-lip midpoint; 1..N address user-selected bones.
+    private int PickEnabledAnchor(in PlayerState player)
     {
-        int count = 0;
-        for (int i = 0; i < 5; i++) if (_anchorOn[i]) count++;
-        if (count == 0) return 1;
+        int count = _mouthAnchorOn && player.HasMouthAnchor ? 1 : 0;
+        for (int i = 0; i < _customBoneAnchors.Count; i++)
+            if (_customBoneAnchors[i].Enabled && _customBoneAnchors[i].HasWorldPosition) count++;
+        if (count == 0) return -1;
+
         int pick = (int)(Rand() * count);
-        for (int i = 0; i < 5; i++)
+        if (_mouthAnchorOn && player.HasMouthAnchor && pick-- == 0) return 0;
+        for (int i = 0; i < _customBoneAnchors.Count; i++)
         {
-            if (!_anchorOn[i]) continue;
-            if (pick-- == 0) return i;
+            var anchor = _customBoneAnchors[i];
+            if (!anchor.Enabled || !anchor.HasWorldPosition) continue;
+            if (pick-- == 0) return i + 1;
         }
-        return 1;
+        return -1;
     }
 
-    private Vector3 AnchorPosition(int anchor, in PlayerState player)
+    private bool TrySpawnEnabledAnchor(int anchorIndex, Kind kind, in PlayerState player)
     {
-        if ((player.SkeletonAnchorMask & (1 << anchor)) != 0)
-            return player.GetSkeletonAnchor(anchor);
-
-        // Retain the original body-relative estimate for any bone not exposed by the active model.
-        float scale = player.Height / 1.8f;
-        return player.Position
-            + player.Right * (AnchorRight[anchor] * scale)
-            + player.Forward * (AnchorForward[anchor] * scale)
-            + Vector3.UnitY * (AnchorUp[anchor] * player.Height);
+        if (anchorIndex == 0)
+            return player.HasMouthAnchor && TrySpawnAtAnchor(0, player.MouthAnchor, kind, player);
+        int customIndex = anchorIndex - 1;
+        if (customIndex < 0 || customIndex >= _customBoneAnchors.Count) return false;
+        BoneAnchor anchor = _customBoneAnchors[customIndex];
+        return anchor.Enabled && anchor.HasWorldPosition && TrySpawnAtAnchor(anchorIndex, anchor.WorldPosition, kind, player);
     }
 
     private void ResetAnchorBoneMap()
@@ -530,12 +566,23 @@ public sealed unsafe class LiquidLab : IDisposable
         _anchorSkeleton = 0;
         _anchorMapBuilt = false;
         _anchorMapRetryCounter = 0;
-        Array.Fill(_anchorPartialSkeleton, -1);
-        Array.Fill(_anchorBoneIndex, -1);
-        Array.Fill(_anchorBoneName, string.Empty);
-        Array.Fill(_anchorSecondaryPartialSkeleton, -1);
-        Array.Fill(_anchorSecondaryBoneIndex, -1);
-        Array.Fill(_anchorSecondaryBoneName, string.Empty);
+        _partialSkeletonCount = 0;
+        _availableBoneChoices.Clear();
+        _mouthPartialSkeleton = -1;
+        _mouthLeftBoneIndex = -1;
+        _mouthLeftBoneName = string.Empty;
+        _mouthRightPartialSkeleton = -1;
+        _mouthRightBoneIndex = -1;
+        _mouthRightBoneName = string.Empty;
+        _selectedBoneChoice = -1;
+        foreach (var anchor in _customBoneAnchors)
+        {
+            anchor.PartialIndex = -1;
+            anchor.BoneIndex = -1;
+            anchor.PoseSlot = -1;
+            anchor.HasWorldPosition = false;
+            anchor.TransformInfo = "Waiting for skeleton scan.";
+        }
         _mouthAnchorSource = "Waiting for live lower-lip bones.";
         _skeletonStatus = "Skeleton map reset; waiting for a live pose.";
     }
@@ -578,23 +625,38 @@ public sealed unsafe class LiquidLab : IDisposable
         bool sameSkeleton = _anchorMapBuilt && _anchorCharacterBase == characterAddress && _anchorSkeleton == skeletonAddress;
         if (sameSkeleton)
         {
-            bool complete = true;
-            for (int i = 0; i < 5; i++) complete &= _anchorBoneIndex[i] >= 0;
+            bool complete = _availableBoneChoices.Count > 0 && (_mouthLeftBoneIndex >= 0 || _mouthRightBoneIndex >= 0);
             if (complete || (++_anchorMapRetryCounter % 90) != 0) return;
         }
 
+        bool changedSkeleton = !sameSkeleton;
         _anchorCharacterBase = characterAddress;
         _anchorSkeleton = skeletonAddress;
         _anchorMapBuilt = true;
-        Array.Fill(_anchorPartialSkeleton, -1);
-        Array.Fill(_anchorBoneIndex, -1);
-        Array.Fill(_anchorBoneName, string.Empty);
-        Array.Fill(_anchorSecondaryPartialSkeleton, -1);
-        Array.Fill(_anchorSecondaryBoneIndex, -1);
-        Array.Fill(_anchorSecondaryBoneName, string.Empty);
-        _mouthAnchorSource = "Scanning partial skeletons for lower-lip bones.";
+        _anchorMapRetryCounter = 0;
+        _availableBoneChoices.Clear();
+        _selectedBoneChoice = -1;
+        _mouthPartialSkeleton = -1;
+        _mouthLeftBoneIndex = -1;
+        _mouthLeftBoneName = string.Empty;
+        _mouthRightPartialSkeleton = -1;
+        _mouthRightBoneIndex = -1;
+        _mouthRightBoneName = string.Empty;
+
+        if (changedSkeleton)
+        {
+            foreach (var anchor in _customBoneAnchors)
+            {
+                anchor.PartialIndex = -1;
+                anchor.BoneIndex = -1;
+                anchor.PoseSlot = -1;
+                anchor.HasWorldPosition = false;
+                anchor.TransformInfo = "Remapping bone on the current character.";
+            }
+        }
 
         int partialCount = Math.Min((int)skeleton->PartialSkeletonCount, 32);
+        _partialSkeletonCount = partialCount;
         if (skeleton->PartialSkeletons == null || partialCount == 0)
         {
             _skeletonStatus = "Skeleton exists, but has no loaded partial skeletons yet.";
@@ -606,15 +668,30 @@ public sealed unsafe class LiquidLab : IDisposable
         Array.Fill(poseSlots, -1);
         for (int partialIndex = 0; partialIndex < partialCount; partialIndex++)
         {
-            if (TryGetBestPose(skeleton, partialIndex, out _, out int slot))
+            if (!TryGetBestPose(skeleton, partialIndex, out HavokPose* pose, out int slot)
+                || pose == null || pose->Skeleton == null)
+                continue;
+
+            validPoses++;
+            poseSlots[partialIndex] = slot;
+            int boneCount = Math.Min(pose->Skeleton->Bones.Length, 2048);
+            for (int boneIndex = 0; boneIndex < boneCount; boneIndex++)
             {
-                validPoses++;
-                poseSlots[partialIndex] = slot;
+                string? boneName;
+                try { boneName = pose->Skeleton->Bones[boneIndex].Name.String; }
+                catch { continue; }
+                if (string.IsNullOrWhiteSpace(boneName)) continue;
+                _availableBoneChoices.Add(new BoneChoice
+                {
+                    PartialIndex = partialIndex,
+                    BoneIndex = boneIndex,
+                    PoseSlot = slot,
+                    Name = boneName,
+                });
             }
         }
 
-        // Prefer the exact lower-lip pair. The left/right pair must belong to the same
-        // partial so both positions are read from one coherent Havok pose.
+        // Keep the tested lower-lip pair as the permanent mouth anchor.
         bool mouthPairFound = false;
         foreach (var pair in MouthBonePairs)
         {
@@ -622,12 +699,12 @@ public sealed unsafe class LiquidLab : IDisposable
             if (!TryFindSkeletonBone(skeleton, partialCount, pair.Right, out int rightPartial, out int rightBone)) continue;
             if (leftPartial != rightPartial) continue;
 
-            _anchorPartialSkeleton[0] = leftPartial;
-            _anchorBoneIndex[0] = leftBone;
-            _anchorBoneName[0] = pair.Left;
-            _anchorSecondaryPartialSkeleton[0] = rightPartial;
-            _anchorSecondaryBoneIndex[0] = rightBone;
-            _anchorSecondaryBoneName[0] = pair.Right;
+            _mouthPartialSkeleton = leftPartial;
+            _mouthLeftBoneIndex = leftBone;
+            _mouthLeftBoneName = pair.Left;
+            _mouthRightPartialSkeleton = rightPartial;
+            _mouthRightBoneIndex = rightBone;
+            _mouthRightBoneName = pair.Right;
             mouthPairFound = true;
             break;
         }
@@ -637,68 +714,64 @@ public sealed unsafe class LiquidLab : IDisposable
             foreach (string candidate in MouthSingleBoneCandidates)
             {
                 if (!TryFindSkeletonBone(skeleton, partialCount, candidate, out int partialIndex, out int boneIndex)) continue;
-                _anchorPartialSkeleton[0] = partialIndex;
-                _anchorBoneIndex[0] = boneIndex;
-                _anchorBoneName[0] = candidate;
+                _mouthPartialSkeleton = partialIndex;
+                _mouthLeftBoneIndex = boneIndex;
+                _mouthLeftBoneName = candidate;
                 break;
             }
         }
 
-        for (int anchor = 1; anchor < 5; anchor++)
+        // Re-resolve user-added bones by their exact name, preferring the previous partial.
+        foreach (var anchor in _customBoneAnchors)
+            ResolveCustomBoneAnchor(anchor, preferExistingPartial: !changedSkeleton);
+
+        int customResolved = 0;
+        foreach (var anchor in _customBoneAnchors)
+            if (anchor.PartialIndex >= 0 && anchor.BoneIndex >= 0) customResolved++;
+
+        if (_mouthLeftBoneIndex >= 0)
         {
-            string[] candidates = AnchorBoneCandidates[anchor];
-            foreach (string candidate in candidates)
+            int mouthSlot = poseSlots[_mouthPartialSkeleton];
+            _mouthAnchorSource = _mouthRightBoneIndex >= 0
+                ? $"LivePose lower-lip pair: {_mouthLeftBoneName} + {_mouthRightBoneName} (P{_mouthPartialSkeleton}, slot {mouthSlot}); midpoint."
+                : $"LivePose lower-lip bone: {_mouthLeftBoneName} (P{_mouthPartialSkeleton}, slot {mouthSlot}).";
+        }
+        else _mouthAnchorSource = "No lower-lip bone found; using the body-relative safety fallback.";
+
+        _skeletonStatus = $"LivePose bone map: {validPoses}/{partialCount} partials have poses; {_availableBoneChoices.Count} selectable bones; mouth {(_mouthLeftBoneIndex >= 0 ? "mapped" : "fallback")}; custom {customResolved}/{_customBoneAnchors.Count} mapped.";
+    }
+
+    private void ResolveCustomBoneAnchor(BoneAnchor anchor, bool preferExistingPartial)
+    {
+        int preferredPartial = anchor.PartialIndex;
+        anchor.PartialIndex = -1;
+        anchor.BoneIndex = -1;
+        anchor.PoseSlot = -1;
+        anchor.HasWorldPosition = false;
+        if (string.IsNullOrWhiteSpace(anchor.BoneName)) return;
+
+        BoneChoice? fallback = null;
+        foreach (var choice in _availableBoneChoices)
+        {
+            if (!string.Equals(choice.Name, anchor.BoneName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (preferExistingPartial && choice.PartialIndex == preferredPartial)
             {
-                if (!TryFindSkeletonBone(skeleton, partialCount, candidate, out int partialIndex, out int boneIndex)) continue;
-                _anchorPartialSkeleton[anchor] = partialIndex;
-                _anchorBoneIndex[anchor] = boneIndex;
-                _anchorBoneName[anchor] = candidate;
+                fallback = choice;
                 break;
             }
+            fallback ??= choice;
         }
 
-        if (_anchorBoneIndex[0] >= 0)
+        if (fallback == null)
         {
-            _mouthAnchorSource = _anchorSecondaryBoneIndex[0] >= 0
-                ? $"LivePose-compatible lower-lip pair: {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]} (P{_anchorPartialSkeleton[0]}, pose slot {poseSlots[_anchorPartialSkeleton[0]]}); midpoint used."
-                : $"LivePose-compatible lower-lip bone: {_anchorBoneName[0]} (P{_anchorPartialSkeleton[0]}, pose slot {poseSlots[_anchorPartialSkeleton[0]]}).";
-        }
-        else
-        {
-            _mouthAnchorSource = "No usable lower-lip bone found; using torso fallback.";
+            anchor.TransformInfo = "Bone not found on the current character.";
+            return;
         }
 
-        int resolved = 0;
-        var details = new StringBuilder(320);
-        details.Append("Mouth=");
-        if (_anchorBoneIndex[0] >= 0)
-        {
-            resolved++;
-            details.Append(_anchorBoneName[0]).Append(" (P").Append(_anchorPartialSkeleton[0])
-                .Append("/B").Append(_anchorBoneIndex[0]).Append(", slot ")
-                .Append(poseSlots[_anchorPartialSkeleton[0]]).Append(')');
-            if (_anchorSecondaryBoneIndex[0] >= 0)
-                details.Append(" + ").Append(_anchorSecondaryBoneName[0]).Append(" (P")
-                    .Append(_anchorSecondaryPartialSkeleton[0]).Append("/B").Append(_anchorSecondaryBoneIndex[0]).Append(')');
-            details.Append("; ");
-        }
-        else details.Append("torso fallback; ");
-
-        for (int anchor = 1; anchor < 5; anchor++)
-        {
-            if (_anchorBoneIndex[anchor] < 0)
-            {
-                details.Append(AnchorNames[anchor]).Append("=height estimate; ");
-                continue;
-            }
-            resolved++;
-            details.Append(AnchorNames[anchor]).Append('=').Append(_anchorBoneName[anchor])
-                .Append(" (P").Append(_anchorPartialSkeleton[anchor]).Append("/B")
-                .Append(_anchorBoneIndex[anchor]).Append(", slot ")
-                .Append(poseSlots[_anchorPartialSkeleton[anchor]]).Append("); ");
-        }
-
-        _skeletonStatus = $"LivePose-style anchors: {resolved}/5 mapped across {partialCount} partial skeletons ({validPoses} have an available pose in slots 0–3). {details}";
+        anchor.PartialIndex = fallback.PartialIndex;
+        anchor.BoneIndex = fallback.BoneIndex;
+        anchor.PoseSlot = fallback.PoseSlot;
+        anchor.TransformInfo = $"P{fallback.PartialIndex}/B{fallback.BoneIndex}, pose slot {fallback.PoseSlot}";
     }
 
     private static bool TryFindSkeletonBone(Skeleton* skeleton, int partialCount, string candidate, out int partialIndex, out int boneIndex)
@@ -1039,11 +1112,38 @@ public sealed unsafe class LiquidLab : IDisposable
         return IsFinite(screenPosition);
     }
 
+    private void AddSelectedBoneAnchor()
+    {
+        if (_selectedBoneChoice < 0 || _selectedBoneChoice >= _availableBoneChoices.Count) return;
+        BoneChoice choice = _availableBoneChoices[_selectedBoneChoice];
+        foreach (var existing in _customBoneAnchors)
+        {
+            if (existing.PartialIndex == choice.PartialIndex && existing.BoneIndex == choice.BoneIndex)
+            {
+                _copyStatus = $"{choice.Name} is already an anchor.";
+                return;
+            }
+        }
+
+        _customBoneAnchors.Add(new BoneAnchor
+        {
+            PartialIndex = choice.PartialIndex,
+            BoneIndex = choice.BoneIndex,
+            PoseSlot = choice.PoseSlot,
+            BoneName = choice.Name,
+            Enabled = true,
+            Rate = 1f,
+            TransformInfo = $"P{choice.PartialIndex}/B{choice.BoneIndex}, pose slot {choice.PoseSlot}",
+        });
+        _copyStatus = $"Added {choice.Name} from P{choice.PartialIndex}/B{choice.BoneIndex}.";
+    }
+
     private void TryPopulateSkeletonAnchors(GameObject* obj, ref PlayerState state)
     {
+        foreach (var anchor in _customBoneAnchors) anchor.HasWorldPosition = false;
         if (obj == null || obj->DrawObject == null)
         {
-            _skeletonStatus = "Local character draw object is unavailable; using approximate anchors.";
+            _skeletonStatus = "Local character draw object is unavailable; custom bone anchors are temporarily unavailable.";
             return;
         }
 
@@ -1052,26 +1152,20 @@ public sealed unsafe class LiquidLab : IDisposable
         Skeleton* skeleton = characterBase->Skeleton;
         if (skeleton == null || (nint)skeleton != _anchorSkeleton) return;
 
-        // All P0 anchors use the first available LivePose pose and its cached
-        // DontPropagate LastTransform path. Connected partials use the exact same
-        // parent mapping and root replacement semantics as LivePose.
-        for (int anchor = 1; anchor < 5; anchor++)
+        // User-selected anchors and the permanent mouth pair use the same proven LivePose
+        // model-space, partial-root bridge, DrawObject world transform and SceneCamera path.
+        foreach (var anchor in _customBoneAnchors)
         {
-            int partialIndex = _anchorPartialSkeleton[anchor];
-            int boneIndex = _anchorBoneIndex[anchor];
-            if (partialIndex < 0 || boneIndex < 0) continue;
-            if (!TryGetLivePoseBoneWorldPosition(characterBase, skeleton, partialIndex, boneIndex,
-                out Vector3 worldPosition, out _, out _))
-                continue;
-
-            switch (anchor)
+            if (anchor.PartialIndex < 0 || anchor.BoneIndex < 0) continue;
+            if (TryGetLivePoseBoneWorldPosition(characterBase, skeleton, anchor.PartialIndex, anchor.BoneIndex,
+                out Vector3 worldPosition, out int poseSlot, out string transformInfo))
             {
-                case 1: state.ChestAnchor = worldPosition; break;
-                case 2: state.LeftHandAnchor = worldPosition; break;
-                case 3: state.RightHandAnchor = worldPosition; break;
-                case 4: state.HemAnchor = worldPosition; break;
+                anchor.WorldPosition = worldPosition;
+                anchor.PoseSlot = poseSlot;
+                anchor.TransformInfo = transformInfo;
+                anchor.HasWorldPosition = true;
             }
-            state.SkeletonAnchorMask |= 1 << anchor;
+            else anchor.TransformInfo = "LivePose transform unavailable for selected bone.";
         }
 
         Vector3 mouthWorld = default;
@@ -1083,12 +1177,12 @@ public sealed unsafe class LiquidLab : IDisposable
         string leftHierarchy = "unavailable";
         string rightHierarchy = "unavailable";
 
-        bool hasLeftLip = _anchorPartialSkeleton[0] >= 0 && _anchorBoneIndex[0] >= 0
+        bool hasLeftLip = _mouthPartialSkeleton >= 0 && _mouthLeftBoneIndex >= 0
             && TryGetLivePoseBoneWorldPosition(characterBase, skeleton,
-                _anchorPartialSkeleton[0], _anchorBoneIndex[0], out leftLipWorld, out leftPoseSlot, out leftHierarchy);
-        bool hasRightLip = _anchorSecondaryPartialSkeleton[0] >= 0 && _anchorSecondaryBoneIndex[0] >= 0
+                _mouthPartialSkeleton, _mouthLeftBoneIndex, out leftLipWorld, out leftPoseSlot, out leftHierarchy);
+        bool hasRightLip = _mouthRightPartialSkeleton >= 0 && _mouthRightBoneIndex >= 0
             && TryGetLivePoseBoneWorldPosition(characterBase, skeleton,
-                _anchorSecondaryPartialSkeleton[0], _anchorSecondaryBoneIndex[0], out rightLipWorld, out rightPoseSlot, out rightHierarchy);
+                _mouthRightPartialSkeleton, _mouthRightBoneIndex, out rightLipWorld, out rightPoseSlot, out rightHierarchy);
 
         if (hasLeftLip && hasRightLip)
         {
@@ -1098,80 +1192,134 @@ public sealed unsafe class LiquidLab : IDisposable
             mouthWorld = (leftLipWorld + rightLipWorld) * 0.5f;
             mouthFound = IsFinite(mouthWorld);
             if (mouthFound)
-                _mouthAnchorSource = $"LivePose lower-lip midpoint: {_anchorBoneName[0]} + {_anchorSecondaryBoneName[0]}; {leftHierarchy}; {rightHierarchy}.";
+                _mouthAnchorSource = $"LivePose lower-lip midpoint: {_mouthLeftBoneName} + {_mouthRightBoneName}; {leftHierarchy}; {rightHierarchy}.";
         }
         else if (hasLeftLip || hasRightLip)
         {
             mouthWorld = hasLeftLip ? leftLipWorld : rightLipWorld;
             mouthFound = IsFinite(mouthWorld);
             if (mouthFound)
-                _mouthAnchorSource = $"LivePose single lip bone: {(hasLeftLip ? _anchorBoneName[0] : _anchorSecondaryBoneName[0])}; {(hasLeftLip ? leftHierarchy : rightHierarchy)}.";
+                _mouthAnchorSource = $"LivePose single lip bone: {(hasLeftLip ? _mouthLeftBoneName : _mouthRightBoneName)}; {(hasLeftLip ? leftHierarchy : rightHierarchy)}.";
         }
 
-        // Safe fallback only when the exact live lip pose cannot be resolved.
         if (!mouthFound)
         {
-            bool hasChest = (state.SkeletonAnchorMask & (1 << 1)) != 0;
-            bool hasHem = (state.SkeletonAnchorMask & (1 << 4)) != 0;
-            float forwardOffset = 0.06f * (state.Height / 1.8f);
-
-            if (hasChest && hasHem)
-            {
-                Vector3 torsoAxis = state.ChestAnchor - state.HemAnchor;
-                float torsoLength = torsoAxis.Length();
-                if (float.IsFinite(torsoLength) && torsoLength >= 0.20f && torsoLength <= 2.5f
-                    && torsoAxis.Y >= torsoLength * 0.35f)
-                {
-                    Vector3 upAlongTorso = torsoAxis / torsoLength;
-                    float rise = Math.Clamp(torsoLength * 0.58f, state.Height * 0.16f, state.Height * 0.30f);
-                    mouthWorld = state.ChestAnchor + upAlongTorso * rise + state.Forward * forwardOffset;
-                    mouthFound = IsFinite(mouthWorld);
-                    if (mouthFound)
-                        _mouthAnchorSource = $"Torso fallback: {rise:F2} yalms above live chest; live lip pose unavailable.";
-                }
-            }
-
-            if (!mouthFound && hasChest)
-            {
-                mouthWorld = state.ChestAnchor + Vector3.UnitY * (state.Height * 0.23f) + state.Forward * forwardOffset;
-                mouthFound = IsFinite(mouthWorld);
-                if (mouthFound) _mouthAnchorSource = "Chest fallback; live lip pose unavailable.";
-            }
-            else if (!mouthFound && hasHem)
-            {
-                mouthWorld = state.HemAnchor + Vector3.UnitY * (state.Height * 0.56f) + state.Forward * forwardOffset;
-                mouthFound = IsFinite(mouthWorld);
-                if (mouthFound) _mouthAnchorSource = "Hem fallback; live lip pose unavailable.";
-            }
+            // Last-resort estimate only. No other fixed body anchors are tracked anymore.
+            float scale = state.Height / 1.8f;
+            mouthWorld = state.Position + state.Forward * (0.06f * scale)
+                + Vector3.UnitY * (0.90f * state.Height);
+            mouthFound = IsFinite(mouthWorld);
+            if (mouthFound) _mouthAnchorSource = "Body-root height fallback; live lower-lip pose unavailable.";
         }
 
         if (mouthFound)
         {
             state.MouthAnchor = mouthWorld;
-            state.SkeletonAnchorMask |= 1 << 0;
+            state.HasMouthAnchor = true;
         }
     }
 
-    private bool TrySpawn(int anchor, Kind kind, in PlayerState player)
+    private bool TrySpawnAtAnchor(int anchorId, Vector3 start, Kind kind, in PlayerState player)
+    {
+        if (kind == Kind.Drool || kind == Kind.Slime)
+            return TrySpawnStrand(anchorId, start, player, kind);
+        return TrySpawnAt(start, kind, player);
+    }
+
+    private bool TrySpawnStrand(int anchorId, Vector3 start, in PlayerState player, Kind kind)
+    {
+        for (int i = 0; i < MaxStrands; i++)
+        {
+            LiquidStrand strand = _strands[i];
+            if (strand.Alive) continue;
+
+            Vector3 inherited = player.Velocity * 0.10f
+                + new Vector3(RandSigned() * 0.025f, 0f, RandSigned() * 0.025f);
+            float maxLength = kind == Kind.Slime ? _strandLength * 1.35f : _strandLength;
+            float life = kind == Kind.Slime ? _strandLife * 1.35f : _strandLife;
+            float radius = _dropRadius * (kind == Kind.Slime ? 0.42f : 0.28f);
+            LiquidStrandSolver.Initialize(strand, anchorId, (int)kind, start, inherited, radius, maxLength, life);
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryGetStrandAnchor(int anchorId, in PlayerState player, bool havePlayer, out Vector3 anchor)
+    {
+        anchor = Vector3.Zero;
+        if (!havePlayer) return false;
+        if (anchorId == 0)
+        {
+            anchor = player.MouthAnchor;
+            return player.HasMouthAnchor;
+        }
+
+        int customIndex = anchorId - 1;
+        if (customIndex < 0 || customIndex >= _customBoneAnchors.Count) return false;
+        BoneAnchor item = _customBoneAnchors[customIndex];
+        anchor = item.WorldPosition;
+        return item.Enabled && item.HasWorldPosition;
+    }
+
+    private void UpdateStrands(float dt, in PlayerState player, bool havePlayer)
+    {
+        for (int i = 0; i < MaxStrands; i++)
+        {
+            LiquidStrand strand = _strands[i];
+            if (!strand.Alive) continue;
+
+            if (TryGetStrandAnchor(strand.AnchorId, player, havePlayer, out Vector3 liveAnchor))
+                strand.LastAnchor = liveAnchor;
+
+            float gravity = strand.Material == (int)Kind.Slime ? 3.6f : 4.8f;
+            float damping = strand.Material == (int)Kind.Slime
+                ? 2.0f + _strandDamping * 3.0f
+                : 2.2f + _strandDamping * 3.5f;
+            LiquidStrandSolver.Step(strand, dt, strand.LastAnchor, gravity, damping);
+
+            if (strand.Age < strand.Life) continue;
+
+            Vector3 release = strand.Current[LiquidStrand.NodeCount - 1];
+            Vector3 releaseVelocity = strand.TipVelocity + (havePlayer ? player.Velocity * 0.10f : Vector3.Zero);
+            float releaseSpeed = releaseVelocity.Length();
+            if (releaseSpeed > 2.5f) releaseVelocity *= 2.5f / releaseSpeed;
+            Kind kind = (Kind)strand.Material;
+            if (havePlayer && TrySpawnAt(release, kind, player, releaseVelocity))
+                strand.Alive = false;
+            else if (strand.Age > strand.Life + 0.35f)
+                strand.Alive = false;
+        }
+    }
+
+    private bool TrySpawnAt(Vector3 start, Kind kind, in PlayerState player, Vector3? velocityOverride = null)
     {
         if (_raysThisFrame + 2 > MaxRaysPerFrame) return false;
         int slot = -1;
         for (int i = 0; i < MaxDrops; i++) if (!_drops[i].Alive) { slot = i; break; }
         if (slot < 0) return false;
 
-        Vector3 start = AnchorPosition(anchor, player);
-        Vector3 velocity = player.Velocity * _inheritVelocity + new Vector3(RandSigned() * _jitter, -Rand() * 0.4f, RandSigned() * _jitter);
+        Vector3 velocity;
+        if (velocityOverride.HasValue)
+            velocity = velocityOverride.Value;
+        else
+        {
+            float inherit = kind == Kind.Drool ? 0.25f : _inheritVelocity;
+            float spread = kind == Kind.Water ? _jitter * 0.55f : _jitter;
+            float down = kind == Kind.Water ? -0.025f - Rand() * 0.075f : -Rand() * 0.4f;
+            velocity = player.Velocity * inherit
+                + new Vector3(RandSigned() * spread, down, RandSigned() * spread);
+        }
 
-        // landing prediction: ray 1 under the start gives a plane; the path is intersected with it analytically,
-        // ray 2 samples the ground under that predicted landing, and the path is intersected with that plane (exact on planar slopes)
+        // Two collision samples establish a local landing plane. Drag-aware plane intersection
+        // keeps the visual trajectory and deposition point on the same path for water and saliva.
         _raysThisFrame++;
         _raysTotal++;
         if (!CollisionProbe.TrySampleGroundPoint(start, 0.15f, 12f, 1, out Vector3 hit0, out Vector3 normal0)) return false;
         if (normal0.Y < 0.5f) normal0 = Vector3.UnitY;
         normal0 = Vector3.Normalize(normal0);
-        float t1 = PlaneTime(start, velocity, hit0, normal0);
+        float t1 = PlaneTimeForKind(start, velocity, hit0, normal0, kind);
         if (t1 < 0f) t1 = FallTime(start.Y, velocity.Y, hit0.Y);
-        Vector3 column = new(start.X + velocity.X * t1, start.Y + velocity.Y * t1 - 0.5f * Gravity * t1 * t1, start.Z + velocity.Z * t1);
+        Vector3 column = DropPosition(start, velocity, t1, kind);
         Vector3 hit = hit0, normal = normal0;
         _raysThisFrame++;
         _raysTotal++;
@@ -1181,12 +1329,14 @@ public sealed unsafe class LiquidLab : IDisposable
             hit = hit1;
             normal = Vector3.Normalize(normal1);
         }
-        float duration = PlaneTime(start, velocity, hit, normal);
+        float duration = PlaneTimeForKind(start, velocity, hit, normal, kind);
         if (duration < 0f) duration = FallTime(start.Y, velocity.Y, hit.Y);
         if (!float.IsFinite(duration) || duration > 3f) return false;
-        float landX = start.X + velocity.X * duration, landZ = start.Z + velocity.Z * duration;
+        Vector3 predicted = DropPosition(start, velocity, duration, kind);
+        float landX = predicted.X, landZ = predicted.Z;
         Vector3 landPoint = new(landX, PlaneHeight(hit, normal, landX, landZ), landZ);
 
+        float radius = _dropRadius * (kind == Kind.Drool ? 1.18f : 0.8f + 0.4f * Rand());
         _drops[slot] = new Drop
         {
             Alive = true,
@@ -1195,14 +1345,65 @@ public sealed unsafe class LiquidLab : IDisposable
             V0 = velocity,
             T0 = _clock,
             Duration = duration,
-            Radius = _dropRadius * (0.8f + 0.4f * Rand()),
+            Radius = radius,
             Volume = 0f,
             LandPoint = landPoint,
             LandNormal = normal,
         };
-        float r = _drops[slot].Radius;
-        _drops[slot].Volume = 4f / 3f * MathF.PI * r * r * r;
+        _drops[slot].Volume = 4f / 3f * MathF.PI * radius * radius * radius;
         return true;
+    }
+
+    private static float AirDrag(Kind kind) => kind switch
+    {
+        Kind.Water => 0.08f,
+        Kind.Drool => 0.90f,
+        Kind.Blood => 0.18f,
+        _ => 0.55f,
+    };
+
+    private static Vector3 DropPosition(in Vector3 p0, in Vector3 v0, float t, Kind kind)
+    {
+        float drag = AirDrag(kind);
+        if (drag < 0.001f) return BallisticPosition(p0, v0, t);
+        float e = MathF.Exp(-drag * t);
+        float horizontal = (1f - e) / drag;
+        float y = (v0.Y + Gravity / drag) * horizontal - Gravity * t / drag;
+        return new Vector3(p0.X + v0.X * horizontal, p0.Y + y, p0.Z + v0.Z * horizontal);
+    }
+
+    private static Vector3 DropVelocity(in Vector3 v0, float t, Kind kind)
+    {
+        float drag = AirDrag(kind);
+        if (drag < 0.001f) return new Vector3(v0.X, v0.Y - Gravity * t, v0.Z);
+        float e = MathF.Exp(-drag * t);
+        return new Vector3(v0.X * e, (v0.Y + Gravity / drag) * e - Gravity / drag, v0.Z * e);
+    }
+
+    private static float DropPlaneDistance(Vector3 start, Vector3 velocity, Vector3 hit, Vector3 normal, float time, Kind kind) =>
+        Vector3.Dot(normal, DropPosition(start, velocity, time, kind) - hit);
+
+    private static float PlaneTimeForKind(Vector3 start, Vector3 velocity, Vector3 hit, Vector3 normal, Kind kind)
+    {
+        float previousTime = 0f;
+        if (DropPlaneDistance(start, velocity, hit, normal, 0f, kind) <= 0f) return 0f;
+        const float step = 0.04f;
+        for (int i = 1; i <= 75; i++)
+        {
+            float time = i * step;
+            if (DropPlaneDistance(start, velocity, hit, normal, time, kind) <= 0f)
+            {
+                float lo = previousTime, hi = time;
+                for (int j = 0; j < 12; j++)
+                {
+                    float mid = (lo + hi) * 0.5f;
+                    if (DropPlaneDistance(start, velocity, hit, normal, mid, kind) > 0f) lo = mid; else hi = mid;
+                }
+                return (lo + hi) * 0.5f;
+            }
+            previousTime = time;
+        }
+        return -1f;
     }
 
     private void UpdateDrops()
@@ -1222,22 +1423,26 @@ public sealed unsafe class LiquidLab : IDisposable
 
     private void SpawnSplash(in Drop drop)
     {
-        int count = drop.Kind switch { Kind.Water => 4, Kind.Blood => 3, _ => 1 };
+        // Water gets a spreading impact ring plus a small crown of satellite droplets.
+        int count = drop.Kind switch { Kind.Water => 6, Kind.Blood => 3, Kind.Drool => 1, _ => 1 };
         for (int n = 0; n < count; n++)
         {
             int slot = -1;
             for (int i = 0; i < MaxSplash; i++) if (!_splashes[i].Alive) { slot = i; break; }
             if (slot < 0) return;
-            float speed = 0.4f + Rand() * 0.8f;
+            bool waterRipple = drop.Kind == Kind.Water && n == 0;
+            float speed = drop.Kind == Kind.Drool ? 0.20f + Rand() * 0.25f : 0.4f + Rand() * 0.8f;
             _splashes[slot] = new Splash
             {
                 Alive = true,
+                Ripple = waterRipple,
                 Kind = drop.Kind,
                 P0 = drop.LandPoint + drop.LandNormal * 0.01f,
-                V0 = new Vector3(RandSigned() * speed, 0.8f + Rand() * 0.8f, RandSigned() * speed),
+                Normal = drop.LandNormal,
+                V0 = waterRipple ? Vector3.Zero : new Vector3(RandSigned() * speed, (drop.Kind == Kind.Drool ? 0.25f : 0.8f) + Rand() * speed, RandSigned() * speed),
                 T0 = _clock,
-                Life = 0.35f,
-                Radius = drop.Radius * 0.4f,
+                Life = waterRipple ? 0.48f : (drop.Kind == Kind.Drool ? 0.22f : 0.35f),
+                Radius = drop.Radius * (waterRipple ? 1.1f : (drop.Kind == Kind.Drool ? 0.28f : 0.4f)),
             };
         }
     }
@@ -1291,9 +1496,18 @@ public sealed unsafe class LiquidLab : IDisposable
         return r;
     }
 
-    private static float Viscosity(Kind kind) => kind switch { Kind.Water => 0.16f, Kind.Blood => 0.09f, _ => 0.04f };
-    private static float MinThickness(Kind kind) => kind switch { Kind.Water => 0.0010f, Kind.Blood => 0.0018f, _ => 0.0030f };
-    private static float Evaporation(Kind kind) => kind switch { Kind.Water => 0.00008f, Kind.Blood => 0.00002f, _ => 0.00001f };
+    private static float Viscosity(Kind kind) => kind switch
+    {
+        Kind.Water => 0.16f, Kind.Blood => 0.09f, Kind.Drool => 0.055f, _ => 0.04f,
+    };
+    private static float MinThickness(Kind kind) => kind switch
+    {
+        Kind.Water => 0.0010f, Kind.Blood => 0.0018f, Kind.Drool => 0.0015f, _ => 0.0030f,
+    };
+    private static float Evaporation(Kind kind) => kind switch
+    {
+        Kind.Water => 0.00008f, Kind.Blood => 0.00002f, Kind.Drool => 0.000035f, _ => 0.00001f,
+    };
 
     private void BuildBasis(Pool pool, Vector3 normal)
     {
@@ -1435,8 +1649,11 @@ public sealed unsafe class LiquidLab : IDisposable
                 if (p.Fade <= 0f) { FreePool(p); continue; }
             }
 
-            if (p.Kind == Kind.Blood || p.Kind == Kind.Slime)
-                p.Wet = MathF.Max(0f, p.Wet - dt / MathF.Max(1f, _crustSeconds * (p.Kind == Kind.Slime ? 2f : 1f)));
+            if (p.Kind == Kind.Blood || p.Kind == Kind.Slime || p.Kind == Kind.Drool)
+            {
+                float crustScale = p.Kind == Kind.Slime ? 2f : (p.Kind == Kind.Drool ? 1.6f : 1f);
+                p.Wet = MathF.Max(0f, p.Wet - dt / MathF.Max(1f, _crustSeconds * crustScale));
+            }
 
             p.StepAccumulator += dt;
             int steps = 0;
@@ -1772,6 +1989,11 @@ public sealed unsafe class LiquidLab : IDisposable
                         a = (0.20f + 0.25f * thick) * visible;
                         gloss = 1f;
                         break;
+                    case Kind.Drool:
+                        r = 0.56f + 0.12f * thick; g = 0.72f + 0.14f * thick; b = 0.82f + 0.12f * thick;
+                        a = (0.30f + 0.34f * thick) * visible;
+                        gloss = 1.25f + 0.35f * wet;
+                        break;
                     default:
                     {
                         r = 0.40f + (0.25f - 0.40f) * thick; g = 0.80f + (0.55f - 0.80f) * thick; b = 0.18f + (0.10f - 0.18f) * thick;
@@ -1874,9 +2096,10 @@ public sealed unsafe class LiquidLab : IDisposable
     {
         switch (kind)
         {
-            case Kind.Blood: r = 0.55f; g = 0.03f; b = 0.04f; a = 0.95f; break;
-            case Kind.Water: r = 0.70f; g = 0.85f; b = 1.00f; a = 0.75f; break;
-            default: r = 0.55f; g = 0.85f; b = 0.25f; a = 0.90f; break;
+            case Kind.Blood: r = 0.48f; g = 0.018f; b = 0.028f; a = 0.94f; break;
+            case Kind.Water: r = 0.48f; g = 0.78f; b = 0.94f; a = 0.62f; break;
+            case Kind.Drool: r = 0.70f; g = 0.83f; b = 0.90f; a = 0.78f; break;
+            default: r = 0.48f; g = 0.82f; b = 0.20f; a = 0.90f; break;
         }
     }
 
@@ -1921,62 +2144,242 @@ public sealed unsafe class LiquidLab : IDisposable
         renderer.AddTriangle(a1, depthA, color, b1, depthB, color, b0, depthB, color);
     }
 
+    private void DrawStrands(ImDrawListPtr dl, in Matrix4x4 vp, Vector2 viewportPos, Vector2 viewportSize,
+        LiquidLabDepthRenderer? depthRenderer)
+    {
+        for (int strandIndex = 0; strandIndex < MaxStrands; strandIndex++)
+        {
+            LiquidStrand strand = _strands[strandIndex];
+            if (!strand.Alive) continue;
+            Kind kind = (Kind)strand.Material;
+            float fade = 1f - Saturate((strand.Age / MathF.Max(0.01f, strand.Life)) * 0.82f);
+            if (fade <= 0.02f) continue;
+            KindColor(kind, out float r, out float g, out float b, out float a);
+
+            bool havePrevious = false;
+            Vector2 previousScreen = default;
+            float previousDepth = 0f, previousWidth = 1f;
+            for (int node = 0; node < LiquidStrand.NodeCount; node++)
+            {
+                Vector3 world = strand.Current[node];
+                Vector2 screen;
+                float deviceDepth = 0f;
+                bool projected = depthRenderer != null
+                    ? TryProjectDepthPoint(world, vp, viewportPos, viewportSize, out screen, out deviceDepth)
+                    : CollisionProbe.TryProjectWorldPoint(world, vp, viewportPos, viewportSize, out screen);
+                if (!projected) { havePrevious = false; continue; }
+
+                float along = node / (float)(LiquidStrand.NodeCount - 1);
+                float nodeRadius = strand.Radius * (1f - 0.42f * along);
+                float width = MathF.Max(1.0f, PixelRadius(world, nodeRadius, vp, viewportPos, viewportSize, screen) * 1.05f);
+                if (havePrevious)
+                {
+                    float alpha = a * fade * (1f - 0.18f * along);
+                    uint body = Pack(r * 0.76f, g * 0.86f, b, alpha * 0.68f);
+                    uint core = Pack(r * 0.94f + 0.05f, g * 0.98f, b, alpha * 0.86f);
+                    uint highlight = Pack(0.96f, 0.99f, 1f, alpha * 0.56f);
+                    if (depthRenderer != null)
+                    {
+                        AddDepthLine(depthRenderer, previousScreen - viewportPos, previousDepth,
+                            screen - viewportPos, deviceDepth, width * 1.9f, body);
+                        AddDepthLine(depthRenderer, previousScreen - viewportPos, previousDepth,
+                            screen - viewportPos, deviceDepth, MathF.Max(1f, width * 0.70f), core);
+                        AddDepthLine(depthRenderer, previousScreen - viewportPos + new Vector2(-0.55f, -0.45f), previousDepth,
+                            screen - viewportPos + new Vector2(-0.55f, -0.45f), deviceDepth, MathF.Max(0.65f, width * 0.20f), highlight);
+                    }
+                    else
+                    {
+                        dl.AddLine(previousScreen, screen, body, width * 1.9f);
+                        dl.AddLine(previousScreen, screen, core, MathF.Max(1f, width * 0.70f));
+                        dl.AddLine(previousScreen + new Vector2(-0.55f, -0.45f), screen + new Vector2(-0.55f, -0.45f), highlight, MathF.Max(0.65f, width * 0.20f));
+                    }
+                }
+                previousScreen = screen;
+                previousDepth = deviceDepth;
+                previousWidth = width;
+                havePrevious = true;
+            }
+
+            Vector3 tip = strand.Current[LiquidStrand.NodeCount - 1];
+            Vector2 tipScreen;
+            float tipDepth = 0f;
+            bool tipProjected = depthRenderer != null
+                ? TryProjectDepthPoint(tip, vp, viewportPos, viewportSize, out tipScreen, out tipDepth)
+                : CollisionProbe.TryProjectWorldPoint(tip, vp, viewportPos, viewportSize, out tipScreen);
+            if (tipProjected)
+            {
+                float bead = MathF.Max(1.3f, previousWidth * 0.88f);
+                if (depthRenderer != null)
+                {
+                    AddDepthCircle(depthRenderer, tipScreen - viewportPos, tipDepth, bead, Pack(r, g, b, a * fade));
+                    AddDepthCircle(depthRenderer, tipScreen - viewportPos + new Vector2(-bead * 0.27f, -bead * 0.30f), tipDepth,
+                        MathF.Max(0.7f, bead * 0.27f), Pack(1f, 1f, 1f, 0.72f * fade));
+                }
+                else
+                {
+                    dl.AddCircleFilled(tipScreen, bead, Pack(r, g, b, a * fade), 10);
+                    dl.AddCircleFilled(tipScreen + new Vector2(-bead * 0.27f, -bead * 0.30f), MathF.Max(0.7f, bead * 0.27f), Pack(1f, 1f, 1f, 0.72f * fade), 8);
+                }
+            }
+        }
+    }
+
+    private void DrawWaterRipple(ImDrawListPtr dl, in Splash splash, float age, in Matrix4x4 vp,
+        Vector2 viewportPos, Vector2 viewportSize, LiquidLabDepthRenderer? depthRenderer)
+    {
+        float progress = Saturate(age / MathF.Max(0.01f, splash.Life));
+        float fade = (1f - progress) * (1f - progress);
+        if (fade <= 0.01f) return;
+
+        Vector3 normal = splash.Normal.LengthSquared() > 1e-6f ? Vector3.Normalize(splash.Normal) : Vector3.UnitY;
+        Vector3 axisX = Vector3.Cross(normal, MathF.Abs(normal.Y) < 0.92f ? Vector3.UnitY : Vector3.UnitZ);
+        if (axisX.LengthSquared() < 1e-6f) axisX = Vector3.UnitX;
+        axisX = Vector3.Normalize(axisX);
+        Vector3 axisZ = Vector3.Normalize(Vector3.Cross(normal, axisX));
+
+        float radius = splash.Radius + 0.13f * progress;
+        DrawWaterRippleRing(dl, splash.P0, axisX, axisZ, radius, Pack(0.64f, 0.86f, 1f, 0.44f * fade),
+            1.5f + fade * 0.5f, vp, viewportPos, viewportSize, depthRenderer);
+        DrawWaterRippleRing(dl, splash.P0, axisX, axisZ, radius * 0.72f, Pack(0.90f, 0.98f, 1f, 0.22f * fade),
+            1f, vp, viewportPos, viewportSize, depthRenderer);
+    }
+
+    private void DrawWaterRippleRing(ImDrawListPtr dl, Vector3 center, Vector3 axisX, Vector3 axisZ,
+        float ringRadius, uint color, float thickness, Matrix4x4 vp, Vector2 viewportPos,
+        Vector2 viewportSize, LiquidLabDepthRenderer? depthRenderer)
+    {
+        const int segments = 16;
+        bool havePrevious = false;
+        Vector2 previousScreen = default;
+        float previousDepth = 0f;
+        for (int i = 0; i <= segments; i++)
+        {
+            float angle = (i / (float)segments) * (MathF.PI * 2f);
+            Vector3 world = center + (axisX * MathF.Cos(angle) + axisZ * MathF.Sin(angle)) * ringRadius;
+            Vector2 currentScreen;
+            float currentDepth = 0f;
+            bool ok = depthRenderer != null
+                ? TryProjectDepthPoint(world, vp, viewportPos, viewportSize, out currentScreen, out currentDepth)
+                : CollisionProbe.TryProjectWorldPoint(world, vp, viewportPos, viewportSize, out currentScreen);
+            if (!ok) { havePrevious = false; continue; }
+            if (havePrevious)
+            {
+                if (depthRenderer != null)
+                    AddDepthLine(depthRenderer, previousScreen - viewportPos, previousDepth,
+                        currentScreen - viewportPos, currentDepth, thickness, color);
+                else
+                    dl.AddLine(previousScreen, currentScreen, color, thickness);
+            }
+            previousScreen = currentScreen;
+            previousDepth = currentDepth;
+            havePrevious = true;
+        }
+    }
+
     private void DrawDropsAndSplashes(ImDrawListPtr dl, in Matrix4x4 vp, Vector2 viewportPos, Vector2 viewportSize,
         Vector3 light, LiquidLabDepthRenderer? depthRenderer)
     {
         _ = light;
+        DrawStrands(dl, vp, viewportPos, viewportSize, depthRenderer);
+
+        int rippleDraws = 0;
         for (int i = 0; i < MaxSplash; i++)
         {
-            ref Splash s = ref _splashes[i];
-            if (!s.Alive) continue;
-            float t = _clock - s.T0;
-            Vector3 pos = BallisticPosition(s.P0, s.V0, t);
+            ref Splash splash = ref _splashes[i];
+            if (!splash.Alive) continue;
+            if (splash.Ripple && rippleDraws >= MaxRippleDraws) continue;
+            float t = _clock - splash.T0;
+            Vector3 position = splash.Ripple ? splash.P0 : BallisticPosition(splash.P0, splash.V0, t);
             Vector2 screen;
             float deviceDepth = 0f;
             bool projected = depthRenderer != null
-                ? TryProjectDepthPoint(pos, vp, viewportPos, viewportSize, out screen, out deviceDepth)
-                : CollisionProbe.TryProjectWorldPoint(pos, vp, viewportPos, viewportSize, out screen);
+                ? TryProjectDepthPoint(position, vp, viewportPos, viewportSize, out screen, out deviceDepth)
+                : CollisionProbe.TryProjectWorldPoint(position, vp, viewportPos, viewportSize, out screen);
             if (!projected) continue;
-            KindColor(s.Kind, out float r, out float g, out float b, out float a);
-            float fade = 1f - t / s.Life;
-            float px = PixelRadius(pos, s.Radius, vp, viewportPos, viewportSize, screen);
-            uint color = Pack(r, g, b, a * fade);
+
+            if (splash.Ripple)
+            {
+                DrawWaterRipple(dl, splash, t, vp, viewportPos, viewportSize, depthRenderer);
+                rippleDraws++;
+                continue;
+            }
+
+            KindColor(splash.Kind, out float r, out float g, out float b, out float a);
+            float fade = 1f - t / splash.Life;
+            float radius = PixelRadius(position, splash.Radius, vp, viewportPos, viewportSize, screen);
+            uint color = Pack(r, g, b, a * fade * 0.75f);
             if (depthRenderer != null)
-                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, px, color);
+                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, radius, color);
             else
-                dl.AddCircleFilled(screen, px, color, 8);
+                dl.AddCircleFilled(screen, radius, color, 8);
         }
 
         for (int i = 0; i < MaxDrops; i++)
         {
-            ref Drop d = ref _drops[i];
-            if (!d.Alive) continue;
-            float t = _clock - d.T0;
-            Vector3 pos = BallisticPosition(d.P0, d.V0, t);
+            ref Drop drop = ref _drops[i];
+            if (!drop.Alive) continue;
+            float t = _clock - drop.T0;
+            Vector3 position = DropPosition(drop.P0, drop.V0, t, drop.Kind);
+            Vector3 velocity = DropVelocity(drop.V0, t, drop.Kind);
             Vector2 screen;
             float deviceDepth = 0f;
             bool projected = depthRenderer != null
-                ? TryProjectDepthPoint(pos, vp, viewportPos, viewportSize, out screen, out deviceDepth)
-                : CollisionProbe.TryProjectWorldPoint(pos, vp, viewportPos, viewportSize, out screen);
+                ? TryProjectDepthPoint(position, vp, viewportPos, viewportSize, out screen, out deviceDepth)
+                : CollisionProbe.TryProjectWorldPoint(position, vp, viewportPos, viewportSize, out screen);
             if (!projected) continue;
-            KindColor(d.Kind, out float r, out float g, out float b, out float a);
-            float px = PixelRadius(pos, d.Radius, vp, viewportPos, viewportSize, screen);
-            Vector3 earlier = BallisticPosition(d.P0, d.V0, MathF.Max(0f, t - 0.035f));
+
+            KindColor(drop.Kind, out float r, out float g, out float b, out float a);
+            float px = PixelRadius(position, drop.Radius, vp, viewportPos, viewportSize, screen);
+            float speed = velocity.Length();
+            Vector3 travel = speed > 0.05f ? velocity / speed : new Vector3(0f, -1f, 0f);
+            float stretch = drop.Kind == Kind.Water ? Math.Clamp(1.0f + speed * 0.10f, 1.0f, 2.25f)
+                : (drop.Kind == Kind.Drool ? Math.Clamp(1.0f + speed * 0.035f, 1.0f, 1.45f) : 1.15f);
+            Vector3 tailWorld = position - travel * (drop.Radius * stretch * 1.35f);
+            Vector2 tailScreen = screen;
+            float tailDepth = deviceDepth;
+            bool tailProjected = depthRenderer != null
+                ? TryProjectDepthPoint(tailWorld, vp, viewportPos, viewportSize, out tailScreen, out tailDepth)
+                : CollisionProbe.TryProjectWorldPoint(tailWorld, vp, viewportPos, viewportSize, out tailScreen);
+
+            uint halo = Pack(r, g, b, a * (drop.Kind == Kind.Water ? 0.16f : 0.10f));
+            uint body = Pack(r, g, b, a);
+            uint rim = Pack(0.84f, 0.96f, 1f, drop.Kind == Kind.Water ? 0.68f : 0.46f);
+            uint glint = Pack(1f, 1f, 1f, drop.Kind == Kind.Water ? 0.88f : 0.72f);
+            if (tailProjected)
+            {
+                float trailWidth = MathF.Max(1f, px * (drop.Kind == Kind.Water ? 0.70f : 0.48f));
+                if (depthRenderer != null)
+                {
+                    AddDepthLine(depthRenderer, tailScreen - viewportPos, tailDepth, screen - viewportPos, deviceDepth,
+                        trailWidth * 1.8f, Pack(r, g, b, a * 0.20f));
+                    AddDepthLine(depthRenderer, tailScreen - viewportPos, tailDepth, screen - viewportPos, deviceDepth,
+                        trailWidth * 0.62f, Pack(0.82f, 0.94f, 1f, a * 0.48f));
+                }
+                else
+                {
+                    dl.AddLine(tailScreen, screen, Pack(r, g, b, a * 0.20f), trailWidth * 1.8f);
+                    dl.AddLine(tailScreen, screen, Pack(0.82f, 0.94f, 1f, a * 0.48f), trailWidth * 0.62f);
+                }
+            }
+
             if (depthRenderer != null)
             {
-                if (TryProjectDepthPoint(earlier, vp, viewportPos, viewportSize, out Vector2 trail, out float trailDepth))
-                    AddDepthLine(depthRenderer, trail - viewportPos, trailDepth, screen - viewportPos, deviceDepth,
-                        MathF.Max(1f, px * 1.4f), Pack(r, g, b, a * 0.45f));
-                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, px, Pack(r, g, b, a));
-                AddDepthCircle(depthRenderer, screen - viewportPos + new Vector2(-px * 0.3f, -px * 0.3f), deviceDepth,
-                    MathF.Max(0.8f, px * 0.3f), Pack(1f, 1f, 1f, 0.75f));
+                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, px * 1.20f, halo);
+                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, px, body);
+                AddDepthCircle(depthRenderer, screen - viewportPos + new Vector2(-px * 0.12f, px * 0.14f), deviceDepth,
+                    px * 0.66f, Pack(r * 0.60f, g * 0.75f, b * 0.85f, a * 0.18f));
+                AddDepthCircle(depthRenderer, screen - viewportPos + new Vector2(-px * 0.30f, -px * 0.34f), deviceDepth,
+                    MathF.Max(0.8f, px * 0.29f), glint);
+                AddDepthCircle(depthRenderer, screen - viewportPos, deviceDepth, px * 1.03f, rim);
             }
             else
             {
-                if (CollisionProbe.TryProjectWorldPoint(earlier, vp, viewportPos, viewportSize, out Vector2 trail))
-                    dl.AddLine(trail, screen, Pack(r, g, b, a * 0.45f), MathF.Max(1f, px * 1.4f));
-                dl.AddCircleFilled(screen, px, Pack(r, g, b, a), 10);
-                dl.AddCircleFilled(screen + new Vector2(-px * 0.3f, -px * 0.3f), MathF.Max(0.8f, px * 0.3f), Pack(1f, 1f, 1f, 0.75f), 6);
+                dl.AddCircleFilled(screen, px * 1.20f, halo, 14);
+                dl.AddCircleFilled(screen, px, body, 14);
+                dl.AddCircleFilled(screen + new Vector2(-px * 0.12f, px * 0.14f), px * 0.66f,
+                    Pack(r * 0.60f, g * 0.75f, b * 0.85f, a * 0.18f), 12);
+                dl.AddCircle(screen, px * 1.03f, rim, 14, MathF.Max(0.7f, px * 0.10f));
+                dl.AddCircleFilled(screen + new Vector2(-px * 0.30f, -px * 0.34f), MathF.Max(0.8f, px * 0.29f), glint, 8);
             }
         }
     }
@@ -2002,14 +2405,19 @@ public sealed unsafe class LiquidLab : IDisposable
             }
         }
 
-        // All character anchors are projected using the exact active SceneCamera path
-        // used by SimpleHeels LivePose, not the liquid mesh's Control.ViewProjection.
-        for (int anchor = 0; anchor < 5; anchor++)
+        if (state.HasMouthAnchor && TryProjectLivePoseWorld(state.MouthAnchor, viewportPos, out Vector2 mouthScreen))
         {
-            if (!TryProjectLivePoseWorld(AnchorPosition(anchor, state), viewportPos, out Vector2 screen)) continue;
-            uint color = _anchorOn[anchor] ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
+            uint mouthColor = _mouthAnchorOn ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
+            dl.AddCircle(mouthScreen, 5f, mouthColor, 12, 1.5f);
+            dl.AddText(mouthScreen + new Vector2(7f, -7f), mouthColor, "Mouth");
+        }
+
+        foreach (var anchor in _customBoneAnchors)
+        {
+            if (!anchor.HasWorldPosition || !TryProjectLivePoseWorld(anchor.WorldPosition, viewportPos, out Vector2 screen)) continue;
+            uint color = anchor.Enabled ? Pack(1f, 1f, 0.3f, 0.95f) : Pack(0.7f, 0.7f, 0.7f, 0.5f);
             dl.AddCircle(screen, 5f, color, 12, 1.5f);
-            dl.AddText(screen + new Vector2(7f, -7f), color, AnchorNames[anchor]);
+            dl.AddText(screen + new Vector2(7f, -7f), color, anchor.BoneName);
         }
     }
 
@@ -2017,11 +2425,24 @@ public sealed unsafe class LiquidLab : IDisposable
 
     // ------------------------------------------------------------------ UI
 
-    private static string KindName(Kind k) => k switch { Kind.Blood => "Blood", Kind.Water => "Water", _ => "Slime" };
+    private static string KindName(Kind k) => k switch
+    {
+        Kind.Blood => "Blood", Kind.Water => "Water", Kind.Drool => "Drool (tongue out)", _ => "Slime",
+    };
+
+    private static int KindToComboIndex(Kind kind) => kind switch
+    {
+        Kind.Blood => 0, Kind.Water => 1, Kind.Drool => 2, _ => 3,
+    };
+
+    private static Kind KindFromComboIndex(int index) => index switch
+    {
+        0 => Kind.Blood, 1 => Kind.Water, 2 => Kind.Drool, _ => Kind.Slime,
+    };
 
     public void Draw()
     {
-        ImGui.TextDisabled("Character drips land on BGCollision ground and form persistent world-space pools.");
+        ImGui.TextDisabled("Mouth and selected skeleton bones spawn drips onto BGCollision ground.");
         ImGui.Checkbox("Overlay on##liq", ref _enabled);
         ImGui.SameLine();
         ImGui.TextDisabled(_status);
@@ -2031,14 +2452,21 @@ public sealed unsafe class LiquidLab : IDisposable
         ImGui.SameLine();
         if (_mode == Mode.Manual)
         {
-            if (ImGui.Button($"Kind: {KindName(_manualKind)}##liqkind")) _manualKind = (Kind)(((int)_manualKind + 1) % 3);
+            int materialIndex = KindToComboIndex(_manualKind);
+            if (ImGui.Combo("Material##liqkind", ref materialIndex, ManualKindLabels, ManualKindLabels.Length))
+                _manualKind = KindFromComboIndex(materialIndex);
             ImGui.SameLine();
             ImGui.Checkbox("Dripping##liqdrip", ref _manualDripping);
+            if (_manualKind == Kind.Drool)
+            {
+                ImGui.TextDisabled("Tongue-out saliva: a cohesive strand stretches from the active anchor, then releases a viscous bead.");
+                ImGui.TextDisabled("For a tongue-tip source, add the tongue bone below and disable the Mouth anchor.");
+            }
         }
         else
         {
             EnsureStatusSets();
-            ImGui.TextDisabled("Bleeding → blood · Dropsy → water · stacks increase drip rate.");
+            ImGui.TextDisabled("Bleeding → blood · Dropsy → water. Drool is a separate manual tongue-out material.");
             if (_statusSetInfo.StartsWith("Status sheet read failed", StringComparison.Ordinal))
                 ImGui.TextColored(new Vector4(.95f, .75f, .30f, 1f), _statusSetInfo);
         }
@@ -2048,35 +2476,141 @@ public sealed unsafe class LiquidLab : IDisposable
         ImGui.SameLine();
         if (ImGui.Button("Clear pools (fade)")) EvictAllPools(false);
         ImGui.SameLine();
-        if (ImGui.Button("Clear instantly")) { EvictAllPools(true); for (int i = 0; i < MaxDrops; i++) _drops[i].Alive = false; for (int i = 0; i < MaxSplash; i++) _splashes[i].Alive = false; }
-
-        if (ImGui.CollapsingHeader("Anchors on the character##liqanch", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.Button("Clear instantly"))
         {
-            for (int a = 0; a < 5; a++)
+            EvictAllPools(true);
+            for (int i = 0; i < MaxDrops; i++) _drops[i].Alive = false;
+            for (int i = 0; i < MaxSplash; i++) _splashes[i].Alive = false;
+            for (int i = 0; i < MaxStrands; i++) _strands[i].Alive = false;
+        }
+
+        if (ImGui.CollapsingHeader("Character anchors##liqanch", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            var localPlayer = _objects.LocalPlayer;
+            if (localPlayer != null && localPlayer.Address != 0)
             {
-                ImGui.Checkbox(AnchorNames[a] + "##liqa" + a.ToString(CultureInfo.InvariantCulture), ref _anchorOn[a]);
-                ImGui.SameLine();
-                ImGui.SliderFloat("drips/s##liqr" + a.ToString(CultureInfo.InvariantCulture), ref _anchorRate[a], 0.2f, 12f, "%.1f");
+                GameObject* gameObject = (GameObject*)localPlayer.Address;
+                if (gameObject->DrawObject != null)
+                    EnsureAnchorBoneMap((CharacterBase*)gameObject->DrawObject);
             }
+
             ImGui.Checkbox("Show anchor markers##liqshow", ref _showAnchors);
+            ImGui.Separator();
+            ImGui.Text("Mouth · lower-lip pair");
+            ImGui.SameLine();
+            ImGui.Checkbox("Enable##liqmouthon", ref _mouthAnchorOn);
+            ImGui.SliderFloat("Mouth drips/s##liqmouthrate", ref _mouthAnchorRate, 0.2f, 12f, "%.1f");
+            ImGui.TextDisabled(_mouthAnchorSource);
+            if (_mouthLeftBoneIndex < 0)
+                ImGui.TextDisabled("The mouth uses a body-height fallback until a lower-lip bone is available.");
+
+            ImGui.Separator();
+            ImGui.Text("Custom bone anchors");
+            if (ImGui.Button("Add bone##liqaddbone"))
+            {
+                _bonePickerSearch = string.Empty;
+                _selectedBoneChoice = -1;
+                ImGui.OpenPopup("Add bone anchor##liqbonepicker");
+            }
+            ImGui.SameLine();
+            ImGui.TextDisabled($"{_customBoneAnchors.Count} added");
+
+            if (ImGui.BeginPopup("Add bone anchor##liqbonepicker"))
+            {
+                ImGui.Text("Choose a partial skeleton and bone.");
+                if (_availableBoneChoices.Count == 0)
+                {
+                    ImGui.TextDisabled("No live bones found yet. Rescan the character after the skeleton loads.");
+                }
+                else
+                {
+                    string[] partialLabels = new string[Math.Max(1, _partialSkeletonCount)];
+                    for (int i = 0; i < partialLabels.Length; i++) partialLabels[i] = $"Partial P{i}";
+                    _bonePickerPartial = Math.Clamp(_bonePickerPartial, 0, partialLabels.Length - 1);
+                    if (ImGui.Combo("Partial skeleton##liqp", ref _bonePickerPartial, partialLabels, partialLabels.Length))
+                        _selectedBoneChoice = -1;
+                    ImGui.InputTextWithHint("Search bones##liqbonesearch", "Type a bone name...", ref _bonePickerSearch, 96);
+
+                    int shown = 0;
+                    bool hasResults = false;
+                    bool childVisible = ImGui.BeginChild("BonePickerResults##liq", new Vector2(0f, 220f), true);
+                    if (childVisible)
+                    {
+                        for (int i = 0; i < _availableBoneChoices.Count; i++)
+                        {
+                            BoneChoice choice = _availableBoneChoices[i];
+                            if (choice.PartialIndex != _bonePickerPartial) continue;
+                            if (_bonePickerSearch.Length > 0
+                                && !choice.Name.Contains(_bonePickerSearch, StringComparison.OrdinalIgnoreCase)) continue;
+                            hasResults = true;
+                            shown++;
+                            bool selected = _selectedBoneChoice == i;
+                            if (ImGui.Selectable($"{choice.Name}  (B{choice.BoneIndex})##bonechoice{i}", selected))
+                                _selectedBoneChoice = i;
+                        }
+                        if (!hasResults) ImGui.TextDisabled("No matching bones in this partial.");
+                    }
+                    ImGui.EndChild();
+                    ImGui.TextDisabled($"{shown} matching bone(s).");
+
+                    bool canAdd = _selectedBoneChoice >= 0 && _selectedBoneChoice < _availableBoneChoices.Count
+                        && _availableBoneChoices[_selectedBoneChoice].PartialIndex == _bonePickerPartial;
+                    if (!canAdd) ImGui.BeginDisabled();
+                    if (ImGui.Button("Add selected bone##liqaddselected"))
+                    {
+                        AddSelectedBoneAnchor();
+                        ImGui.CloseCurrentPopup();
+                    }
+                    if (!canAdd) ImGui.EndDisabled();
+                }
+                ImGui.SameLine();
+                if (ImGui.Button("Close##liqboneclose")) ImGui.CloseCurrentPopup();
+                ImGui.EndPopup();
+            }
+
+            for (int i = 0; i < _customBoneAnchors.Count; i++)
+            {
+                BoneAnchor anchor = _customBoneAnchors[i];
+                ImGui.Separator();
+                ImGui.Checkbox($"##liqboneenabled{i}", ref anchor.Enabled);
+                ImGui.SameLine();
+                ImGui.Text(anchor.BoneName);
+                ImGui.SameLine();
+                if (ImGui.SmallButton($"Remove##liqboneremove{i}"))
+                {
+                    _customBoneAnchors.RemoveAt(i);
+                    i--;
+                    continue;
+                }
+                ImGui.SliderFloat($"drips/s##liqbonerate{i}", ref anchor.Rate, 0.2f, 12f, "%.1f");
+                ImGui.TextDisabled(anchor.HasWorldPosition
+                    ? $"P{anchor.PartialIndex}/B{anchor.BoneIndex}, slot {anchor.PoseSlot}"
+                    : anchor.TransformInfo.Length > 0 ? anchor.TransformInfo : "Waiting for live pose.");
+            }
+
             if (ImGui.Button("Rescan character skeleton##liqskel")) ResetAnchorBoneMap();
-            ImGui.TextDisabled("Yellow = active source · gray = disabled.");
+            ImGui.TextDisabled("Yellow = enabled source · gray = disabled. Cyan/purple = left/right lower lip.");
             ImGui.TextWrapped(_skeletonStatus);
-            ImGui.TextWrapped("Mouth source: " + _mouthAnchorSource);
-            ImGui.TextDisabled("Cyan = left lip · Purple = right lip · Yellow = active drip source · Gray = disabled.");
             if (ImGui.CollapsingHeader("Mouth pose details and safety##liqmouthprobe"))
             {
                 ImGui.TextWrapped(MouthAttachmentSafetyStatus);
-                ImGui.TextDisabled("The displayed lip markers use the same active SceneCamera.WorldToScreen conversion as LivePose. The drop origin is the midpoint of the two live lower-lip positions.");
-                ImGui.TextDisabled("If the lip bones or their partial-to-body connection cannot be resolved, the torso estimate remains the fallback.");
+                ImGui.TextDisabled("Mouth drip origin is the midpoint of the live lower-lip pair. Custom anchors use the same LivePose-compatible partial-skeleton and world-transform path.");
             }
         }
+
 
         if (ImGui.CollapsingHeader("Drops and pools##liqphys", ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.SliderFloat("Drop radius (yalms)##liqdr", ref _dropRadius, 0.012f, 0.06f, "%.3f");
             ImGui.SliderFloat("Inherit your velocity##liqinh", ref _inheritVelocity, 0f, 1.5f, "%.2f");
             ImGui.SliderFloat("Random spread##liqjit", ref _jitter, 0f, 1f, "%.2f");
+            if (ImGui.CollapsingHeader("Cohesive strand physics (Drool + Slime)", ImGuiTreeNodeFlags.None))
+            {
+                ImGui.SliderFloat("Maximum strand length##liqstrandlen", ref _strandLength, 0.20f, 1.20f, "%.2f yalms");
+                ImGui.SliderFloat("Strand growth / break time##liqstrandlife", ref _strandLife, 0.35f, 1.8f, "%.2f s");
+                ImGui.SliderFloat("Damping / cohesion##liqstranddamp", ref _strandDamping, 0.50f, 0.98f, "%.2f");
+                ImGui.TextDisabled("Drool uses the short, glossy profile. Slime shares the solver with a longer, thicker, slower strand.");
+            }
             ImGui.Checkbox("Burst on your DoT ticks##liqtick", ref _burstOnTick);
             ImGui.SameLine();
             ImGui.SliderInt("burst size##liqtb", ref _tickBurst, 1, 20);
@@ -2142,7 +2676,7 @@ public sealed unsafe class LiquidLab : IDisposable
             double present = 0;
             for (int i = 0; i < MaxPools; i++) if (_pools[i].Alive) present += _pools[i].Present;
             double error = _ledgerAdded - _ledgerEvaporated - _ledgerEvicted - present;
-            ImGui.Text($"drops {_dropsAlive}, splashes {_splashAlive}, pools {_poolsAlive}/{MaxPools}, vertices drawn {_vertsDrawn}");
+            ImGui.Text($"drops {_dropsAlive}, strands {_strandsAlive}, splashes {_splashAlive}, pools {_poolsAlive}/{MaxPools}, vertices drawn {_vertsDrawn}");
             ImGui.Text($"CPU: update {_updateMs:F3} ms, draw {_drawMs:F3} ms (smoothed) | raycasts {_raysPerSecond:F0}/s (budget {MaxRaysPerFrame}/frame)");
             ImGui.Text($"Mass ledger (yalm^3): added {_ledgerAdded:E3}, evaporated or rim-drained {_ledgerEvaporated:E3}, evicted {_ledgerEvicted:E3}, present {present:E3}");
             bool exact = Math.Abs(error) <= 1e-6 * Math.Max(1e-9, _ledgerAdded);
@@ -2160,8 +2694,8 @@ public sealed unsafe class LiquidLab : IDisposable
 
         if (ImGui.CollapsingHeader("Test checklist##liqcheck"))
         {
-            ImGui.BulletText("Anchors: chest, hands, mouth; report race and mount/emote state if misplaced.");
-            ImGui.BulletText("Drops: straight while still, trailing while moving, landing on the visible floor.");
+            ImGui.BulletText("Anchors: lower-lip mouth pair and user-selected bones; verify markers stay attached during movement.");
+            ImGui.BulletText("Water: rounded, drag-aware beads with a velocity-aligned tail; Drool: cohesive strands that stretch, release and land.");
             ImGui.BulletText("Pools: spread, dry, stay world-anchored, and clear on zone change.");
             ImGui.BulletText("Check camera movement, lighting, slopes/stairs, water, and housing.");
             ImGui.BulletText("Test Auto with Bleeding/Dropsy and note CPU time and raycasts/s.");
@@ -2171,22 +2705,25 @@ public sealed unsafe class LiquidLab : IDisposable
     private string BuildReport(double present, double error)
     {
         var sb = new StringBuilder(1024);
-        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.112");
+        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.116");
         sb.AppendLine($"mode={_mode} kind={_manualKind} activeKind={_activeKind} dripping={_activeDripping} status='{_status}'");
-        sb.Append("anchors=");
-        for (int a = 0; a < 5; a++) sb.Append(AnchorNames[a]).Append(_anchorOn[a] ? "(on " + _anchorRate[a].ToString("F1", CultureInfo.InvariantCulture) + "/s) " : "(off) ");
+        sb.AppendLine($"mouthAnchor={(_mouthAnchorOn ? "on" : "off")} rate={_mouthAnchorRate.ToString("F1", CultureInfo.InvariantCulture)}/s");
+        sb.Append("customAnchors=");
+        foreach (var anchor in _customBoneAnchors)
+            sb.Append(anchor.BoneName).Append(" P").Append(anchor.PartialIndex).Append("/B").Append(anchor.BoneIndex)
+                .Append(anchor.Enabled ? "(on " : "(off ").Append(anchor.Rate.ToString("F1", CultureInfo.InvariantCulture)).Append("/s) ");
         sb.AppendLine();
-        sb.AppendLine($"dropRadius={_dropRadius:F3} inherit={_inheritVelocity:F2} spread={_jitter:F2} dryMul={_dryMultiplier:F2} crust={_crustSeconds:F0}s");
+        sb.AppendLine($"dropRadius={_dropRadius:F3} inherit={_inheritVelocity:F2} spread={_jitter:F2} strandLength={_strandLength:F2} strandLife={_strandLife:F2} strandDamping={_strandDamping:F2} dryMul={_dryMultiplier:F2} crust={_crustSeconds:F0}s");
         sb.AppendLine($"skeletonAnchors='{_skeletonStatus}'");
-        Vector3 mouthWorld = _hasFramePlayerState ? AnchorPosition(0, _framePlayerState) : Vector3.Zero;
-        Vector3 chestWorld = _hasFramePlayerState ? AnchorPosition(1, _framePlayerState) : Vector3.Zero;
-        Vector3 hemWorld = _hasFramePlayerState ? AnchorPosition(4, _framePlayerState) : Vector3.Zero;
-        sb.AppendLine($"mouthAnchorSource='{_mouthAnchorSource}' mouthWorld=({mouthWorld.X:F3},{mouthWorld.Y:F3},{mouthWorld.Z:F3}) chestWorld=({chestWorld.X:F3},{chestWorld.Y:F3},{chestWorld.Z:F3}) hemWorld=({hemWorld.X:F3},{hemWorld.Y:F3},{hemWorld.Z:F3})");
-        sb.AppendLine($"mouthBones='{_anchorBoneName[0]}' P{_anchorPartialSkeleton[0]}/B{_anchorBoneIndex[0]} + '{_anchorSecondaryBoneName[0]}' P{_anchorSecondaryPartialSkeleton[0]}/B{_anchorSecondaryBoneIndex[0]} mouthAttachmentSafety='{MouthAttachmentSafetyStatus}'");
-        sb.AppendLine("mouthWorldPath='LivePose read-only partial-root replacement; target Propagate * inverse(root Propagate) * cached P0 DontPropagate; DrawObject.Scale * ScaleFactor1 * ScaleFactor2; active SceneCamera.WorldToScreen'");
+        Vector3 mouthWorld = _hasFramePlayerState && _framePlayerState.HasMouthAnchor ? _framePlayerState.MouthAnchor : Vector3.Zero;
+        sb.AppendLine($"mouthAnchorSource='{_mouthAnchorSource}' mouthWorld=({mouthWorld.X:F3},{mouthWorld.Y:F3},{mouthWorld.Z:F3})");
+        sb.AppendLine($"mouthBones='{_mouthLeftBoneName}' P{_mouthPartialSkeleton}/B{_mouthLeftBoneIndex} + '{_mouthRightBoneName}' P{_mouthRightPartialSkeleton}/B{_mouthRightBoneIndex} mouthAttachmentSafety='{MouthAttachmentSafetyStatus}'");
+        foreach (var anchor in _customBoneAnchors)
+            sb.AppendLine($"customBone='{anchor.BoneName}' partial={anchor.PartialIndex} bone={anchor.BoneIndex} enabled={anchor.Enabled} hasWorld={anchor.HasWorldPosition} world=({anchor.WorldPosition.X:F3},{anchor.WorldPosition.Y:F3},{anchor.WorldPosition.Z:F3}) info='{anchor.TransformInfo}'");
+        sb.AppendLine("boneWorldPath='LivePose-compatible partial-root mapping; DrawObject.Scale * ScaleFactor1 * ScaleFactor2; active SceneCamera.WorldToScreen'");
         sb.AppendLine($"matrix=Live depthOcclusion={_depthOcclusionEnabled} depth2x2={_conservativeDepthSample} depth='{_depthStatus}' light='{_lightStatus}' gloss={_gloss:F2} shininess={_shininess:F0} relief={_relief:F1}");
         sb.AppendLine($"gpuPuddles={_gpuPuddles} (shader failed={_depthRenderer.PuddleShaderFailed}: {_depthRenderer.PuddleStatus}) rimPos={_puddleEdge:F2} rimSoft={_puddleSoft:F2} showRejects={_showDepthRejects}");
-        sb.AppendLine($"drops={_dropsAlive} splashes={_splashAlive} pools={_poolsAlive} vertices={_vertsDrawn} updateMs={_updateMs:F3} drawMs={_drawMs:F3} spawnRays/s={_raysPerSecond:F0}");
+        sb.AppendLine($"drops={_dropsAlive} strands={_strandsAlive} splashes={_splashAlive} pools={_poolsAlive} vertices={_vertsDrawn} updateMs={_updateMs:F3} drawMs={_drawMs:F3} spawnRays/s={_raysPerSecond:F0}");
         sb.AppendLine($"ledger added={_ledgerAdded:E3} evaporated={_ledgerEvaporated:E3} evicted={_ledgerEvicted:E3} present={present:E3} error={error:E2}");
         sb.AppendLine($"hotDotHook={_research.HotDotHookEnabled} lastTickSeq={_research.LocalTickSequence} territory={_territory}");
         sb.AppendLine("Observations (fill in): anchors / drops landing / pools persistence / matrix mode / light direction / ground cases / cost");

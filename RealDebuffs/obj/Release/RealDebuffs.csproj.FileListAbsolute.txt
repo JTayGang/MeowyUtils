@@ -1,0 +1,16 @@
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\RealDebuffs.json
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\RealDebuffs.deps.json
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\RealDebuffs.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\SharpGen.Runtime.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\SharpGen.Runtime.COM.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\Vortice.Direct3D11.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\Vortice.DirectX.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\Vortice.DXGI.dll
+C:\Users\Justi\Downloads\RealDebuffs\bin\Release\Vortice.Mathematics.dll
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.csproj.AssemblyReference.cache
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.AssemblyInfoInputs.cache
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.AssemblyInfo.cs
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.csproj.CoreCompileInputs.cache
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebu.7A95FFC6.Up2Date
+C:\Users\Justi\Downloads\RealDebuffs\obj\Release\RealDebuffs.dll

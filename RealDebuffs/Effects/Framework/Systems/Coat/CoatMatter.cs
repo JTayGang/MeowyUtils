@@ -28,6 +28,7 @@ public sealed class LiquidMatter : CoatMatter
 {
     readonly Liquid _liq;
     internal LiquidPhysics Physics => _liq.Phys;
+    internal LiquidSpec Look => _liq.Look;
 
     /// Film colour where the surface faces n, th px thick: lit by the host's surface frame, darker where thick. Below dry px it stays bare; fades in over the next 0.3 hold.
     internal uint FilmShade(Vector3 n, float th, float px, float alpha, float soft, float dry = 0f)

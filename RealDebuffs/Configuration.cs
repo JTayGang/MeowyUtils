@@ -11,9 +11,6 @@ public class Configuration : IPluginConfiguration
     public bool Enabled { get; set; } = true;
     public bool HideDuringCutscenes { get; set; } = true;
 
-    /// Draws the 3D effects that support it on the GPU instead of building meshes. Off until measured in-game.
-    public bool UseGpuRendering { get; set; }
-
     /// Multiplies every effect's alpha/intensity, between MinIntensity and MaxIntensity.
     public float GlobalIntensity { get; set; } = MaxIntensity;
 

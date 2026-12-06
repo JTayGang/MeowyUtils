@@ -1,39 +1,71 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups, and revolved solids. Layout is shared with Gpu3D.hlsl.
+/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, and revolved solids. Layout is shared with Gpu3D.hlsl.
 public sealed class GpuBatch
 {
-    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 2048;
+    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 2048, MaxFilms = 8;
+    public const int FilmSectors = 12, CupFilmCells = 18;  // film values per row; per cup (3 rows x 6 sectors)
+    public const int CupSegs = 32, CupRings = 23;           // cup tessellation: segments round, rings out from the skirt (small cups use fewer segments)
     public const float DepthRange = 20000f, LayerPx = 600f;  // depth of the pass in px; tube i sits i * LayerPx in front of the first
 
     // Row, 4 x float4: (Px, Py, Radius, Arc) (Tx, Ty, SinA, CapW) (Psi, Wet, Tone, LumpTilt) (WX, WRing, BumpAmp, CapAxial)
     public readonly Vector4[] Rows = new Vector4[MaxRows * 4];
-    // Tube, 4 x float4: (row0, rows, material, 0) (lenSegs, aroundSegs, z, alpha) (reliefOy, bumpWave, dye, fog) (agit, cups0, cups, 0)
-    public readonly Vector4[] Tubes = new Vector4[1024];  // one texture row; MaxTubes * 4 are used
-    // Cup, 1 x float4: (arc px, belt side +-1, radius px, tube index)
-    public readonly Vector4[] Cups = new Vector4[MaxCups];
+    // Film thickness in px, 3 x float4 per row: 12 sectors round the body from the belly line
+    public readonly Vector4[] Film = new Vector4[MaxRows * 3];
+    // Tube, 8 x float4: (row0, rows, material, filmSlot) (lenSegs, aroundSegs, z, alpha) (reliefOy, bumpWave, diameter, fog) (agit, cups0, cups, seed) (body recolour) (film recolour) (hold, maxDraw, dry, px) (reserved); recolour = (hue, sat, valuePower, valueScale), scale 0 = none
+    public readonly Vector4[] Tubes = new Vector4[1024];
+    // Cup, 6 x float4: (arc px, belt side +-1, radius px, tube index) then 18 film thicknesses in px (3 rows x 6 sectors, padded to 20)
+    public readonly Vector4[] Cups = new Vector4[MaxCups * 6];
     // Solid, 4 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha)
     public readonly Vector4[] Solids = new Vector4[MaxSolids * 4];
+    // Liquids the films are made of, 3 x float4 each: (thin rgb, opacity) (deep rgb, edge opacity) (gloss, caustic, env, absorb)
+    public readonly Vector4[] Liquids = new Vector4[MaxFilms * 3];
 
-    public int RowCount, TubeCount, CupCount, SolidCount;
+    public int RowCount, TubeCount, CupCount, SolidCount, LiquidCount;
 
-    /// True once the host has a working GPU renderer; materials that can draw on it then submit here instead of building meshes.
-    public bool Enabled;
+    /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
+    public bool Ready;
 
-    /// Set by the host each frame: draws the GPU picture into the draw list at the point the renderer chooses.
+    /// Set by the host each frame: draws the GPU picture into the draw list at the point the first GPU stroke is drawn.
     public Action<ImDrawListPtr>? Place;
+    bool _placed;
 
-    public void Clear() => RowCount = TubeCount = CupCount = SolidCount = 0;
+    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = LiquidCount = 0; _placed = false; }
 
-    /// Starts a tube; returns false if the batch is full. Add its rows with AddRow, its cups with AddCup, then call EndTube.
-    public bool BeginTube(int material, float z, float alpha, float reliefOy, float bumpWave, float dye, float fog, float agit)
+    /// Puts the picture into the draw list, once per frame, where the first GPU stroke sits in the draw order.
+    public void PlaceOnce(ImDrawListPtr dl) { if (_placed) return; _placed = true; Place?.Invoke(dl); }
+
+    /// Slot of a liquid in this frame's table (added if new; the last slot is reused when the table is full).
+    public int Liquid(in Vector4 thin, in Vector4 deep, in Vector4 look)
+    {
+        for (int i = 0; i < LiquidCount; i++)
+            if (Liquids[i * 3] == thin && Liquids[i * 3 + 1] == deep && Liquids[i * 3 + 2] == look) return i;
+        int slot = Math.Min(LiquidCount, MaxFilms - 1);
+        Liquids[slot * 3] = thin; Liquids[slot * 3 + 1] = deep; Liquids[slot * 3 + 2] = look;
+        if (LiquidCount < MaxFilms) LiquidCount++;
+        return slot;
+    }
+
+    /// What a tube needs besides its rows.
+    public struct TubeSpec
+    {
+        public int Material, FilmSlot;
+        public float Z, Alpha, ReliefOy, BumpWave, Diameter, Fog, Agit, Seed, Hold, MaxDraw, Dry, Px;
+        public Vector4 Recolour, FilmRecolour;
+    }
+
+    /// Starts a tube; false if the batch is full. Add its rows with AddRow (and film with SetFilm), its cups with AddCup, then EndTube.
+    public bool BeginTube(in TubeSpec t)
     {
         if (TubeCount >= MaxTubes) return false;
-        int t = TubeCount * 4;
-        Tubes[t] = new(RowCount, 0, material, 0);
-        Tubes[t + 1] = new(0, 0, z, alpha);
-        Tubes[t + 2] = new(reliefOy, bumpWave, dye, fog);
-        Tubes[t + 3] = new(agit, CupCount, 0, 0);
+        int i = TubeCount * 8;
+        Tubes[i] = new(RowCount, 0, t.Material, t.FilmSlot);
+        Tubes[i + 1] = new(0, 0, t.Z, t.Alpha);
+        Tubes[i + 2] = new(t.ReliefOy, t.BumpWave, t.Diameter, t.Fog);
+        Tubes[i + 3] = new(t.Agit, CupCount, 0, t.Seed);
+        Tubes[i + 4] = t.Recolour; Tubes[i + 5] = t.FilmRecolour;
+        Tubes[i + 6] = new(t.Hold, t.MaxDraw, t.Dry, t.Px);
+        Tubes[i + 7] = default;
         return true;
     }
 
@@ -41,30 +73,49 @@ public sealed class GpuBatch
                        float psi, float wet, float tone, float lump, float wx, float wRing, float bump, float capAxial)
     {
         if (RowCount >= MaxRows) return false;
-        int r = RowCount++ * 4;
+        int r = RowCount * 4;
         Rows[r] = new(p.X, p.Y, radius, arc);
         Rows[r + 1] = new(t.X, t.Y, sinA, capW);
         Rows[r + 2] = new(psi, wet, tone, lump);
         Rows[r + 3] = new(wx, wRing, bump, capAxial);
+        int f = RowCount * 3; Film[f] = Film[f + 1] = Film[f + 2] = default;
+        RowCount++;
         return true;
     }
 
-    public void AddCup(float arc, float belt, float radius)
+    /// Film thickness (px) of the 12 body sectors of a row already added.
+    public void SetFilm(int row, ReadOnlySpan<float> sectors)
     {
-        if (CupCount < MaxCups) Cups[CupCount++] = new(arc, belt, radius, TubeCount);
+        int f = row * 3;
+        for (int k = 0; k < FilmSectors; k++) Put(ref Film[f + (k >> 2)], k & 3, sectors[k]);
+    }
+
+    /// A cup of the tube being built: where it sits, its size, and (optionally) its 18 film thicknesses.
+    public void AddCup(float arc, float belt, float radius, ReadOnlySpan<float> film = default)
+    {
+        if (CupCount >= MaxCups) return;
+        int c = CupCount++ * 6;
+        Cups[c] = new(arc, belt, radius, TubeCount);
+        for (int j = 1; j < 6; j++) Cups[c + j] = default;
+        for (int k = 0; k < film.Length && k < CupFilmCells; k++) Put(ref Cups[c + 1 + (k >> 2)], k & 3, film[k]);
+    }
+
+    static void Put(ref Vector4 v, int lane, float x)
+    {
+        switch (lane) { case 0: v.X = x; break; case 1: v.Y = x; break; case 2: v.Z = x; break; default: v.W = x; break; }
     }
 
     /// Closes the tube; its tessellation follows its rows (about one segment per `segPx` along, one per `aroundPx` of the visible half-rim).
     public void EndTube(float segPx, float aroundPx, float maxRadius)
     {
-        int t = TubeCount * 4;
-        int rows = RowCount - (int)Tubes[t].X;
-        if (rows < 2) { RowCount = (int)Tubes[t].X; CupCount = (int)Tubes[t + 3].Y; return; }
-        float arc = Rows[(RowCount - 1) * 4].W - Rows[((int)Tubes[t].X) * 4].W;
-        Tubes[t].Y = rows;
-        Tubes[t + 1].X = Math.Clamp(Ceiling(arc / segPx), rows - 1, 600);
-        Tubes[t + 1].Y = Math.Clamp(Ceiling(PI * maxRadius / aroundPx), 16, 96);
-        Tubes[t + 3].Z = CupCount - (int)Tubes[t + 3].Y;
+        int i = TubeCount * 8;
+        int first = (int)Tubes[i].X, rows = RowCount - first;
+        if (rows < 2) { RowCount = first; CupCount = (int)Tubes[i + 3].Y; return; }
+        float arc = Rows[(RowCount - 1) * 4].W - Rows[first * 4].W;
+        Tubes[i].Y = rows;
+        Tubes[i + 1].X = Math.Clamp(Ceiling(arc / segPx), rows - 1, 600);
+        Tubes[i + 1].Y = Math.Clamp(Ceiling(PI * maxRadius / aroundPx), 16, 96);
+        Tubes[i + 3].Z = CupCount - (int)Tubes[i + 3].Y;
         TubeCount++;
     }
 

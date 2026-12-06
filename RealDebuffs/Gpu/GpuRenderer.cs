@@ -13,8 +13,8 @@ namespace RealDebuffs.Gpu;
 /// Draws a GpuBatch with Gpu3D.hlsl into a private target on the game's device (deferred context, game state restored); ImGui shows it as one image.
 internal sealed unsafe class GpuRenderer : IDisposable
 {
-    const int Samples = 4, Wide = 1024, CupVerts = 32 * 14 * 6, SolidVerts = 16 * 32 * 6;
-    const uint FrameBytes = 11 * 16, MaterialBytes = GpuMaterials.Slots * 4 * 16;
+    const int Samples = 4, Wide = 1024, CupVerts = GpuBatch.CupSegs * GpuBatch.CupRings * 6, SolidVerts = 16 * 32 * 6;
+    const uint FrameBytes = 11 * 16, MaterialBytes = GpuMaterials.Slots * 4 * 16, LiquidBytes = GpuBatch.MaxFilms * 3 * 16;
 
     // Native D3D11_QUERY_DATA_TIMESTAMP_DISJOINT layout (UINT64 + 32-bit BOOL), kept local so the query read needs no Vortice wrapper type.
     [StructLayout(LayoutKind.Sequential)]
@@ -29,10 +29,10 @@ internal sealed unsafe class GpuRenderer : IDisposable
     ID3D11DeviceContext? _immediate, _deferred;
     ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsFull;
     ID3D11PixelShader? _ps, _psResolve;
-    readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[4];            // rows, tubes, cups, solids
-    readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[4];
-    static readonly uint[] DataHeight = { 16, 1, 1, 8 };
-    ID3D11Buffer? _frameBody, _frameShadow, _materials;
+    readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[5];            // rows, tubes, cups, solids, film
+    readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[5];
+    static readonly uint[] DataHeight = { 16, 1, 6, 8, 12 };
+    ID3D11Buffer? _frameBody, _frameShadow, _materials, _liquids;
     ID3D11Texture2D? _msaa, _depth, _out;
     ID3D11RenderTargetView? _msaaRtv, _outRtv;
     ID3D11ShaderResourceView? _msaaSrv, _outSrv;
@@ -40,17 +40,29 @@ internal sealed unsafe class GpuRenderer : IDisposable
     ID3D11BlendState? _alphaBlend, _opaque;
     ID3D11DepthStencilState? _depthOn, _depthOff;
     ID3D11RasterizerState? _raster;
-    int _w, _h;
+    int _w, _h, _lw, _lh;  // size of the target, and of the screen it is stretched over
+    float _scale = 1f;     // the render scale the budget governor has settled on
+    int _slow, _fast;
     readonly Vector4[] _materialTable = new Vector4[GpuMaterials.Slots * 4];
 
     // GPU time of the last finished frame, from timestamp queries (3 in flight so the CPU never waits).
     readonly (ID3D11Query disjoint, ID3D11Query start, ID3D11Query end, bool pending)[] _timers = new (ID3D11Query, ID3D11Query, ID3D11Query, bool)[3];
     int _timer;
 
+    /// GPU milliseconds the pass should stay under; above it the render scale falls (down to half), with headroom it climbs back.
+    public const double BudgetMs = 2.0;
+
     public string? Error { get; private set; }
     public double GpuMs { get; private set; }
+    public float Scale => _scale;
 
-    public GpuRenderer(IDalamudPluginInterface pi) { _pi = pi; GpuMaterials.Fill(_materialTable); }
+    static string? _cacheDir;  // compiled shaders live here, named by a hash of their source, so only the first run pays for the compiler
+
+    public GpuRenderer(IDalamudPluginInterface pi)
+    {
+        _pi = pi; GpuMaterials.Fill(_materialTable);
+        try { _cacheDir = Path.Combine(pi.GetPluginConfigDirectory(), "shaders"); } catch { _cacheDir = null; }
+    }
 
     /// What ImGui should draw, once Prepare has succeeded.
     public ImTextureID Texture
@@ -58,14 +70,16 @@ internal sealed unsafe class GpuRenderer : IDisposable
         get { nint p = _outSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
     }
 
-    /// Creates or resizes everything for this screen size. False = stay on the mesh path (the reason is in Error).
+    /// Creates or resizes everything for this screen size. False = GPU effects are not drawn (the reason is in Error).
     public bool Prepare(int w, int h)
     {
         if (Error != null) return false;
         try
         {
             if (_device == null && !CreateDevice()) return false;
-            if (_w != w || _h != h) CreateTargets(w, h);
+            int rw = Math.Max(64, (int)(w * _scale)), rh = Math.Max(64, (int)(h * _scale));
+            if (_w != rw || _h != rh) CreateTargets(rw, rh);
+            _lw = w; _lh = h;
             return true;
         }
         catch (Exception ex) { Error = ex.GetBaseException().Message; Release(); return false; }
@@ -78,13 +92,14 @@ internal sealed unsafe class GpuRenderer : IDisposable
         var imm = _immediate!; var ctx = _deferred!;
         Poll(imm);
 
-        for (int i = 0; i < 4; i++) Upload(imm, _data[i]!, i switch { 0 => b.Rows, 1 => b.Tubes, 2 => b.Cups, _ => b.Solids });
+        for (int i = 0; i < 5; i++) Upload(imm, _data[i]!, i switch { 0 => b.Rows, 1 => b.Tubes, 2 => b.Cups, 3 => b.Solids, _ => b.Film });
         Frame(imm, _frameBody!, rig, time, 0f);
         Frame(imm, _frameShadow!, rig, time, 1f);
         fixed (Vector4* m = _materialTable) imm.UpdateSubresource(_materials!, 0u, null, (IntPtr)m, 0u, 0u);
+        fixed (Vector4* l = b.Liquids) imm.UpdateSubresource(_liquids!, 0u, null, (IntPtr)l, 0u, 0u);
 
         int tubeVerts = 0;
-        for (int t = 0; t < b.TubeCount; t++) tubeVerts = Math.Max(tubeVerts, (int)(b.Tubes[t * 4 + 1].X * b.Tubes[t * 4 + 1].Y) * 6);
+        for (int t = 0; t < b.TubeCount; t++) tubeVerts = Math.Max(tubeVerts, (int)(b.Tubes[t * 8 + 1].X * b.Tubes[t * 8 + 1].Y) * 6);
 
         ctx.ClearRenderTargetView(_msaaRtv!, new Color4(0f, 0f, 0f, 0f));
         ctx.ClearDepthStencilView(_dsv!, DepthStencilClearFlags.Depth, 1f, 0);
@@ -92,9 +107,11 @@ internal sealed unsafe class GpuRenderer : IDisposable
         ctx.RSSetViewport(0f, 0f, _w, _h);
         ctx.RSSetState(_raster);
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-        ctx.VSSetShaderResources(0, _dataSrv!);
+        ctx.VSSetShaderResources(0, _dataSrv!);                           // t0-t4: rows, tubes, cups, solids, film
+        ctx.PSSetShaderResources(1, new[] { _dataSrv[1]! });              // the pixels read the tube table too (recolour, film)
         ctx.PSSetShader(_ps);
         ctx.PSSetConstantBuffer(1, _materials);
+        ctx.PSSetConstantBuffer(2, _liquids);
         ctx.OMSetBlendState(_alphaBlend);
 
         if (b.TubeCount > 0)  // the shadow first, under everything
@@ -110,10 +127,11 @@ internal sealed unsafe class GpuRenderer : IDisposable
         ctx.OMSetRenderTargets(_outRtv!, null);  // resolve: average the samples, hand ImGui straight alpha
         ctx.OMSetBlendState(_opaque); ctx.OMSetDepthStencilState(_depthOff);
         ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psResolve);
-        ctx.PSSetShaderResources(4, new[] { _msaaSrv! });
+        ctx.PSUnsetShaderResources(1, 1);
+        ctx.PSSetShaderResources(5, new[] { _msaaSrv! });
         ctx.Draw(3, 0);
 
-        ctx.PSUnsetShaderResources(4, 1); ctx.VSUnsetShaderResources(0, 4); ctx.UnsetRenderTargets();
+        ctx.PSUnsetShaderResources(5, 1); ctx.VSUnsetShaderResources(0, 5); ctx.UnsetRenderTargets();
         using ID3D11CommandList list = ctx.FinishCommandList(false);
 
         if (NextTimer() is int k)
@@ -131,7 +149,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
     void Frame(ID3D11DeviceContext imm, ID3D11Buffer buffer, StudioLightRig r, float time, float shadowPass)
     {
         Span<Vector4> f = stackalloc Vector4[11];
-        f[0] = new(_w, _h, 1f / _w, 1f / _h); f[1] = new(time, GpuBatch.DepthRange, 0f, r.ShadowStrength);
+        f[0] = new(_lw, _lh, 1f / _lw, 1f / _lh); f[1] = new(time, GpuBatch.DepthRange, 0f, r.ShadowStrength);
         f[2] = new(r.Key, 0); f[3] = new(r.Fill, 0); f[4] = new(r.Rim, 0);
         f[5] = new(r.KeyColor, 0); f[6] = new(r.FillColor, 0); f[7] = new(r.RimColor, 0);
         f[8] = new(r.ShadowDirection, 0.6f, shadowPass);
@@ -164,7 +182,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _ps = _device.CreatePixelShader(Compile(source, "PSMain", "ps_5_0"));
         _psResolve = _device.CreatePixelShader(Compile(source, "PSResolve", "ps_5_0"));
 
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)
         {
             _data[i] = _device.CreateTexture2D(Format.R32G32B32A32_Float, (uint)Wide, DataHeight[i], arraySize: 1, mipLevels: 1,
                 initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
@@ -173,6 +191,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _frameBody = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
         _frameShadow = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
         _materials = _device.CreateBuffer(new BufferDescription(MaterialBytes, BindFlags.ConstantBuffer));
+        _liquids = _device.CreateBuffer(new BufferDescription(LiquidBytes, BindFlags.ConstantBuffer));
 
         _alphaBlend = _device.CreateBlendState(BlendDescription.AlphaBlend);  // premultiplied over
         _opaque = _device.CreateBlendState(BlendDescription.Opaque);
@@ -223,10 +242,18 @@ internal sealed unsafe class GpuRenderer : IDisposable
             if (!imm.GetData(_timers[k].start, AsyncGetDataFlags.DoNotFlush, out ulong s)) continue;
             if (!imm.GetData(_timers[k].end, AsyncGetDataFlags.DoNotFlush, out ulong e)) continue;
             _timers[k].pending = false;
-            if (dj.Disjoint == 0 && dj.Frequency > 0 && e >= s) GpuMs = (e - s) * 1000d / dj.Frequency;
+            if (dj.Disjoint == 0 && dj.Frequency > 0 && e >= s) { GpuMs = (e - s) * 1000d / dj.Frequency; Govern(); }
         }
     }
 
+    void Govern()  // slow for 20 frames: scale down 15%; fast (under half the budget) for 120: scale back up
+    {
+        if (GpuMs > BudgetMs) { _fast = 0; if (++_slow >= 20) { _scale = Math.Max(0.5f, _scale * 0.85f); _slow = 0; } }
+        else if (GpuMs < BudgetMs * 0.5 && _scale < 1f) { _slow = 0; if (++_fast >= 120) { _scale = Math.Min(1f, _scale / 0.85f); _fast = 0; } }
+        else _slow = _fast = 0;
+    }
+
+    // ---- shader source ----
 
     static string ReadShader()
     {
@@ -236,6 +263,20 @@ internal sealed unsafe class GpuRenderer : IDisposable
     }
 
     static byte[] Compile(string source, string entry, string target)
+    {
+        string? cached = null;
+        if (_cacheDir != null)
+        {
+            string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(entry + target + source)))[..24];
+            cached = Path.Combine(_cacheDir, $"{entry}-{key}.cso");
+            try { if (File.Exists(cached)) return File.ReadAllBytes(cached); } catch { }
+        }
+        byte[] bytecode = CompileUncached(source, entry, target);
+        if (cached != null) try { Directory.CreateDirectory(_cacheDir!); File.WriteAllBytes(cached, bytecode); } catch { }
+        return bytecode;
+    }
+
+    static byte[] CompileUncached(string source, string entry, string target)
     {
         byte[] src = Encoding.UTF8.GetBytes(source);
         IntPtr code = 0, errors = 0;
@@ -272,9 +313,9 @@ internal sealed unsafe class GpuRenderer : IDisposable
         Array.Clear(_timers);
         Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out);
         Drop(ref _alphaBlend); Drop(ref _opaque); Drop(ref _depthOn); Drop(ref _depthOff); Drop(ref _raster);
-        Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _materials);
+        Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _materials); Drop(ref _liquids);
         Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve);
-        for (int i = 0; i < 4; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
+        for (int i = 0; i < 5; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
         Drop(ref _deferred); Drop(ref _device); _immediate = null; _w = _h = 0;
     }
 

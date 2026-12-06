@@ -16,7 +16,7 @@ public sealed class SceneRenderer
     {
         StudioLighting.Tick(time);
         EnvironmentLighting.Refresh(time);
-        var ctx = new MaterialContext(time, PixelScale(screenSize), globalAlpha, (int)screenSize.X, (int)screenSize.Y);
+        var ctx = new MaterialContext(time, PixelScale(screenSize), globalAlpha, (int)screenSize.X, (int)screenSize.Y, scene.Gpu);
         MeshDraw.AbortBatch();
 
         if (!scene.Vignette.Over) DrawVignette(dl, scene, screenSize, globalAlpha);
@@ -118,7 +118,6 @@ public sealed class SceneRenderer
         }
 
         FrameProbe.Mark(FrameProbe.Phase.Strokes);
-        bool gpuPlaced = false;  // the GPU picture goes in once, where the first GPU stroke would have been
         for (int i = 0; i < scene.Strokes.Count; i++)
         {
             var s = scene.Strokes[i];
@@ -134,11 +133,7 @@ public sealed class SceneRenderer
                 if (DrawGuard.Allowed(stroke, s.Owner))
                 {
                     DrawGuard.Probe?.Invoke(stroke!);
-                    if (scene.Gpu.Enabled && stroke is IGpuStroke gs && gs.Submit(scene.Gpu, in s, in ctx))
-                    {
-                        if (!gpuPlaced) { scene.Gpu.Place?.Invoke(dl); gpuPlaced = true; }
-                    }
-                    else if (layered >= 0) ((ICoatLayeredHost)stroke!).DrawWithCoat(dl, in s, in ctx, scene.Coats[layered].Coat, scene.Coats[layered].Alpha);
+                    if (layered >= 0) ((ICoatLayeredHost)stroke!).DrawWithCoat(dl, in s, in ctx, scene.Coats[layered].Coat, scene.Coats[layered].Alpha);
                     else stroke!.Draw(dl, in s, in ctx);
                     DrawGuard.Ok(stroke!, s.Owner);
                 }

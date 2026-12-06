@@ -66,10 +66,6 @@ public sealed class ConfigWindow : Window
         bool hideCutscenes = _config.HideDuringCutscenes;
         if (ImGui.Checkbox("Hide during cutscenes", ref hideCutscenes)) { _config.HideDuringCutscenes = hideCutscenes; changed = true; }
 
-        bool gpu = _config.UseGpuRendering;
-        if (ImGui.Checkbox("GPU rendering (experimental)", ref gpu)) { _config.UseGpuRendering = gpu; changed = true; }
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Draws tentacles on the graphics card: smoother, sharper and far lighter on the CPU.\nFalls back by itself if it cannot start. '/realdebuffs gpu' shows its status.");
-
         float intensity = _config.GlobalIntensity;
         float percent = (intensity - Configuration.MinIntensity) / (Configuration.MaxIntensity - Configuration.MinIntensity) * 100f;
         ImGui.SetNextItemWidth(220);

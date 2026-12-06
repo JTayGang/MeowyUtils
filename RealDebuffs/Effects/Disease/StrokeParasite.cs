@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework.Materials;
 
 /// A tentacle as lit 3D geometry: tapered tube, sucker belly, ribbed skin, flowing slime
-public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSurfaceProvider, IGpuStroke
+public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSurfaceProvider
 {
     public string Name => "stroke.parasite";
     public string[] NaturalLanguageWords { get; } = { "tentacle", "tentacles", "tendril", "tendrils", "parasite", "parasites" };
@@ -10,76 +10,22 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     const float MinDiameterFrac = 0.012f, MaxDiameterFrac = 0.180f;
     const float TipFrac = 0.075f;  // diameter at the very tip, as a fraction of the base's
     const int   MaxRows = 1000, MaxPathPoints = 512;
-
-    static readonly Matcap Flesh = new(SurfacePresets.ParasiteFlesh);
-    static readonly Matcap Coat  = new(SurfacePresets.WetCoat);
-
-    // Back and belly multipliers on the flesh matcap: belly paler and yellower, back darker and greener.
-    static readonly Vector3 DorsalTint  = new(0.72f, 0.80f, 0.70f);
-    static readonly Vector3 VentralTint = new(1.22f, 1.14f, 0.92f);
-
-    /// The half vector between the key light and the viewer: where a highlight sits on a surface.
-    static StudioLightRig _lighting = StudioLighting.Default;
-    static Vector3 KeyHalf = Vector3.Normalize(_lighting.Key + Vector3.UnitZ);
-    static Vector3 FillHalf = Vector3.Normalize(_lighting.Fill + Vector3.UnitZ);
-    static int _lightingVersion = -1;
-
-    static void RefreshLighting()
-    {
-        int version = StudioLighting.Version;
-        if (_lightingVersion == version) return;
-        _lightingVersion = version;
-        _lighting = StudioLighting.Current;
-        KeyHalf = Vector3.Normalize(_lighting.Key + Vector3.UnitZ);
-        FillHalf = Vector3.Normalize(_lighting.Fill + Vector3.UnitZ);
-    }
-
-    // Vertex relief: separated capsule papillae on the dorsal surface; the sucker belly stays smooth.
-    const float CupSegPerPx = 0.90f;
-    const float BumpHeightFrac = 0.16f, BumpTilt = 1.15f, BumpDisplacement = 1.00f;
+    const float BumpHeightFrac = 0.16f, BumpDisplacement = 1.00f;
     // Margin beyond each sucker's outer edge, then relief fades in over the dorsal surface.
     static readonly float VentralSmoothCos = MathF.Cos(SuckerRowAngle + MathF.Asin(SuckerRadiusFrac) + 0.10f);
     const float VentralFadeCos = 0.55f;
 
-    /// Level of detail: columns across the visible half (even in ANGLE), rows along the length.
-    sealed class Tier
-    {
-        public readonly int Cols;
-        public readonly float StepFrac;  // row spacing, in diameters
-        public readonly int SuckerSegs;  // 0 = no suckers at this size
-        public readonly float[] Sin, Cos, Theta;
-
-        public Tier(int cols, float stepFrac, int suckerSegs)
-        {
-            Cols = cols; StepFrac = stepFrac; SuckerSegs = suckerSegs;
-
-            Sin = new float[cols]; Cos = new float[cols]; Theta = new float[cols];
-            for (int c = 0; c < cols; c++)
-            {
-                float th = PI * (c / (cols - 1f) - 0.5f);
-                Theta[c] = th; Sin[c] = MathF.Sin(th); Cos[c] = MathF.Cos(th);
-            }
-            Sin[0] = -1f; Sin[cols - 1] = 1f; Cos[0] = 0f; Cos[cols - 1] = 0f;
-        }
-    }
-
-    static readonly Tier Thick  = new(65, 0.06f, 24); // close-up mesh resolves the small relief
-    static readonly Tier Full   = new(41, 0.09f, 16);
-    static readonly Tier Fine   = new(25, 0.12f, 12);
-    static readonly Tier Medium = new(7,  0.32f, 0);
-    static readonly Tier Coarse = new(5,  0.46f, 0);
+    /// Row spacing (in diameters) the relief wave is tuned to at this size; 0 = too small for relief and cups.
+    static float ReliefStepFrac(float diameter, float px) => diameter >= 70f * px ? 0.06f : diameter >= 22f * px ? 0.09f : diameter >= 15f * px ? 0.12f : 0f;
 
     /// Everything about how this particular tentacle looks, resolved once per Draw.
     struct Look
     {
         public float Diameter, Radius, Fog, Agit, Alpha;
-        public uint  AlphaBits;
-        public bool  Overridden;
-        public float Dye;
-        public float Detail;  // 0..1: how much mesh relief is worth building at this size
+        public float Detail;  // 0..1: how much relief is worth having at this size
     }
 
-    /// One cross-section: what a vertex needs that doesn't depend on its column.
+    /// One cross-section: what the GPU and the coat chart need to know about it.
     struct Row
     {
         public Vector2 P, T;
@@ -91,9 +37,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         public float Tone;  // slow brightness drift along the strand
         public float Wet;  // 0..1 slime coverage
         public float LumpTilt;  // axial normal tilt from the slime lumps
-        public float Feather;
-        public float Glint, GlintX;  // key-light highlight strip on this row: strength
-        public float Glint2, GlintX2;  // the same for the cooler fill light
         public float WX, WRing, BumpAmp;  // relief field: along-strand coordinate and ring radius in cell units
         public bool  On;  // on screen: only these rows are shaded
     }
@@ -111,10 +54,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
 
     RowParams _rp;
     readonly Row[] _rows = new Row[MaxRows];
-    const int MaxCols = 65;
-    readonly float[] _hgt = new float[MaxRows * MaxCols]; // actual vertex displacement per row and column
     readonly PathRows _path = new(MaxPathPoints);
-    float _screenW, _screenH;
 
     // The strand's profile: shared by the drawing and by RadiusAt
 
@@ -133,35 +73,8 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         return Max(0.5f, 0.5f * diameter * Taper(arc / total, s.Closed));
     }
 
-    // Draw
-
-    // Frame budget: a tentacle's mesh build is the whole cost of drawing it, and tentacles move slowly.
-
-    /// Milliseconds per frame this material may spend building tentacles; 0 = build all every frame.
-    public static float BudgetMs = 1.5f;
-
-    /// The longest a tentacle's picture may be left as it was, in seconds.
-    public static float MaxStaleSeconds = 0.034f;
-
-    const int MaxInterval = 3, MaxStaleFrames = 3;
-
-    sealed class Cached
-    {
-        public readonly MeshDraw.MeshCache Mesh = new();
-        public float Seen, CostMs = 0.2f;  // CostMs: what building this tentacle takes, smoothed
-        public int BuiltFrame, Phase;  // Phase: which of the _interval frames this one is rebuilt on
-    }
-
-    readonly Dictionary<int, Cached> _cache = new();
-    readonly List<int> _cacheStale = new();
-    readonly List<Cached> _planned = new();
-    float _frameTime = float.NaN, _cacheSweep;
-    int _frameNo, _slot, _slotsLastFrame, _interval = 1;
-    double _buildMsEma = 0.2;  // per tentacle, smoothed
-    float _frameDt = 1f / 60f;  // smoothed time between frames
-
     Coat? _layerCoat;
-    float _layerAlpha;
+    readonly Dictionary<int, Coat> _cupCoats = new();  // the cups' coats this draw, by the cup's place in the list of sites
 
     /// Any matter: the coat lies on the body, behind near-side suckers and in front of far-side ones.
     public bool Layers(Coat coat) => true;
@@ -169,7 +82,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     /// Charts: the body (chart 1) and one per cup's skirt and rim; the body is the layer, the cups' are read for their film.
     public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
     {
-        _layerCoat = coat.ChartId >= CupChartBase ? null : coat; _layerAlpha = alpha; _cupCoats.Clear();
+        _layerCoat = coat.ChartId >= CupChartBase ? null : coat; _cupCoats.Clear();
         if (coat.Siblings is { } parts)
             foreach (var c in parts)
             {
@@ -181,161 +94,94 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     }
 
     public bool Carries(Coat coat, Coat layered) => coat.Siblings != null && ReferenceEquals(coat.Siblings, layered.Siblings);
-    readonly Dictionary<int, Coat> _cupCoats = new();  // the cups' coats this draw, by the cup's place in the list of sites
+
+    // Drawing: the GPU does it. This packs the body's cross-sections, the cups' places and the coat's film for Gpu3D.hlsl.
+
+    const float GpuRowFrac = 0.25f;  // body rows every quarter diameter; everything finer is the shader's
 
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
     {
-        float budget = BudgetMs;
-        if (budget <= 0f) { DrawBuild(dl, in s, in ctx); return; }
-
-        if (ctx.Time != _frameTime) NewFrame(ctx.Time, budget);
-        _slot++;
-
-        int key = unchecked(s.Seed * 31 + (int)s.Owner);
-        if (!_cache.TryGetValue(key, out Cached? c)) { c = new(); _cache[key] = c; }
-        c.Seen = ctx.Time;
-
-        bool due = !c.Mesh.Valid || _interval <= 1 || (_frameNo + c.Phase) % _interval == 0 || _frameNo - c.BuiltFrame >= MaxStaleFrames;
-        if (!due)
-        {
-            MeshDraw.Replay(dl, c.Mesh);
-            return;
-        }
-
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        MeshDraw.BeginRecord(c.Mesh);
-        DrawBuild(dl, in s, in ctx);
-        MeshDraw.EndRecord();
-        c.BuiltFrame = _frameNo;
-        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        _buildMsEma += (ms - _buildMsEma) * 0.04;
-        c.CostMs += ((float)ms - c.CostMs) * 0.15f;
-    }
-
-    void NewFrame(float time, float budget)
-    {
-        float step = time - _frameTime;  // NaN on the first frame
-        if (step > 0f && step < 0.25f) _frameDt += (step - _frameDt) * 0.1f;
-        _slotsLastFrame = _slot;
-        _slot = 0;
-        _frameTime = time;
-        _frameNo++;
-
-        if (_slotsLastFrame > 0)
-        {
-            double full = _buildMsEma * _slotsLastFrame;  // what building every tentacle this frame would cost
-            int cap = Math.Clamp((int)(MaxStaleSeconds / Max(_frameDt, 1e-3f)), 1, MaxInterval);  // fps-aware: a picture held for N frames must not be held too long
-            int want = Math.Clamp((int)Math.Ceiling(full / budget), 1, cap);
-            if (want > _interval) _interval = want;
-            else if (want < _interval && (_interval > cap || full / (_interval - 1) < budget * 0.85)) _interval--;  // relax once the cheaper plan still sits comfortably under budget
-        }
-
-        if (_interval > 1 && (_frameNo % 8 == 0 || _planInterval != _interval)) Plan();
-
-        if (time - _cacheSweep > 1f)  // forget tentacles that have gone
-        {
-            _cacheSweep = time;
-            _cacheStale.Clear();
-            foreach (var kv in _cache) if (time - kv.Value.Seen > 1.5f) _cacheStale.Add(kv.Key);
-            foreach (int k in _cacheStale) _cache.Remove(k);
-        }
-    }
-
-    int _planInterval;
-
-    /// Gives each live tentacle a rebuild phase so the cost is level from frame to frame: the dearest first
-    void Plan()
-    {
-        _planInterval = _interval;
-        _planned.Clear();
-        foreach (var kv in _cache) if (_frameTime - kv.Value.Seen < 0.25f) _planned.Add(kv.Value);
-        _planned.Sort((a, b) => b.CostMs.CompareTo(a.CostMs));
-        Span<float> load = stackalloc float[MaxInterval];
-        load.Clear();
-        foreach (Cached c in _planned)
-        {
-            int best = 0;
-            for (int k = 1; k < _interval; k++) if (load[k] < load[best]) best = k;
-            c.Phase = best;
-            load[best] += c.CostMs;
-        }
-    }
-
-    // GPU path
-
-    const float GpuRowFrac = 0.25f;  // body rows every quarter diameter on the GPU path
-
-    /// Packs the body's cross-sections (cut coarsely: the GPU adds relief) and the cups' places for Gpu3D.hlsl; false = draw normally.
-    public bool Submit(GpuBatch gpu, in StrokePrimitive s, in MaterialContext ctx)
-    {
+        var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
-        if (s.Closed || ColorOverrideActive) return false;
-        if (s.Path.Count < 2 || alpha <= 0.004f) return true;
-        if (!Setup(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, ctx.ScreenW, ctx.ScreenH, false, 0f,
-                   out Tier tier, out Look look, out RowParams rp, out Cut cut)) return true;
+        if (gpu is not { Ready: true } || s.Path.Count < 2 || alpha <= 0.004f) return;
+        if (!Setup(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, ctx.ScreenW, ctx.ScreenH, out Look look, out RowParams rp, out Cut cut)) return;
         _rp = rp;
+        var chartCut = cut;  // the chart's rows: the film is sampled where the coat simulation lives
         cut.BodyRows = Math.Max(1, (int)Ceiling((cut.BodyEnd - cut.BodyStart) / Max(rp.Diameter * GpuRowFrac, 6f * rp.Px)));
         int n = BuildRows(in cut, in look);
-        if (n < 2 || !gpu.BeginTube(0, gpu.TubeCount * GpuBatch.LayerPx, alpha, rp.BumpOff * 0.37f + 5.3f, rp.BumpWave, look.Dye, look.Fog, look.Agit)) return true;
+        float px = rp.Px;
 
+        var spec = new GpuBatch.TubeSpec
+        {
+            Z = gpu.TubeCount * GpuBatch.LayerPx, Alpha = alpha, ReliefOy = rp.BumpOff * 0.37f + 5.3f, BumpWave = rp.BumpWave, Diameter = rp.Diameter,
+            Fog = look.Fog, Agit = look.Agit, Seed = s.Seed & 0xFFFF, Px = px, Recolour = ColorOverrideParams,
+        };
+        bool film = false;
+        Span<float> thick = stackalloc float[ChartMaxRows * ChartSectors], arc = stackalloc float[ChartMaxRows];
+        int R = 0;
+        if (_layerCoat is { Matter: LiquidMatter lm } body && body.N >= 2 && body.N <= ChartMaxRows && body.V == ChartSectors)
+        {
+            R = body.N; float maxTh = 0f;
+            for (int c = 0; c < R * ChartSectors; c++) { thick[c] = body.M[c] / body.A[c]; maxTh = Max(maxTh, thick[c]); }
+            var ph = lm.Physics; var look2 = lm.Look;
+            if (maxTh >= 0.25f * ph.Hold * px)
+            {
+                film = true;
+                int nb = chartCut.BodyRows + (rp.Closed ? 0 : 1);
+                for (int r = 0; r < R; r++) arc[r] = chartCut.Arc(CoatDraw.PickRow(r, R, nb, rp.Closed));
+                spec.Hold = ph.Hold * px; spec.MaxDraw = Min(ph.MaxThick, 2.5f * ph.Hold) * px; spec.Dry = ph.WetMin * spec.Hold;
+                spec.FilmSlot = gpu.Liquid(new(look2.Thin, look2.Opacity), new(look2.Deep, look2.EdgeOpacity), new(look2.Gloss, look2.Caustic, look2.Env, ph.Absorb));
+                PushColorOverride(body.Color); spec.FilmRecolour = ColorOverrideParams; PopColorOverride();
+            }
+        }
+        if (!gpu.BeginTube(in spec)) return;
+        gpu.PlaceOnce(dl);
+
+        Span<float> sectors = stackalloc float[ChartSectors];
+        int rr = 0;
         for (int i = 0; i < n; i++)
         {
             ref readonly Row r = ref _rows[i];
+            int row = gpu.RowCount;
             gpu.AddRow(r.P, r.Radius, r.Arc, r.T, r.SinA, r.CapW, r.Psi, r.Wet, r.Tone, r.LumpTilt, r.WX, r.WRing, r.BumpAmp, r.CapAxial);
+            if (!film) continue;
+            while (rr < R - 2 && r.Arc > arc[rr + 1]) rr++;
+            int ra = rr, rb = rr + 1;
+            float span = arc[rb] - arc[ra], t = span > 1e-4f ? Saturate((r.Arc - arc[ra]) / span) : 0f;
+            if (rp.Closed && r.Arc > arc[R - 1]) { ra = R - 1; rb = 0; span = arc[0] + rp.Total - arc[R - 1]; t = span > 1e-4f ? Saturate((r.Arc - arc[R - 1]) / span) : 0f; }
+            for (int k = 0; k < ChartSectors; k++) sectors[k] = Lerp(thick[ra * ChartSectors + k], thick[rb * ChartSectors + k], t);
+            gpu.SetFilm(row, sectors);
         }
 
-        if (tier.SuckerSegs > 0)
+        if (look.Diameter >= 15f * px)
         {
             var sites = new SuckerSites(_profileN, in rp);
-            for (int cups = 0; cups < MaxCups && sites.Next(out float u, out int belt); )
+            Span<float> cell = stackalloc float[CupCells];
+            int ordinal = -1, cups = 0;
+            while (sites.Next(out float u, out int belt) && (cups < MaxCups || (!rp.Closed && belt == 1)))  // an open arm checks the count once per pair
             {
+                ordinal++;
                 float k = CupScale(in rp, u, out float refR), rc = SuckerRadiusFrac * refR * k;
                 if (k < 0.02f || rc < 1f) continue;
-                gpu.AddCup(u * rp.Total, belt == 0 ? 1f : -1f, rc);
+                ReadOnlySpan<float> cupFilm = cell[..0];
+                if (film && _cupCoats.TryGetValue(ordinal, out Coat? cc) && cc.Matter is LiquidMatter cl && cc.N == CupRows && cc.V == CupSectors)
+                {
+                    float maxTh = 0f;
+                    for (int i = 0; i < CupCells; i++) { cell[i] = cc.M[i] / cc.A[i]; maxTh = Max(maxTh, cell[i]); }
+                    if (maxTh >= 0.25f * cl.Physics.Hold * px) cupFilm = cell;
+                }
+                gpu.AddCup(u * rp.Total, belt == 0 ? 1f : -1f, rc, cupFilm);
                 cups++;
             }
         }
 
         float wave = rp.BumpWave;
-        gpu.EndTube(wave > 0f ? Max(3f * rp.Px, 0.4f * wave) : 6f * rp.Px, wave > 0f ? Max(2.5f * rp.Px, 0.25f * wave) : 6f * rp.Px, rp.Radius * 1.4f);
-        return true;
-    }
+        gpu.EndTube(wave > 0f ? Max(3f * px, 0.4f * wave) : 6f * px, wave > 0f ? Max(2.5f * px, 0.25f * wave) : 6f * px, rp.Radius * 1.4f);
 
-    void DrawBuild(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
-    {
-        RefreshLighting();
-        var path = s.Path;
-        float alpha = s.Brightness * ctx.Alpha;
-        if (path.Count < 2 || alpha <= 0.004f) return;
-
-        _screenW = ctx.ScreenW;
-        _screenH = ctx.ScreenH;
-        if (!Setup(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, ctx.ScreenW, ctx.ScreenH, ColorOverrideActive, ColorOverrideChroma,
-                   out Tier tier, out Look look, out RowParams rp, out Cut cut)) return;
-        _rp = rp;
-        int n = BuildRows(in cut, in look);
-        if (n < 2) return;
-
-        float px = ctx.ScreenScale, depth = Saturate(s.Depth), radius = look.Radius, reveal = cut.Reveal, total = cut.Total, visibleLen = cut.VisibleLen;
-        bool closed = cut.Closed;
-
-        int cups = tier.SuckerSegs > 0 ? BuildSuckers(path, tier, in look) : 0;
-        if (cups > 0 && _cupCoats.Count > 0 && _layerCoat != null) ApplyCupFilm(in ctx);
-        Vector2 cupUv = MeshDraw.WhiteUv(ctx.Time);
-
-        DrawShadow(dl, n, depth, alpha, in ctx);
-        if (cups > 0) FlushCups(dl, behind: true, cupUv);  // far-side cups: the body hides them except past its edge
-        DrawBody(dl, n, tier, in look, in ctx);
-        DrawGlints(dl, n, in look, in ctx);
-        if (!closed && _rp.BumpWave > 0f) DrawSparkles(dl, n, cupUv, in look);
-        if (_layerCoat != null && !DrawFilm(dl, n, tier, in look, in ctx, _layerCoat, _layerAlpha, closed, total))
-            _layerCoat.DrawLayer(dl, _layerAlpha, in ctx);  // over the body, under the near-side suckers
-        if (cups > 0) FlushCups(dl, behind: false, cupUv);  // cups on this side, over the body and its highlights
-
-        if (s.TipFlare > 0.001f && !closed)
+        if (s.TipFlare > 0.001f && !rp.Closed)
         {
-            path.SampleAtArc(visibleLen, out Vector2 tip, out _);
-            DrawTip(dl, tip, Max(radius * Taper(reveal, false), 1.6f * px), Saturate(s.TipFlare), in look, in ctx);
+            s.Path.SampleAtArc(cut.VisibleLen, out Vector2 tip, out _);
+            DrawTip(dl, tip, Max(look.Radius * Taper(cut.Reveal, false), 1.6f * px), Saturate(s.TipFlare), in look, in ctx);
         }
     }
 
@@ -354,10 +200,10 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     }
 
     /// This tentacle's size, detail, look, row parameters and cut, for drawing and the chart alike (false = nothing to show).
-    bool Setup(in StrokePrimitive s, float px, float shortSide, float time, float alpha, float screenW, float screenH, bool overridden, float dye,
-               out Tier tier, out Look look, out RowParams rp, out Cut cut)
+    bool Setup(in StrokePrimitive s, float px, float shortSide, float time, float alpha, float screenW, float screenH,
+               out Look look, out RowParams rp, out Cut cut)
     {
-        tier = Coarse; look = default; rp = default; cut = default;
+        look = default; rp = default; cut = default;
         var path = s.Path;
         float reveal = Saturate(s.Reveal);
         if (reveal <= 0.001f) return false;
@@ -373,7 +219,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         float visibleLen = total * reveal;
         if (visibleLen < diameter * 0.8f) return false;
 
-        tier = diameter >= 70f * px ? Thick : (diameter >= 22f * px ? Full : (diameter >= 15f * px ? Fine : (diameter >= 9f * px ? Medium : Coarse)));
+        float stepFrac = ReliefStepFrac(diameter, px);
 
         look = new Look
         {
@@ -382,17 +228,14 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
             Fog = 0.55f * depth,
             Agit = agit,
             Alpha = alpha,
-            AlphaBits = (uint)(int)(255f * (alpha > 0f ? (alpha < 1f ? alpha : 1f) : 0f)) << 24,
-            Overridden = overridden,
-            Dye = dye,
             Detail = Math.Clamp(diameter / (22f * px), 0.4f, 1f),
         };
 
         int pn = Math.Min(path.Count, MaxPathPoints);
         _path.Prepare(path, pn, closed);
 
-        // Rows are cut finely enough to carry the highlight breakup and mesh relief
-        float step = Math.Clamp(diameter * tier.StepFrac, 3.5f * px, 7.5f * px);
+        // Rows are cut finely enough for the coat chart to read the relief; the GPU recuts them coarser
+        float step = Math.Clamp(diameter * (stepFrac > 0f ? stepFrac : 0.32f), 3.5f * px, 7.5f * px);
 
         // how this tentacle moves and looks, reseeded from its seed
         path.SampleAtArc(0f, out Vector2 basePos, out _);
@@ -420,7 +263,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
             WobbleRate = Rate(diameter * 6.4f), ToneRateA = Rate(diameter * 4.3f), ToneRateB = Rate(diameter * 9.1f),
             PitchRate = Rate(diameter * 13f), TwistRate = Rate(diameter * 40f),
             // Surface relief.
-            BumpWave = (!closed && tier.Cols >= 11) ? Max(2.60f * step, 0.10f * diameter) : 0f,
+            BumpWave = (!closed && stepFrac > 0f) ? Max(2.60f * step, 0.10f * diameter) : 0f,
             BumpOff = HashRange(seed + 91, 0f, 200f),
         };
 
@@ -444,7 +287,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     }
 
     int _bodyFirst, _bodyEnd;  // the body's rows in _rows, as BuildRows laid them
-    bool _bumps;  // this build has geometric relief in _hgt
 
     int BuildRows(in Cut c, in Look look)
     {
@@ -532,7 +374,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     public void BuildCoatSurfaces(in StrokePrimitive s, in CoatBuildContext ctx, CoatCharts charts)
     {
         if (s.Path.Count < 2) return;
-        if (!Setup(in s, ctx.Px, ctx.ShortSide, ctx.Time, 1f, 1e9f, 1e9f, false, 0f, out _, out Look look, out RowParams rp, out Cut cut)) return;
+        if (!Setup(in s, ctx.Px, ctx.ShortSide, ctx.Time, 1f, 1e9f, 1e9f, out Look look, out RowParams rp, out Cut cut)) return;
         rp.Margin = 1e9f;  // every chart row is cut whole, on screen or not
 
         bool closed = cut.Closed;
@@ -611,8 +453,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     internal const int CupRows = 3, CupSectors = 6, CupCells = CupRows * CupSectors;
     static readonly int[] CupChartRing = { 2, 5, 6 };  // the built rings the rows sit on: the skirt's foot, the skirt, the crest, the rim inside it
     static readonly float[] CupRowPool = { 0.8f, -1f, 0.6f };  // the foot is a fillet (pools), the crest a ridge (sheds), the rim inside it slopes to the cavity
-    static readonly float[] CupRingRow = { 0f, 0f, 0f, 1f / 3f, 2f / 3f, 1f, 2f, 2f };  // each built ring's place among the chart's rows; the contact shadow (0, 1) has no film
-    const int LastFilmRing = 7;  // film reaches this ring, at half strength, so the lip has no hard edge
     const float CupChartMinRc = 12f;  // cups smaller than this many px of radius keep the generic gloss: a film on them is too small to see
     const float CupSupply = 0.4f;  // a cup chart's supply, against a strand's
 
@@ -706,80 +546,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         }
     }
 
-    /// What the film pass needs of a cup the draw just built.
-    readonly struct CupRec
-    {
-        public readonly int Vb, Segs, Ordinal;
-        public CupRec(int vb, int segs, int ordinal) { Vb = vb; Segs = segs; Ordinal = ordinal; }
-    }
-    readonly CupRec[] _cupRec = new CupRec[MaxCups + 2];
-    int _nCupRec, _curOrdinal;
-
-    /// Blends each charted cup's film into its skirt and rim vertex colours, so it sorts and hides with the cup's quads.
-    void ApplyCupFilm(in MaterialContext ctx)
-    {
-        float a = Min(1f, _layerAlpha * ctx.Alpha);
-        Span<float> th = stackalloc float[CupCells], rowTh = stackalloc float[CupSectors];
-#if REALDEBUFFS_PROFILE
-        long seen = 0, shown = 0;
-#endif
-        PushColorOverride(_layerCoat!.Color);
-        try
-        {
-            for (int c = 0; c < _nCupRec; c++)
-            {
-                ref readonly CupRec rec = ref _cupRec[c];
-                if (!_cupCoats.TryGetValue(rec.Ordinal, out Coat? coat) || coat.Matter is not LiquidMatter lm || coat.N != CupRows || coat.V != CupSectors) continue;
-                float px = coat.Px, hold = lm.Physics.Hold * px, dry = lm.Physics.WetMin * hold, maxTh = 0f;
-                for (int i = 0; i < CupCells; i++) { th[i] = coat.M[i] / coat.A[i]; maxTh = Max(maxTh, th[i]); }
-                if (maxTh < 0.25f * hold) continue;  // nothing to see yet
-
-                int segs = rec.Segs, stride = segs + 1;
-                for (int j = FirstFlesh; j <= LastFilmRing; j++)
-                {
-                    float coord = CupRingRow[j];
-                    int r0 = Math.Min((int)coord, CupRows - 2);
-                    float t = coord - r0, ringK = j == LastFilmRing ? 0.5f : 1f;
-                    for (int k = 0; k < CupSectors; k++) rowTh[k] = Lerp(th[r0 * CupSectors + k], th[(r0 + 1) * CupSectors + k], t);
-                    for (int i = 0; i < stride; i++)
-                    {
-                        float q = i * (float)CupSectors / segs;
-                        q -= Floor(q / CupSectors) * CupSectors;
-                        int k0 = Math.Min((int)q, CupSectors - 1), k1 = k0 + 1 == CupSectors ? 0 : k0 + 1;
-                        float thick = Lerp(rowTh[k0], rowTh[k1], q - k0);
-#if REALDEBUFFS_PROFILE
-                        seen++;
-#endif
-                        if (thick <= 0.5f * dry) continue;  // bare: the cup's own colour shows
-
-                        int v = rec.Vb + j * stride + i;
-                        uint film = lm.FilmShade(new(_cupNx[v], _cupNy[v], _cupNz[v]), thick, px, a, 1f, dry);
-#if REALDEBUFFS_PROFILE
-                        if ((film >> 24) >= 13) shown++;
-#endif
-                        _cupCol[v] = Over(_cupCol[v], film, ringK);
-                    }
-                }
-            }
-        }
-        finally { PopColorOverride(); }
-#if REALDEBUFFS_PROFILE
-        CupFilmSeen += seen; CupFilmShown += shown;
-#endif
-    }
-
-    /// The film's colour over a cup vertex's, by film opacity (and the cup's, so a fading tip takes less); alpha stays the cup's.
-    static uint Over(uint under, uint film, float k)
-    {
-        float fa = (film >> 24) * (1f / 255f) * ((under >> 24) * (1f / 255f)) * k;
-        if (fa <= 0.002f) return under;
-        float ia = 1f - fa;
-        uint r = (uint)((under & 0xFF) * ia + (film & 0xFF) * fa + 0.5f);
-        uint g = (uint)(((under >> 8) & 0xFF) * ia + ((film >> 8) & 0xFF) * fa + 0.5f);
-        uint b = (uint)(((under >> 16) & 0xFF) * ia + ((film >> 16) & 0xFF) * fa + 0.5f);
-        return (under & 0xFF000000u) | (b << 16) | (g << 8) | r;
-    }
-
     // Supply map: where liquid wells up
     const float SuckerSource = 1f, GlandSource = 2f;  // strength of a sucker's base and of a gland (only ratios matter: the coat fixes the chart's total supply)
     const float GlandSpacing = 2.4f;  // diameters of arm per gland
@@ -849,112 +615,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         return (lo, hi, span > 1e-4f ? Saturate((arc - ch.UPos[lo]) / span) : 0f);
     }
 
-    /// The coat's film as a mesh over the body's columns, thickness lerped from the chart (false = no chart: the generic band draws).
-    bool DrawFilm(ImDrawListPtr dl, int rowCount, Tier tier, in Look look, in MaterialContext ctx, Coat coat, float coatAlpha, bool closed, float total)
-    {
-        if (coat.Matter is not LiquidMatter lm) return false;
-        int R = coat.N, V = coat.V;
-        if (R < 2 || V != ChartSectors || R > ChartMaxRows) return false;
-        float px = coat.Px;
-
-        Span<float> thick = stackalloc float[R * V];
-        float maxTh = CoatDraw.FilmThickness(coat, thick);
-        if (maxTh < 0.25f * lm.Physics.Hold * px) return true;  // nothing to see yet
-
-        int nb = _bodyEnd - _bodyFirst - (closed ? 1 : 0);
-        if (nb < 2) return false;
-        Span<float> arc = stackalloc float[R];
-        for (int r = 0; r < R; r++) arc[r] = _rows[_bodyFirst + CoatDraw.PickRow(r, R, nb, closed)].Arc;
-
-        int nc = tier.Cols;
-        int chunkRows = MeshDraw.MaxVerts / nc;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-        float a = Min(1f, coatAlpha * ctx.Alpha);
-        Span<float> rowTh = stackalloc float[V], theta = stackalloc float[nc];
-        for (int c = 0; c < nc; c++) theta[c] = Atan2(tier.Sin[c], tier.Cos[c]);
-        float hold = lm.Physics.Hold * px, maxDraw = Min(lm.Physics.MaxThick, 2.5f * lm.Physics.Hold) * px;
-        float dry = lm.Physics.WetMin * hold;  // where the film is thinner than the liquid wets, the skin shows
-        float[]? hgt = _bumps ? _hgt : null;
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-#if REALDEBUFFS_PROFILE
-        long verts = 0, clear = 0;
-#endif
-
-        PushColorOverride(coat.Color);
-        try
-        {
-            // the film varies slowly: rows about 0.42 diameters apart; the last row always counts
-            int fs = Math.Max(1, (int)Round(0.42f / tier.StepFrac));
-            int m = (rowCount - 1 + fs - 1) / fs + 1;
-            int rr = 0;
-            int j0 = 0;
-            while (j0 < m - 1)
-            {
-                int j1 = Math.Min(j0 + chunkRows - 1, m - 1);
-                bool any = false;
-                for (int j = j0; j <= j1; j++) if (_rows[Math.Min(j * fs, rowCount - 1)].On) { any = true; break; }
-
-                if (any)
-                {
-                    int vb = 0;
-                    for (int j = j0; j <= j1; j++, vb += nc)
-                    {
-                        int ri = Math.Min(j * fs, rowCount - 1);
-                        ref readonly Row row = ref _rows[ri];
-                        if (!row.On)
-                        {
-                            for (int c = 0; c < nc; c++) { outP[vb + c] = row.P; outC[vb + c] = 0u; }
-                            continue;
-                        }
-
-                        // the chart rows either side of this cross-section, by arc
-                        CoatDraw.RowsAround(arc, ref rr, row.Arc, closed, total, out int ra, out int rb, out float t);
-                        for (int k = 0; k < V; k++) rowTh[k] = Lerp(thick[ra * V + k], thick[rb * V + k], t);
-
-                        Vector2 T = row.T, perp = new(-T.Y, T.X);
-                        for (int c = 0; c < nc; c++)
-                        {
-                            float u = tier.Sin[c], co = tier.Cos[c];
-                            float hw = hgt != null && row.BumpAmp > 0f ? hgt[ri * nc + c] * row.BumpAmp : 0f;
-                            Vector2 pos = row.P + perp * (u * (row.Radius + hw * BumpDisplacement));
-                            float across = u * row.CapW, along = row.CapAxial + (row.LumpTilt - row.SinA * co) * row.CapW;
-                            float nx = perp.X * across + T.X * along, ny = perp.Y * across + T.Y * along, nz = row.CosA * co * row.CapW;
-                            float inv = 1f / Sqrt(nx * nx + ny * ny + nz * nz + 1e-6f);
-                            nx *= inv; ny *= inv; nz *= inv;
-
-                            float q = (theta[c] + row.Psi) / Tau * V;  // this column's body angle, in sectors
-                            q -= Floor(q / V) * V;
-                            int k0 = Math.Min((int)q, V - 1), k1 = k0 + 1 == V ? 0 : k0 + 1;
-                            float th = Lerp(rowTh[k0], rowTh[k1], q - k0);
-
-                            outP[vb + c] = pos + new Vector2(nx, ny) * (StrokeRope.FilmOffset(th, hold, maxDraw) * 0.9f);
-                            uint shade = lm.FilmShade(new(nx, ny, nz), th, px, a, CoatDraw.Soft(u, 0.6f), dry);
-#if REALDEBUFFS_PROFILE
-                            verts++; if ((shade >> 24) < 13) clear++;
-#endif
-                            outC[vb + c] = shade;
-                        }
-                    }
-                    MeshDraw.Grid(dl, nc - 1, j1 - j0, uv);
-                }
-
-                if (j1 == j0) break;
-                j0 = j1;  // the seam row is shared, so chunks join exactly
-            }
-        }
-        finally { PopColorOverride(); }
-#if REALDEBUFFS_PROFILE
-        FilmVerts += verts; FilmBare += clear;
-#endif
-        return true;
-    }
-
-#if REALDEBUFFS_PROFILE
-    internal static long FilmVerts, FilmBare;  // film mesh vertices drawn, and those under 5% opaque (harness builds only)
-    internal static long CupFilmSeen, CupFilmShown;  // cup vertices of charted cups, and those the film covers at 5% opacity or more (harness builds only)
-#endif
-
     /// Per cross-section state: width, belly line, wetness, highlights, skin coordinates.
     static void FillRow(ref Row r, in RowParams p, in Look look)
     {
@@ -970,8 +630,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         {
             // Unseen, but the body shades in whole chunks and this row can sit beside a seen one.
             r.Radius = p.Radius * Taper(u, closed) * r.CapW;
-            r.SinA = 0f; r.CosA = 1f; r.Psi = 0f; r.Tone = 1f; r.Wet = 0f; r.LumpTilt = 0f; r.Feather = 0f;
-            r.Glint = r.GlintX = r.Glint2 = r.GlintX2 = 0f;
+            r.SinA = 0f; r.CosA = 1f; r.Psi = 0f; r.Tone = 1f; r.Wet = 0f; r.LumpTilt = 0f;
             r.WX = r.WRing = r.BumpAmp = 0f;
             return;
         }
@@ -1012,19 +671,12 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         r.Psi = psi;
 
         r.Tone = 1f + 0.07f * Sin(Tau * sArc * p.ToneRateA + p.Ph3) + 0.04f * Sin(Tau * sArc * p.ToneRateB + p.Ph1);
-        r.Feather = (1.0f + 2.2f * p.Depth) * p.Px * (1f + 0.4f * Sin(Tau * sArc * p.ToneRateB + p.Ph2));
 
-        // highlight strips: where each light's reflection falls on this stretch of tube
-        float breakup = Smooth((Field(sArc, total, closed, fs * 1.7f, p.OffC, p.Scroll * 1.2f) - 0.30f) / 0.30f);
-        Glint(KeyHalf, r.T, r.SinA, r.CosA, r.Radius, breakup, wetField, 9f, out r.Glint, out r.GlintX);
-        float breakup2 = Smooth((Field(sArc, total, closed, fs * 2.1f, p.OffC + 91f, p.Scroll * 0.9f) - 0.34f) / 0.30f);
-        Glint(FillHalf, r.T, r.SinA, r.CosA, r.Radius, breakup2, wetField, 7f, out r.Glint2, out r.GlintX2);
-
-        // mesh relief
+        // relief: the papilla field, in cell units (the shader draws it; the coat chart reads it)
         if (p.BumpWave > 0f && look.Detail > 0.45f)
         {
             float gate = r.CapW * r.CapW;
-            // Staggered axial capsules are sampled directly into the tube's existing vertices.
+            // Staggered axial capsules: the field the shader draws as ribs and the coat chart reads as pools
             r.WX = sArc / p.BumpWave + p.BumpOff;
             r.WRing = 0.5f * p.Diameter * Taper(u, false) / p.BumpWave;  // the static radius, so the pattern does not breathe with the swell
             r.BumpAmp = BumpHeightFrac * r.Radius * gate;
@@ -1035,20 +687,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
             r.WX = r.WRing = r.BumpAmp = 0f;
         }
 
-    }
-
-    /// Where a light's reflection falls on a tube
-    static void Glint(Vector3 half, Vector2 t, float sinA, float cosA, float radius, float breakup, float wet,
-                              float sharpness, out float strength, out float across)
-    {
-        float along = half.X * t.X + half.Y * t.Y;
-        float hT3 = along * cosA + half.Z * sinA;
-        float hPerp = Sqrt(Max(0f, 1f - hT3 * hT3));
-        if (hPerp <= 0.05f) { strength = 0f; across = 0f; return; }
-
-        float hAcross = half.X * -t.Y + half.Y * t.X;
-        across = Math.Clamp(hAcross / hPerp, -0.95f, 0.95f) * radius;
-        strength = Pow(hPerp, sharpness) * (0.25f + 0.75f * breakup) * wet;
     }
 
     /// A slow 0..1 field along the strand scrolling at scroll px (slime creeping downhill).
@@ -1088,190 +726,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         _path.SampleAt(path, pn, ref seg, s, out p, out t);
     }
 
-    // Shadow: a soft band under the tentacle, narrowing with it
-
-    static readonly float[] ShadowAcross = { -1f, -0.55f, 0f, 0.55f, 1f };
-    static readonly float[] ShadowProfile = { 0f, 0.62f, 1f, 0.62f, 0f };
-
-    void DrawShadow(ImDrawListPtr dl, int rowCount, float depth, float alpha, in MaterialContext ctx)
-    {
-        float a = alpha * 0.42f * (1f - 0.45f * depth) * _lighting.ShadowStrength;
-        if (a <= 0.004f) return;
-
-        const int stride = 5;
-        int chunkRows = MeshDraw.MaxVerts / stride;
-        Vector2 offsetDir = _lighting.ShadowDirection;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-
-        int r0 = 0;
-        while (r0 < rowCount - 1)
-        {
-            int r1 = Math.Min(r0 + chunkRows - 1, rowCount - 1);
-            bool any = false;
-            for (int i = r0; i <= r1; i++) if (_rows[i].On) { any = true; break; }
-
-            if (any)
-            {
-                int v = 0;
-                for (int i = r0; i <= r1; i++)
-                {
-                    ref readonly Row row = ref _rows[i];
-                    Vector2 nrm = new(-row.T.Y, row.T.X);
-                    float reach = row.Radius * 1.25f * (1f - 0.55f * depth) * _lighting.ShadowStrength;
-                    float hw = row.Radius * 0.95f;
-                    float soft = hw * (0.9f + 1.1f * depth);
-                    float edge = Min(1f, Min(i, rowCount - 1 - i) / 1.5f);
-
-                    for (int c = 0; c < stride; c++)
-                    {
-                        float w = ShadowAcross[c];
-                        MeshDraw.P[v] = row.P + offsetDir * reach + nrm * (w * (hw + soft * 0.5f * Abs(w)));
-                        MeshDraw.C[v] = WithAlpha(StrandShading.ShadowTint, a * ShadowProfile[c] * edge);
-                        v++;
-                    }
-                }
-                MeshDraw.Grid(dl, stride - 1, r1 - r0, uv);
-            }
-
-            if (r1 == r0) break;
-            r0 = r1;
-        }
-    }
-
-    // Body
-
-    void DrawBody(ImDrawListPtr dl, int rowCount, Tier tier, in Look look, in MaterialContext ctx)
-    {
-        int stride = tier.Cols + 2;  // plus the two soft-edge columns
-        int chunkRows = MeshDraw.MaxVerts / stride;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-
-        bool bumps = _bumps = BuildBumps(rowCount, tier, in look);
-        int nc = tier.Cols;
-        float[]? hgt = bumps ? _hgt : null;
-
-        int r0 = 0;
-        while (r0 < rowCount - 1)
-        {
-            int r1 = Math.Min(r0 + chunkRows - 1, rowCount - 1);
-            bool any = false;
-            for (int i = r0; i <= r1; i++) if (_rows[i].On) { any = true; break; }
-
-            if (any)
-            {
-                int v = 0;
-                for (int i = r0; i <= r1; i++)
-                {
-                    int ip = i > 0 ? i - 1 : 0, inx = i < rowCount - 1 ? i + 1 : rowCount - 1;
-                    float ds = _rows[inx].Arc - _rows[ip].Arc;
-                    ShadeRow(in _rows[i], tier, in look, v, hgt, i * nc, ip * nc, inx * nc, ds > 1e-3f ? 1f / ds : 0f);
-                    v += stride;
-                }
-                MeshDraw.Grid(dl, stride - 1, r1 - r0, uv);
-            }
-
-            if (r1 == r0) break;
-            r0 = r1;  // the seam row is shared, so chunks join exactly
-        }
-    }
-
-    /// The riblet field at every body vertex: deterministic separated capsule bumps, sampled once per vertex.
-    bool BuildBumps(int rowCount, Tier tier, in Look look)
-    {
-        if (_rp.BumpWave <= 0f || look.Detail <= 0.45f) return false;
-        int nc = tier.Cols;
-        float[] sinT = tier.Sin, cosT = tier.Cos, hgt = _hgt;
-        float oy = _rp.BumpOff * 0.37f + 5.3f;
-        for (int i = 0; i < rowCount; i++)
-        {
-            ref readonly Row r = ref _rows[i];
-            int o = i * nc;
-            if (!r.On || r.BumpAmp <= 0f) { Array.Clear(hgt, o, nc); continue; }
-            (float sPsi, float cPsi) = SinCos(r.Psi);
-            for (int c = 0; c < nc; c++)
-            {
-                float u = sinT[c], co = cosT[c];
-                float cosPhi = co * cPsi - u * sPsi, sinPhi = u * cPsi + co * sPsi;
-                hgt[o + c] = PapillaHeight(in r, oy, cosPhi, sinPhi);
-            }
-        }
-        return true;
-    }
-
-    static void ShadeRow(in Row row, Tier tier, in Look look, int vb, float[]? hgt, int ho, int hp, int hn, float invDs)
-    {
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-
-        int nc = tier.Cols;
-        Vector2 T = row.T;
-        Vector2 perp = new(-T.Y, T.X);
-        float rad = row.Radius;
-        float capW = row.CapW, capAxial = row.CapAxial;
-        float sa = row.SinA, ca = row.CosA;
-        float[] sinT = tier.Sin, cosT = tier.Cos;
-
-        for (int c = 0; c < nc; c++)
-        {
-            float u = sinT[c], co = cosT[c];
-
-            // Mesh relief: height and slope along and around the arm, from neighboring vertices.
-            float hw = 0f, tiltS = 0f, tiltT = 0f;
-            float phi = tier.Theta[c] + row.Psi;
-            if (hgt != null && row.BumpAmp > 0f)
-            {
-                hw = hgt[ho + c];
-                float amp = row.BumpAmp;
-                tiltS += Math.Clamp(amp * (hgt[hn + c] - hgt[hp + c]) * invDs, -1.0f, 1.0f) * BumpTilt * BumpDisplacement;
-                int cl = c > 0 ? c - 1 : 0, cr = c < nc - 1 ? c + 1 : nc - 1;
-                float dTheta = (cr - cl) * (PI / (nc - 1f)) * rad;
-                tiltT += dTheta > 1e-3f ? Math.Clamp(amp * (hgt[ho + cr] - hgt[ho + cl]) / dTheta, -1.0f, 1.0f) * BumpTilt * BumpDisplacement : 0f;
-                hw = hw * amp;  // now in px
-            }
-            outP[vb + 1 + c] = row.P + perp * (u * (rad + hw * BumpDisplacement)); // actual raised mesh surface
-
-            // Normal: the cross-section's own, tilted along it by pitch, the end cap and the slime lumps.
-            float across = u * capW;
-            float along = capAxial + (row.LumpTilt - sa * co) * capW;
-            float nx = perp.X * across + T.X * along;
-            float ny = perp.Y * across + T.Y * along;
-            float nz = ca * co * capW;
-            if (tiltS != 0f || tiltT != 0f)
-            {
-                // n -= tiltS * axis + tiltT * round-the-tube direction: the normal follows the raised surface.
-                nx -= tiltS * (T.X * ca) + tiltT * (perp.X * co + T.X * sa * u);
-                ny -= tiltS * (T.Y * ca) + tiltT * (perp.Y * co + T.Y * sa * u);
-                nz -= tiltS * sa - tiltT * (ca * u);
-            }
-            float inv = 1f / Sqrt(nx * nx + ny * ny + nz * nz + 1e-6f);
-            nx *= inv; ny *= inv;
-
-            Matcap.SamplePair(Flesh, Coat, nx, ny, out Vector3 col, out Vector3 gloss);
-
-            // Position on the tentacle's own surface, measured from its belly line.
-            float belly = Cos(phi);
-            Vector3 tint = Vector3.Lerp(DorsalTint, VentralTint, Smooth((belly + 0.2f) / 1.0f));
-            col *= tint * row.Tone;
-
-            // The slime coat: a clear gloss over the flesh, thicker and shinier on the underside.
-            float wet = row.Wet * (0.80f + 0.20f * ny);
-            col = col * (1f - 0.10f * wet);
-            col = col + gloss * wet - col * gloss * wet;  // screen: gloss lightens without clipping
-
-            if (look.Dye > 0f) col = BoostSaturation(col, look.Dye, SoftDye);
-            if (look.Agit > 0.01f) col += col * (col * (0.45f * look.Agit));
-            if (look.Fog > 0f) col = Vector3.Lerp(col, StrandShading.DepthFog, look.Fog);
-
-            outC[vb + 1 + c] = VertexColor(col, look.Alpha, look.AlphaBits, look.Overridden);
-        }
-
-        // Soft edge: the neighbouring column's colour at alpha 0, pushed outward by the feather.
-        outP[vb] = outP[vb + 1] - perp * row.Feather;
-        outC[vb] = outC[vb + 1] & 0x00FFFFFFu;
-        outP[vb + nc + 1] = outP[vb + nc] + perp * row.Feather;
-        outC[vb + nc + 1] = outC[vb + nc] & 0x00FFFFFFu;
-    }
-
     // Suckers: real geometry, placed in material coordinates
 
     // Spacing and size go together.
@@ -1293,16 +747,12 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     static readonly float[] CupAlphaFull  = { 0.00f, 0.42f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f };
     // Sky openness per ring: the skirt sits in its own contact shadow, the cavity deep in the cup.
     static readonly float[] CupOpenFull   = { 1.00f, 1.00f, 0.90f, 0.95f, 0.98f, 1.00f, 1.00f, 1.06f, 1.00f, 0.92f, 0.76f, 0.58f, 0.46f, 0.42f, 0.50f };
-    const int FirstFleshRing = 2;  // rings before this (in the FULL profile) are the contact shadow
 
     /// Which of the full profile's rings are built.
     static readonly int[] CupRings = { 0, 1, 2, 4, 5, 7, 8, 10, 11, 14 };
-    static readonly int FirstFlesh = Array.IndexOf(CupRings, FirstFleshRing);  // the same boundary, as an index into the rings actually built
 
     static float[] PickRings(float[] full) { var t = new float[CupRings.Length]; for (int i = 0; i < t.Length; i++) t[i] = full[CupRings[i]]; return t; }
     static readonly float[] CupRho = PickRings(CupRhoFull), CupZ = PickRings(CupZFull), CupAlpha = PickRings(CupAlphaFull), CupOpen = PickRings(CupOpenFull);
-    static readonly int FirstCavity = Array.IndexOf(CupRings, 10);  // rings from here on are inside the cup (ring 10 of the full profile on)
-    static readonly Vector3 CupTint = new(1.00f, 0.78f, 0.84f);  // inside a cup the flesh is pinker and softer
 
     /// The profile's outward normal at each ring, as (along rho, along z).
     static readonly (float Rho, float Z)[] CupNormal = ProfileNormals();
@@ -1331,41 +781,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         return picked;
     }
 
-    // A cup's segment count follows its screen size: a 6 px cup doesn't need 24 segments.
-    static readonly float[][] CupSinBy = CircleTables(false), CupCosBy = CircleTables(true);
-    static readonly int[] StrideOf = { 9, 11, 13, 15, 17, 19, 21, 23, 25 };  // segments 8, 10, ... 24, plus one
-    const int StrideShift = 20;  // quad = (stride code << 20) | first vertex
-
-    static float[][] CircleTables(bool cos)
-    {
-        var tables = new float[25][];
-        for (int segs = 8; segs <= 24; segs += 2)
-        {
-            tables[segs] = new float[segs + 1];
-            for (int i = 0; i <= segs; i++) { float a = Tau * i / segs; tables[segs][i] = cos ? Cos(a) : Sin(a); }
-        }
-        return tables;
-    }
-
-    const int MaxCupVerts = MaxCups * 15 * 25;  // cups share one vertex pool and one painter's pool
-    const int MaxCupQuads = MaxCups * 14 * 24;
-
-    readonly Vector2[] _cupPos = new Vector2[MaxCupVerts];
-    readonly uint[]    _cupCol = new uint[MaxCupVerts];
-    readonly float[]   _cupZ   = new float[MaxCupVerts];  // depth toward the viewer
-    readonly float[]   _cupNz  = new float[MaxCupVerts];  // the normal's component toward the viewer
-    readonly float[]   _cupNx  = new float[MaxCupVerts], _cupNy = new float[MaxCupVerts];  // and across the screen: the film pass lights with them
-    readonly float[]   _cupSide = new float[MaxCupVerts];  // cos of the angle round the tube: > 0 facing the viewer
-    int _cupVerts;
-    int[] _remap = new int[MaxCupVerts];
-
-    // Viewer-facing quads, split by whether they lie behind the tube's silhouette plane (drawn before the body).
-    readonly float[] _keyBack = new float[MaxCupQuads], _keyFront = new float[MaxCupQuads];
-    readonly int[]   _quadBack = new int[MaxCupQuads],  _quadFront = new int[MaxCupQuads];
-    int _nBack, _nFront;
-
     readonly float[] _profileN = new float[ProfileSteps + 1];
-    readonly MeshBuilder _cupMeshBack = new(), _cupMeshFront = new();
 
     /// n(u) for an open arm: cups that fit before fraction u as they shrink with the taper (scaleN: cups per row untapered).
     static void FillProfile(float[] table, float scaleN)
@@ -1429,21 +845,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         }
     }
 
-    int BuildSuckers(StrandPath path, Tier tier, in Look look)
-    {
-        _cupVerts = 0; _nBack = 0; _nFront = 0; _nCupRec = 0;
-        ref readonly RowParams p = ref _rp;
-        int pn = Math.Min(path.Count, MaxPathPoints);
-        var sites = new SuckerSites(_profileN, in p);
-        int cups = 0, ordinal = -1;
-        while (sites.Next(out float u, out int belt) && (cups < MaxCups || (!p.Closed && belt == 1)))  // an open arm checks the count once per pair
-        {
-            _curOrdinal = ++ordinal;  // a cup's place in the list of sites: its coat's chart id, less CupChartBase
-            cups += AddSucker(u, belt, path, pn, tier, in look) ? 1 : 0;
-        }
-        return cups;
-    }
-
     /// How much of a full cup fits at fraction u (0 past the growing tip or where the arm thins out); refR is the static radius there.
     static float CupScale(in RowParams p, float u, out float refR)
     {
@@ -1474,14 +875,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         float belt = rowIndex == 0 ? +SuckerRowAngle : -SuckerRowAngle;
         theta = WrapAngle(belt - row.Psi);
         return Cos(theta) >= -0.72f;
-    }
-
-    /// Builds one cup at fraction u of the way along the arm, in belt rowIndex (0 or 1).
-    bool AddSucker(float u, int rowIndex, StrandPath path, int pn, Tier tier, in Look look)
-    {
-        if (!CupAt(u, rowIndex, in _rp, path, pn, in look, out Row row, out float theta, out float rc, out float k)) return false;
-        BuildCup(in row, theta, rc, k, tier, in look);
-        return true;
     }
 
     /// What one cup's vertices share: the tube's frame at the cup and where round it the cup sits.
@@ -1520,218 +913,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         }
     }
 
-    void BuildCup(in Row row, float theta, float rc, float visible, Tier tier, in Look look)
-    {
-        int segs = Math.Clamp((int)(rc * CupSegPerPx) & ~1, 8, tier.SuckerSegs), rings = CupRho.Length, stride = segs + 1;
-        float[] cupSin = CupSinBy[segs], cupCos = CupCosBy[segs];
-        int strideCode = (segs - 8) >> 1;
-        int vb = _cupVerts;
-        if (vb + rings * stride > MaxCupVerts) return;
-
-        var f = new CupFrame(in row, theta, rc);
-        float lift = f.Lift;
-        float alphaK = visible * look.Alpha;
-        float wet = Max(0.65f, row.Wet);
-        Vector2 shadowShift = _lighting.ShadowDirection * (rc * 0.30f * _lighting.ShadowStrength);
-
-        // Every vertex of the cup sits at the cup's own angle plus a small offset d = y / skin
-        (float sTp, float cTp) = SinCos(theta + row.Psi);
-
-        for (int j = 0; j < rings; j++)
-        {
-            float rho = CupRho[j] * rc;
-            float z = CupZ[j] * lift;
-            (float nR, float nZ) = CupNormal[j];
-            RingShade shade = new(j, in row, wet, alphaK);
-
-            // The last ring is the cup's axis (rho = 0): one vertex, worked out once.
-            int count = j == rings - 1 ? 1 : stride;
-            for (int i = 0; i < count; i++)
-            {
-                float cs = cupCos[i], sn = cupSin[i];
-                float x = rho * cs, y = rho * sn;  // along the tube, and round it, in px
-
-                f.Turn(y, out Vector3 ncyl, out Vector3 round, out float cT, out float sD, out float cD);
-
-                Vector3 pos = f.Origin + f.Axial * x + ncyl * (f.Skin + z);
-                Vector3 radial = f.Axial * cs + round * sn;  // the cup's own outward direction at this angle
-                // axial, ncyl and round are an orthonormal frame, so radial is a unit vector at right angles to ncyl
-                Vector3 n3 = radial * nR + ncyl * nZ;
-
-                int v = vb + j * stride + i;
-                Vector2 screen = new(pos.X, pos.Y);
-                if (j < FirstFlesh) screen += shadowShift;
-                _cupPos[v] = screen;
-                _cupZ[v] = pos.Z;
-                _cupNz[v] = n3.Z; _cupNx[v] = n3.X; _cupNy[v] = n3.Y;
-                _cupSide[v] = cT;
-                _cupCol[v] = CupColour(in shade, n3, cTp * cD - sTp * sD, in look);
-            }
-            for (int i = count; i < stride; i++)
-            {
-                int v = vb + j * stride + i, v0 = vb + j * stride;
-                _cupPos[v] = _cupPos[v0]; _cupZ[v] = _cupZ[v0]; _cupNz[v] = _cupNz[v0]; _cupNx[v] = _cupNx[v0]; _cupNy[v] = _cupNy[v0]; _cupSide[v] = _cupSide[v0]; _cupCol[v] = _cupCol[v0];
-            }
-        }
-        _cupVerts = vb + rings * stride;
-        if (_cupCoats.Count > 0 && _nCupRec < _cupRec.Length) _cupRec[_nCupRec++] = new CupRec(vb, segs, _curOrdinal);
-
-        PushQuads(vb, rings, segs, stride, strideCode, CupZ, lift, theta, FirstFlesh);
-    }
-
-    /// Sorts the quads of one just-built surface blob (cup or bead) into the painter's pools; zTab is height per ring.
-    void PushQuads(int vb, int rings, int segs, int stride, int strideCode, float[] zTab, float lift, float theta, int firstFlesh)
-    {
-        // Quads that can be seen.
-        float near = Smooth((Cos(theta) + 0.72f) / 0.87f);  // 0: cup well behind the arm; 1: at or in front of its edge
-        float frontFrom = -0.55f * near;
-
-        for (int j = 0; j < rings - 1; j++)
-        for (int i = 0; i < segs; i++)
-        {
-            int v0 = vb + j * stride + i, v1 = v0 + 1, v2 = v0 + stride, v3 = v2 + 1;
-            float nz = 0.25f * (_cupNz[v0] + _cupNz[v1] + _cupNz[v2] + _cupNz[v3]);
-            if (nz < -0.35f) continue;
-            float z = 0.25f * (_cupZ[v0] + _cupZ[v1] + _cupZ[v2] + _cupZ[v3]);
-            float height = 0.5f * (zTab[j] + zTab[j + 1]) * lift;
-            float key = z + 0.35f * height;  // taller parts win a tie where the depths barely differ
-
-            // Which side of the body a quad is on is a question about the tube's cross-section
-            float side = 0.25f * (_cupSide[v0] + _cupSide[v1] + _cupSide[v2] + _cupSide[v3]);
-            int code = (strideCode << StrideShift) | v0;
-
-            if (side >= frontFrom) { if (_nFront < MaxCupQuads) { _keyFront[_nFront] = key; _quadFront[_nFront++] = code; } }
-            else if (j >= firstFlesh)  // the contact shadow lies on skin the arm hides: never behind it
-            {
-                if (_nBack < MaxCupQuads) { _keyBack[_nBack] = key; _quadBack[_nBack++] = code; }
-            }
-        }
-    }
-
-    /// What one ring of a cup needs that doesn't vary round it, worked out once per ring.
-    readonly struct RingShade
-    {
-        public readonly bool Shadow, Cavity, Fixed;
-        public readonly float Alpha, Blend, ToneOpen, Wet, Keep;
-        public readonly Vector3 FixedTone;  // full tint once the skirt has blended into the cup's flesh
-
-        public RingShade(int ring, in Row row, float wet, float alphaK)
-        {
-            Alpha = CupAlpha[ring] * alphaK;
-            Shadow = ring < FirstFlesh;
-            Cavity = ring >= FirstCavity;
-            Blend = Smooth((CupRings[ring] - FirstFleshRing) / 3f);  // by the full profile's ring, so the skirt fades over the same distance
-            ToneOpen = row.Tone * CupOpen[ring];
-            Wet = wet * (Cavity ? 0.8f : 1f);  // the same clear gloss as the body, so the cups and the skin agree
-            Keep = 1f - 0.10f * Wet;
-            Fixed = Blend >= 0.999f;
-            FixedTone = Fixed ? VentralTint * 1.04f * ToneOpen * (Cavity ? CupTint : Vector3.One) : Vector3.Zero;
-        }
-    }
-
-    static uint CupColour(in RingShade r, Vector3 n, float belly, in Look look)
-    {
-        if (r.Shadow)
-        {
-            // The contact shadow: the same tint as the tentacle's cast shadow, a little darker.
-            return WithAlpha(StrandShading.ShadowTint, r.Alpha * 0.9f * Smooth(n.Z / 0.45f));
-        }
-
-        // The skirt is a fillet: at its foot it takes the colour of the skin it grows from.
-        Matcap.SamplePair(Flesh, Coat, n.X, n.Y, out Vector3 flesh, out Vector3 gloss);
-        Vector3 col;
-        if (r.Fixed) col = flesh * r.FixedTone;  // most rings: nothing left of the skin's tint to blend
-        else
-        {
-            Vector3 skinTint = Vector3.Lerp(DorsalTint, VentralTint, Smooth(belly + 0.2f));
-            Vector3 tint = Vector3.Lerp(skinTint, VentralTint * 1.04f, r.Blend);
-            col = flesh * (tint * r.ToneOpen);
-            if (r.Cavity) col *= CupTint;  // inside a cup the flesh is pinker and softer
-        }
-
-        col = col * r.Keep;
-        col = col + gloss * r.Wet - col * gloss * r.Wet;
-
-        if (look.Dye > 0f) col = BoostSaturation(col, look.Dye, SoftDye);
-        if (look.Agit > 0.01f) col += col * (col * (0.45f * look.Agit));
-        if (look.Fog > 0f) col = Vector3.Lerp(col, StrandShading.DepthFog, look.Fog);
-
-        return Tint(Pack(col), r.Alpha, look.Overridden);
-    }
-
-    /// Draws cup quads behind the tube's silhouette plane (before the body) or in front (after), far to near.
-    void FlushCups(ImDrawListPtr dl, bool behind, Vector2 uv)
-    {
-        int n = behind ? _nBack : _nFront;
-        if (n == 0) return;
-        float[] keys = behind ? _keyBack : _keyFront;
-        int[] quads = behind ? _quadBack : _quadFront;
-        MeshBuilder mesh = behind ? _cupMeshBack : _cupMeshFront;
-
-        SortByKey(keys, quads, n);  // far first: the painter's algorithm
-
-        mesh.Clear();
-        mesh.Reserve(_cupVerts, 6 * n);  // the most this group can need: no per-vertex or per-triangle capacity test below
-        if (n * 3 >= _cupVerts)
-        {
-            // Most of the pool is in use (the group facing the viewer): copy it whole and index it directly.
-            mesh.AddBlockReserved(_cupPos, _cupCol, _cupVerts);
-            for (int q = 0; q < n; q++)
-            {
-                int code = quads[q];
-                int v0 = code & ((1 << StrideShift) - 1), stride = StrideOf[code >> StrideShift];
-                mesh.QuadReserved(v0, v0 + 1, v0 + stride, v0 + stride + 1);
-            }
-        }
-        else
-        {
-            // A sparse group (what the arm hides): only the vertices its triangles reference.
-            Array.Fill(_remap, -1, 0, _cupVerts);
-            for (int q = 0; q < n; q++)
-            {
-                int code = quads[q];
-                int v0 = code & ((1 << StrideShift) - 1), stride = StrideOf[code >> StrideShift];
-                int a = Use(mesh, v0), b = Use(mesh, v0 + 1), c = Use(mesh, v0 + stride), d = Use(mesh, v0 + stride + 1);
-                mesh.QuadReserved(a, b, c, d);
-            }
-        }
-        mesh.Flush(dl, uv);
-    }
-
-    readonly uint[] _sortKeyA = new uint[MaxCupQuads], _sortKeyB = new uint[MaxCupQuads];
-    readonly int[]  _sortValB = new int[MaxCupQuads];
-    readonly int[]  _sortHist = new int[3 * 2048];
-
-    void SortByKey(float[] keys, int[] quads, int n)
-    {
-        uint[] ka = _sortKeyA, kb = _sortKeyB;
-        int[] vb = _sortValB, h = _sortHist;
-        Array.Clear(h, 0, h.Length);
-        for (int i = 0; i < n; i++)
-        {
-            uint u = BitConverter.SingleToUInt32Bits(keys[i]);
-            u = (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);  // negative floats sort below positive ones, and larger magnitude means smaller
-            ka[i] = u;
-            h[u & 2047]++; h[2048 + ((u >> 11) & 2047)]++; h[4096 + (u >> 22)]++;
-        }
-        for (int d = 0; d < 3; d++)
-        {
-            int sum = 0, o = d * 2048;
-            for (int b = 0; b < 2048; b++) { int c = h[o + b]; h[o + b] = sum; sum += c; }
-        }
-        for (int i = 0; i < n; i++) { uint u = ka[i]; int pos = h[u & 2047]++;               kb[pos] = u; vb[pos] = quads[i]; }
-        for (int i = 0; i < n; i++) { uint u = kb[i]; int pos = h[2048 + ((u >> 11) & 2047)]++; ka[pos] = u; quads[pos] = vb[i]; }
-        for (int i = 0; i < n; i++) { uint u = ka[i]; int pos = h[4096 + (u >> 22)]++;        kb[pos] = u; vb[pos] = quads[i]; }
-        Array.Copy(vb, quads, n);
-    }
-
-    int Use(MeshBuilder mesh, int v)
-    {
-        int m = _remap[v];
-        if (m < 0) _remap[v] = m = mesh.VertexReserved(_cupPos[v], _cupCol[v]);
-        return m;
-    }
-
     static float WrapAngle(float a)
     {
         a %= Tau;
@@ -1739,159 +920,6 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         else if (a < -PI) a += Tau;
         return a;
     }
-
-    // Sparkles: the wet skin's speculars, drawn as facets because the mesh can't carry detail finer than its vertex spacing.
-
-    const int   SparkleBins  = 360;  // along the arm; each bin holds at most one candidate
-    const float SparkleShare = 0.90f;  // how many bins do
-    static readonly float[] SparkJit = new float[SparkleBins], SparkSinB = new float[SparkleBins], SparkCosB = new float[SparkleBins],
-                                    SparkTx = new float[SparkleBins], SparkTy = new float[SparkleBins], SparkSize = new float[SparkleBins];
-    static readonly bool[] SparkOn = new bool[SparkleBins];
-    readonly MeshBuilder _sparkMesh = new();
-
-    static StrokeParasite()
-    {
-        for (int j = 0; j < SparkleBins; j++)
-        {
-            SparkOn[j]   = Hash01(j * 13 + 5) < SparkleShare;
-            SparkJit[j]  = Hash01(j * 13 + 6);
-            float beta   = HashRange(j * 13 + 7, -PI, PI);
-            SparkSinB[j] = Sin(beta); SparkCosB[j] = Cos(beta);
-            SparkTx[j]   = HashRange(j * 13 + 8, -0.55f, 0.55f);
-            SparkTy[j]   = HashRange(j * 13 + 9, -0.55f, 0.55f);
-            SparkSize[j] = HashRange(j * 13 + 10, 0.8f, 1.35f);
-        }
-    }
-
-    void DrawSparkles(ImDrawListPtr dl, int rowCount, Vector2 uv, in Look look)
-    {
-        ref readonly RowParams p = ref _rp;
-        float px = p.Px, total = p.Total, binsPerPx = SparkleBins / total;
-        int shift = (int)(p.BumpOff * 7.31f) % SparkleBins;  // where in the table this tentacle starts
-        _sparkMesh.Clear();
-
-        for (int i = 0; i < rowCount - 1; i++)
-        {
-            ref readonly Row r = ref _rows[i];
-            ref readonly Row r2 = ref _rows[i + 1];
-            if (!r.On || r.Arc < 0.5f * p.Diameter || r2.Arc > p.VisibleLen - 0.2f * p.Diameter) continue;
-
-            // The candidates whose bin centre falls in this row's stretch of arm.
-            int b0 = (int)(r.Arc * binsPerPx + 0.5f), b1 = (int)(r2.Arc * binsPerPx + 0.5f);
-            if (b1 <= b0) continue;
-
-            bool haveTrig = false;
-            float sPsi = 0f, cPsi = 1f;
-            Vector2 T = r.T, perp = new(-T.Y, T.X);
-            float sa = r.SinA, ca = r.CosA;
-
-            for (int b = b0; b < b1 && b < SparkleBins; b++)
-            {
-                int j = b + shift; if (j >= SparkleBins) j -= SparkleBins;
-                if (!SparkOn[j]) continue;
-                if (!haveTrig) { (sPsi, cPsi) = SinCos(r.Psi); haveTrig = true; }
-
-                // theta = beta - Psi, by angle subtraction.
-                float cT = SparkCosB[j] * cPsi + SparkSinB[j] * sPsi;
-                if (cT < 0.12f) continue;  // turned away from the viewer
-                float sT = SparkSinB[j] * cPsi - SparkCosB[j] * sPsi;
-
-                Vector3 ncyl = new(perp.X * sT - T.X * sa * cT, perp.Y * sT - T.Y * sa * cT, ca * cT);
-                if (Vector3.Dot(ncyl, KeyHalf) < 0.45f) continue;  // the facet tilts at most ~0.55, so the skin must be within reach of the light
-
-                Vector3 axial = new(T.X * ca, T.Y * ca, sa);
-                Vector3 round = new(perp.X * cT + T.X * sa * sT, perp.Y * cT + T.Y * sa * sT, -ca * sT);
-                Vector3 f = ncyl + axial * SparkTx[j] + round * SparkTy[j];
-                float nh = Vector3.Dot(f, KeyHalf) / f.Length();
-                if (nh < 0.86f) continue;
-
-                float x2 = nh * nh, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8;
-                float spec = x16 * x4 * x2;  // nh^22: how narrow one facet's reflection is
-                float a = Smooth(spec * 2.4f) * Smooth(cT / 0.30f) * r.Wet * look.Alpha;
-                if (a < 0.04f) continue;
-
-                float along = Math.Clamp((b + SparkJit[j]) / binsPerPx - r.Arc, 0f, r2.Arc - r.Arc);
-                Vector2 c = r.P + T * along + new Vector2(ncyl.X, ncyl.Y) * Max(2f, r.Radius);
-                float rad = (1.0f + 1.5f * spec) * px * SparkSize[j] * 1.6f;
-                float foreshorten = 0.55f + 0.45f * cT;  // a facet on a turned-away patch is a narrower sliver
-
-                // A hexagonal fan: bright at the centre, clear at the rim (six sides read as round at this size).
-                uint hot  = Tint(Pack(1.00f, 0.98f, 0.90f), a, look.Overridden);
-                uint none = hot & 0x00FFFFFFu;
-                _sparkMesh.Reserve(7, 18);
-                int v0 = _sparkMesh.VertexReserved(c, hot), first = 0;
-                for (int q = 0; q < 6; q++)
-                {
-                    int v = _sparkMesh.VertexReserved(c + new Vector2(SparkHexCos[q] * rad * foreshorten, SparkHexSin[q] * rad), none);
-                    if (q == 0) first = v; else _sparkMesh.TriReserved(v0, v - 1, v);
-                }
-                _sparkMesh.TriReserved(v0, first + 5, first);
-            }
-        }
-        _sparkMesh.Flush(dl, uv);
-    }
-
-    static readonly float[] SparkHexCos = { Cos(0.5f), Cos(0.5f + Tau / 6f), Cos(0.5f + 2 * Tau / 6f), Cos(0.5f + 3 * Tau / 6f), Cos(0.5f + 4 * Tau / 6f), Cos(0.5f + 5 * Tau / 6f) };
-    static readonly float[] SparkHexSin = { Sin(0.5f), Sin(0.5f + Tau / 6f), Sin(0.5f + 2 * Tau / 6f), Sin(0.5f + 3 * Tau / 6f), Sin(0.5f + 4 * Tau / 6f), Sin(0.5f + 5 * Tau / 6f) };
-
-    // Glints
-
-    /// A thin hard highlight where the key light reflects, its own ribbon over the body.
-    void DrawGlints(ImDrawListPtr dl, int rowCount, in Look look, in MaterialContext ctx)
-    {
-        // The key light's reflection is the hard warm one; the fill's is dimmer, cooler and broader.
-        DrawGlintStrip(dl, rowCount, in look, in ctx, fill: false, Pack(1.00f, 0.97f, 0.86f));
-        DrawGlintStrip(dl, rowCount, in look, in ctx, fill: true,  Pack(0.82f, 0.93f, 1.00f));
-    }
-
-    void DrawGlintStrip(ImDrawListPtr dl, int rowCount, in Look look, in MaterialContext ctx, bool fill, uint tint)
-    {
-        const int stride = 5;
-        int chunkRows = MeshDraw.MaxVerts / stride;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-        float px = ctx.ScreenScale;
-        float fogK = 1f - 0.7f * look.Fog;
-        float power = fill ? 0.55f : 1.0f;
-
-        int r0 = 0;
-        while (r0 < rowCount - 1)
-        {
-            int r1 = Math.Min(r0 + chunkRows - 1, rowCount - 1);
-            bool any = false;
-            for (int i = r0; i <= r1; i++)
-                if (_rows[i].On && (fill ? _rows[i].Glint2 : _rows[i].Glint) > 0.03f) { any = true; break; }
-
-            if (any)
-            {
-                int v = 0;
-                for (int i = r0; i <= r1; i++)
-                {
-                    ref readonly Row row = ref _rows[i];
-                    Vector2 perp = new(-row.T.Y, row.T.X);
-                    float g = row.On ? (fill ? row.Glint2 : row.Glint) * row.CapW * fogK : 0f;
-                    float x = fill ? row.GlintX2 : row.GlintX;
-                    float core = Max(0.75f * px, row.Radius * (fill ? 0.14f : 0.10f));
-                    float broad = row.Radius * (fill ? 0.66f : 0.55f);
-                    Vector2 mid = row.P + perp * x;
-
-                    // Across: nothing, a faint sheen, the hard core, the sheen again, nothing.
-                    float aSheen = Saturate(0.32f * g * power) * look.Alpha;
-                    float aCore = Saturate((1.10f * g * g + 0.30f * g) * power) * look.Alpha;
-                    MeshDraw.P[v] = mid - perp * broad;         MeshDraw.C[v] = GlintColour(tint, 0f, in look); v++;
-                    MeshDraw.P[v] = mid - perp * (core * 1.3f); MeshDraw.C[v] = GlintColour(tint, aSheen, in look); v++;
-                    MeshDraw.P[v] = mid;                        MeshDraw.C[v] = GlintColour(tint, aCore, in look); v++;
-                    MeshDraw.P[v] = mid + perp * (core * 1.3f); MeshDraw.C[v] = GlintColour(tint, aSheen, in look); v++;
-                    MeshDraw.P[v] = mid + perp * broad;         MeshDraw.C[v] = GlintColour(tint, 0f, in look); v++;
-                }
-                MeshDraw.Grid(dl, stride - 1, r1 - r0, uv);
-            }
-
-            if (r1 == r0) break;
-            r0 = r1;
-        }
-    }
-
-    static uint GlintColour(uint rgb, float alpha, in Look look) => Tint(rgb, alpha, look.Overridden);
 
     // Tip
 

@@ -13,7 +13,7 @@ Commands: `/realdebuffs` opens settings · `toggle` turns every effect on or off
 - Moodles/Loci support: match a custom status by title to show an effect. Tooltip keywords: a status description containing "burning" triggers Burns, and so on.
 - Natural wording: *"red chains made of flames"*, *"red flaming chains"* and *"red, burning chains"* all give red chains shedding red flames; *"black chains with white flames"* colors the two separately; *"rope made of red, flaming tentacles"* also swaps Bind's rope for tentacles.
 - Effect generator panel: test a description, build a look (body, modifier, two colors), copy it as a phrase or exact code.
-- Optional GPU rendering for the tentacle (`UseGpuRendering`, off by default; `/realdebuffs gpu`).
+- Tentacles are drawn on the GPU (`/realdebuffs gpu` shows status, GPU time and render scale); if the renderer cannot start they are not drawn.
 
 ## How it works
 
@@ -23,7 +23,7 @@ Effects derive from `SceneEffect` and don't draw: they push primitives into an `
 
 | `Effects/Framework/` | Provides |
 |---|---|
-| `Core/Scene.cs` | `EffectScene` + primitives, material contracts (`IStrokeMaterial`, `IParticleMaterial`, `IRegionMaterial`, `RegionMaterial<T>`, `IMaterialPack`, `IGpuStroke`), `CastTracker`/`CastFrame` |
+| `Core/Scene.cs` | `EffectScene` + primitives, material contracts (`IStrokeMaterial`, `IParticleMaterial`, `IRegionMaterial`, `RegionMaterial<T>`, `IMaterialPack`), `CastTracker`/`CastFrame` |
 | `Core/Helpers.cs` | `DrawHelpers` (`Lerp`, `Smooth`, `Saturate`, `Hash01`, `Dir`, `Pack`, colour overrides), `Noise`, `Palette`, `Timing` (`Flicker`, `FlashSchedule`, `Heartbeat`), `Screen` (edge anchors) |
 | `Registry/Registry.cs` | `EffectRegistry` (slots, defaults), `EffectDiscovery`, `MaterialRegistry`, `MaterialResolver`, `MaterialOverrideKey`, `RegistryAudit` |
 | `Language/` | `Look.cs` (`Look`, `LookApply`, `LookCode`, `LookText`, `CodeIds`), `Lexicon.cs` (+ `ColorLexicon`), `PhraseParser.cs` |
@@ -32,7 +32,7 @@ Effects derive from `SceneEffect` and don't draw: they push primitives into an `
 | `Strokes/` | `Mesh.cs` (`MeshDraw`, `PathRows`), `Shading.cs` (`Matcap`, `StudioLighting`, `SurfacePresets`), `Strand.cs` (`StrandPath`, `VerletStrand`, `StrandRig`, `SceneStrokes`) |
 | `Materials/` | `Particles.cs` and `Regions.cs`: materials any effect can use |
 | `Systems/` | Simulations shared by a family of effects: `Liquid/` (`Liquid.cs` physics + shading + `PoolSurface`, `LiquidField`, `LiquidDraw`, `Goop`), `Coat/` (`Coat`, `CoatMatter`, `CoatSurface` + `CoatDraw` + `CoatAdhesion`), `Tunnel.cs`, `Sigil.cs`, `Whispers.cs` |
-| `EnvironmentLighting.cs`, `Gpu/GpuBatch.cs` | Shared game-light snapshot; the packed GPU frame |
+| `EnvironmentLighting.cs`, `Gpu/GpuBatch.cs` | Shared game-light snapshot; the packed GPU frame and its material table |
 
 ### Primitives
 
@@ -62,7 +62,7 @@ A `Coat` is matter lying on one chart of a host: an amount per cell (U rows alon
 - **Opting in:** a stroke material lists `StrokeEmission.Coated(role)`; a coatable particle material works on any stroke by the emit axis (`...Emit=particle.snow`).
 - **Charts:** a host implementing `ICoatSurfaceProvider` fills `CoatChart`s each frame from the same geometry it draws (never a second copy), with a stable `ChartId` per part: `StrokeChain` one per link half; `StrokeRope` one per rope in its lay frame; `StrokeParasite` the body plus a small chart per cup. Any other stroke is cut into a `TubeChart`. A frame spends at most `CoatSet.CellBudget` (4096) cells; a crowded frame gets a coarser chart before a link goes bare. A hidden chart keeps its film frozen for `ChartGrace` (8 s).
 - **Contacts:** a host proposes which chart sides may touch (`CoatChart.AddContact`); `CoatSet.Transfer` accepts a cell pair only if the host's axes lie within their radii in 3D, shares the weight among a cell's partners, and moves film by the same law as inside a chart, exact in both books.
-- **Draw:** a strand gets `CoatDraw.Band` right after its host stroke; a chart host draws its own film (`ICoatLayeredHost`) in its own depth order. Drops by size (`GoopDraw`): under 1 px a speck, 2.5 px a nine-vertex disc, 4 px a reduced tube, above that the full mesh; the glint stays at every rung. Runs of mesh-only particle materials (`IBatchedParticleMaterial`) are staged by `MeshDraw.BeginBatch/EndBatch` into one reservation.
+- **Draw:** a strand gets `CoatDraw.Band` right after its host stroke; a chart host draws its own film (`ICoatLayeredHost`) in its own depth order; the tentacle instead packs rows, cups and film into the `GpuBatch` (`StrokeParasite.Draw`) for `Gpu/Gpu3D.hlsl`. Drops by size (`GoopDraw`): under 1 px a speck, 2.5 px a nine-vertex disc, 4 px a reduced tube, above that the full mesh; the glint stays at every rung. Runs of mesh-only particle materials (`IBatchedParticleMaterial`) are staged by `MeshDraw.BeginBatch/EndBatch` into one reservation.
 - **Render isolation:** a material whose `Draw` throws loses that primitive; after 3 in a row it is quarantined per owner and logged once (`DrawGuard`). Keep the order push-colour-override, look up, draw at every site.
 - **Books:** `CoatSet.Audit()` returns entered = held + flying + sunk; cells are exact to ~1e-15 (writes carry their rounding remainder), pendant/drop masses are float32. Matter leaves only through named sinks; a full drop pool refuses a release.
 - **Dropsy's pool** is a reservoir (`LiquidField.Reservoir`) holding the water that actually lands; one hydrostatic waterline follows its volume (0.34 s rising, 0.50 s falling) while the ledger stays immediate; impact hollows and gravity waves come from `PoolSurface`. `harness pool` prints its books.

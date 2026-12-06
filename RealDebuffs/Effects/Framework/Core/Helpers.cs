@@ -165,6 +165,10 @@ internal static class DrawHelpers
     /// True while an override is pushed; lets a mesh material skip WithAlpha's per-vertex remap.
     public static bool ColorOverrideActive => _colorOverride.HasValue;
 
+    /// The active override as (hue, saturation, valuePower, valueScale) for the GPU; all zero when there is none.
+    public static Vector4 ColorOverrideParams =>
+        _colorOverride is { } ov ? new(ov.Hue, ov.Saturation, ov.ValuePower, ov.ValueScale) : default;
+
     /// Saturation of the active override if chromatic, else 0; muted palettes use it so "red" comes out as red.
     public static float ColorOverrideChroma =>
         _colorOverride is { } ov && ov.Saturation >= 0.05f ? ov.Saturation : 0f;

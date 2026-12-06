@@ -55,14 +55,14 @@ public sealed class EffectManager
     private int _seenBlocked;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
-    private readonly GpuRenderer? _gpu;
+    private readonly GpuRenderer _gpu;
     private Vector2 _gpuSize;
 
     internal EffectManager(
         IReadOnlyList<ISceneEffect> effects,
         IClientState clientState, IObjectTable objectTable, ICondition condition, IGameGui gameGui,
         StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker,
-        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer? gpu = null)
+        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu)
     {
         _gpu = gpu;
         _order = effects.ToArray();
@@ -201,20 +201,18 @@ public sealed class EffectManager
         }
 
         _shed.Update(_scene, time, dt);
-        _scene.Gpu.Enabled = _config.UseGpuRendering && _gpu != null && _gpu.Prepare((int)screenSize.X, (int)screenSize.Y);
+        _scene.Gpu.Ready = _gpu.Prepare((int)screenSize.X, (int)screenSize.Y);
         _scene.Gpu.Place = PlaceGpu; _gpuSize = screenSize;
         _renderer.Render(dl, _scene, screenSize, time, _config.GlobalIntensity);
-        if (_scene.Gpu.Enabled && _scene.Gpu.TubeCount + _scene.Gpu.SolidCount > 0) _gpu!.Render(_scene.Gpu, StudioLighting.Current, time);
+        if (_scene.Gpu.Ready && _scene.Gpu.TubeCount + _scene.Gpu.SolidCount > 0) _gpu.Render(_scene.Gpu, StudioLighting.Current, time);
     }
 
-    void PlaceGpu(ImDrawListPtr dl) => dl.AddImage(_gpu!.Texture, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
+    void PlaceGpu(ImDrawListPtr dl) => dl.AddImage(_gpu.Texture, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
 
-    /// One line for '/realdebuffs gpu': whether the GPU path is on, why not, and its last GPU time.
+    /// One line for '/realdebuffs gpu': whether the GPU renderer is running, why not, and its last GPU time and render scale.
     public string GpuStatus =>
-        !_config.UseGpuRendering ? "off (enable it in settings)" :
-        _gpu == null ? "unavailable" :
-        _gpu.Error != null ? $"stopped: {_gpu.Error}" :
-        $"on, {_scene.Gpu.TubeCount} tubes {_scene.Gpu.CupCount} cups, GPU {_gpu.GpuMs:0.00} ms/frame";
+        _gpu.Error != null ? $"stopped, GPU effects are not drawn: {_gpu.Error}" :
+        $"on, {_scene.Gpu.TubeCount} tubes {_scene.Gpu.CupCount} cups, GPU {_gpu.GpuMs:0.00} ms/frame (budget {GpuRenderer.BudgetMs:0.0}), render scale {_gpu.Scale:0.00}";
 
     /// Call after any settings edit so the next frame re-resolves instead of waiting for the heartbeat.
     public void Invalidate() => _inputsStale = true;

@@ -201,10 +201,11 @@ public readonly struct MaterialContext
 {
     public readonly float Time, ScreenScale, Alpha;
     public readonly int   ScreenW, ScreenH;
+    public readonly GpuBatch? Gpu;  // where GPU materials pack their geometry; null draws nothing for them
 
-    public MaterialContext(float time, float screenScale, float alpha, int screenW, int screenH)
+    public MaterialContext(float time, float screenScale, float alpha, int screenW, int screenH, GpuBatch? gpu = null)
     {
-        Time = time; ScreenScale = screenScale; Alpha = alpha; ScreenW = screenW; ScreenH = screenH;
+        Time = time; ScreenScale = screenScale; Alpha = alpha; ScreenW = screenW; ScreenH = screenH; Gpu = gpu;
     }
 
     public float ShortSide => ScreenW < ScreenH ? ScreenW : ScreenH;
@@ -228,12 +229,6 @@ public interface ICoatLayeredHost : IStrokeMaterial
 
     /// True for a coat that is another chart of the same stroke as layered, read while drawing that one (via Coat.Siblings) and not drawn on its own.
     bool Carries(Coat coat, Coat layered) => false;
-}
-
-/// A stroke material that can draw on the GPU: it packs geometry into the batch instead of building a mesh. False = draw normally.
-public interface IGpuStroke
-{
-    bool Submit(GpuBatch gpu, in StrokePrimitive s, in MaterialContext ctx);
 }
 
 public interface IStrokeMaterial : IMaterial

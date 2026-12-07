@@ -1,27 +1,30 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, and revolved solids. Layout is shared with Gpu3D.hlsl.
+/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, and solids (drops, chain links). Layout is shared with Gpu3D.hlsl.
 public sealed class GpuBatch
 {
-    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 2048, MaxFilms = 8;
+    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 2048, MaxFilms = 8, MaxLinkFilm = 256;
     public const int FilmSectors = 12, CupFilmCells = 18;  // film values per row; per cup (3 rows x 6 sectors)
+    public const int LinkFilmRows = 6, LinkFilmCols = 5, LinkFilmCells = 2 * LinkFilmRows * LinkFilmCols;  // a link's film: per half, rows along it by columns across the bar
+    public const int ProfileSphere = 0, ProfileRing = 1, ProfileOval = 2, ProfileLink = 3, ProfileFist = 4, ProfileCandle = 5;
+    public const int KindSkin = 0, KindRope = 1, KindHorn = 2, KindPaint = 3;  // what a tube's rows are the cross-sections of
     public const int CupSegs = 32, CupRings = 23;           // cup tessellation: segments round, rings out from the skirt (small cups use fewer segments)
     public const float DepthRange = 20000f, LayerPx = 600f;  // depth of the pass in px; tube i sits i * LayerPx in front of the first
 
     // Row, 4 x float4: (Px, Py, Radius, Arc) (Tx, Ty, SinA, CapW) (Psi, Wet, Tone, LumpTilt) (WX, WRing, BumpAmp, CapAxial)
     public readonly Vector4[] Rows = new Vector4[MaxRows * 4];
-    // Film thickness in px, 3 x float4 per row: 12 sectors round the body from the belly line
-    public readonly Vector4[] Film = new Vector4[MaxRows * 3];
-    // Tube, 8 x float4: (row0, rows, material, filmSlot) (lenSegs, aroundSegs, z, alpha) (reliefOy, bumpWave, diameter, fog) (agit, cups0, cups, seed) (body recolour) (film recolour) (hold, maxDraw, dry, px) (reserved); recolour = (hue, sat, valuePower, valueScale), scale 0 = none
+    // Film thickness in px: 3 x float4 per row (12 sectors round the body from the belly line), then 16 x float4 per film-carrying link (half +1 then half -1, 6 x 5 each, padded to 32)
+    public readonly Vector4[] Film = new Vector4[MaxRows * 3 + MaxLinkFilm * 16];
+    // Tube, 8 x float4: (row0, rows, material, filmSlot) (lenSegs, aroundSegs, z, alpha) (reliefOy, bumpWave, diameter, fog) (agit, cups0, cups, seed) (body recolour) (film recolour) (hold, maxDraw, dry, px) (kind, shape, tilt, groove: the rope's ridge bulge, normal tilt and valley dark); recolour = (hue, sat, valuePower, valueScale), scale 0 = none
     public readonly Vector4[] Tubes = new Vector4[1024];
     // Cup, 6 x float4: (arc px, belt side +-1, radius px, tube index) then 18 film thicknesses in px (3 rows x 6 sectors, padded to 20)
     public readonly Vector4[] Cups = new Vector4[MaxCups * 6];
-    // Solid, 4 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha)
-    public readonly Vector4[] Solids = new Vector4[MaxSolids * 4];
+    // Solid, 6 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha) (group, rust, index, filmBase; -1 = none) (reserved)
+    public readonly Vector4[] Solids = new Vector4[MaxSolids * 6];
     // Liquids the films are made of, 3 x float4 each: (thin rgb, opacity) (deep rgb, edge opacity) (gloss, caustic, env, absorb)
     public readonly Vector4[] Liquids = new Vector4[MaxFilms * 3];
 
-    public int RowCount, TubeCount, CupCount, SolidCount, LiquidCount;
+    public int RowCount, TubeCount, CupCount, SolidCount, LiquidCount, LinkFilmCount;
 
     /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
     public bool Ready;
@@ -30,7 +33,9 @@ public sealed class GpuBatch
     public Action<ImDrawListPtr>? Place;
     bool _placed;
 
-    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = LiquidCount = 0; _placed = false; }
+    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = LiquidCount = LinkFilmCount = 0; _placed = false; _shared.Clear(); }
+
+    readonly List<(Vector4 Recolour, int Group)> _shared = new();
 
     /// Puts the picture into the draw list, once per frame, where the first GPU stroke sits in the draw order.
     public void PlaceOnce(ImDrawListPtr dl) { if (_placed) return; _placed = true; Place?.Invoke(dl); }
@@ -49,8 +54,8 @@ public sealed class GpuBatch
     /// What a tube needs besides its rows.
     public struct TubeSpec
     {
-        public int Material, FilmSlot;
-        public float Z, Alpha, ReliefOy, BumpWave, Diameter, Fog, Agit, Seed, Hold, MaxDraw, Dry, Px;
+        public int Material, FilmSlot, Kind;
+        public float Z, Alpha, ReliefOy, BumpWave, Diameter, Fog, Agit, Seed, Hold, MaxDraw, Dry, Px, Shape, Tilt, Groove;
         public Vector4 Recolour, FilmRecolour;
     }
 
@@ -65,8 +70,20 @@ public sealed class GpuBatch
         Tubes[i + 3] = new(t.Agit, CupCount, 0, t.Seed);
         Tubes[i + 4] = t.Recolour; Tubes[i + 5] = t.FilmRecolour;
         Tubes[i + 6] = new(t.Hold, t.MaxDraw, t.Dry, t.Px);
-        Tubes[i + 7] = default;
+        Tubes[i + 7] = new(t.Kind, t.Shape, t.Tilt, t.Groove);
         return true;
+    }
+
+    /// A header with no rows: what the solids of one stroke share (film liquid, colour override, fog, agitation, depth layer). Its index, or -1 if the batch is full.
+    public int BeginGroup(in TubeSpec t) => BeginTube(in t) ? TubeCount++ : -1;
+
+    /// A group that only carries a colour override, shared by every solid of the frame that wears the same one (many small things, one header); -1 if the batch is full.
+    public int SharedGroup(Vector4 recolour)
+    {
+        foreach (var (r, g) in _shared) if (r == recolour) return g;
+        int group = BeginGroup(new TubeSpec { Recolour = recolour });
+        if (group >= 0) _shared.Add((recolour, group));
+        return group;
     }
 
     public bool AddRow(Vector2 p, float radius, float arc, Vector2 t, float sinA, float capW,
@@ -113,33 +130,88 @@ public sealed class GpuBatch
         if (rows < 2) { RowCount = first; CupCount = (int)Tubes[i + 3].Y; return; }
         float arc = Rows[(RowCount - 1) * 4].W - Rows[first * 4].W;
         Tubes[i].Y = rows;
-        Tubes[i + 1].X = Math.Clamp(Ceiling(arc / segPx), rows - 1, 600);
+        Tubes[i + 1].X = Math.Clamp(Ceiling(arc / segPx), Math.Min(rows - 1, 600), 600);  // a very long tube keeps its rows; only the tessellation between them is capped
         Tubes[i + 1].Y = Math.Clamp(Ceiling(PI * maxRadius / aroundPx), 16, 96);
         Tubes[i + 3].Z = CupCount - (int)Tubes[i + 3].Y;
         TubeCount++;
     }
 
-    /// A revolved solid (drop, eye, link, candle): centre, outward axis, tangent, size, profile and material.
+    /// A revolved solid (drop, eye, candle): centre, outward axis, tangent, size, profile and material.
     public void AddSolid(Vector3 c, float radius, Vector3 axis, int profile, Vector3 tangent, int material, float stretch, float wet, float tone, float alpha)
     {
         if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * 4;
+        int s = SolidCount++ * 6;
         Solids[s] = new(c, radius);
         Solids[s + 1] = new(axis, profile);
         Solids[s + 2] = new(tangent, material);
         Solids[s + 3] = new(stretch, wet, tone, alpha);
+        Solids[s + 4] = new(-1f, 0f, 0f, -1f);
+        Solids[s + 5] = default;
+    }
+
+    /// A rope's monkey's fist: a sphere of three crossing coils; `along` and `normal` are two of the coil axes (the third follows). `group` is the rope's tube, for its colour and fog.
+    public void AddFist(Vector3 c, float radius, Vector3 normal, Vector3 along, int material, float alpha, int group)
+    {
+        if (SolidCount >= MaxSolids) return;
+        int s = SolidCount++ * 6;
+        Solids[s] = new(c, radius);
+        Solids[s + 1] = new(normal, ProfileFist);
+        Solids[s + 2] = new(along, material);
+        Solids[s + 3] = new(1f, 0f, 1f, alpha);
+        Solids[s + 4] = new(group, 0f, 0f, -1f);
+        Solids[s + 5] = default;
+    }
+
+    /// A candle's pillar: a cylinder of `radius` and `heightInRadii` along `axis` from its foot (the axis leans toward the viewer so the melt on top shows), `right` across it.
+    /// `glow` is how brightly its flame burns, `screenHeightInRadii` its height as the ground-plane picture sees it, `seed` varies its wax.
+    public void AddCandle(Vector3 foot, float radius, Vector3 axis, Vector3 right, float heightInRadii, float screenHeightInRadii, float glow, float alpha, int seed, int group)
+    {
+        if (SolidCount >= MaxSolids) return;
+        int s = SolidCount++ * 6;
+        Solids[s] = new(foot, radius);
+        Solids[s + 1] = new(axis, ProfileCandle);
+        Solids[s + 2] = new(right, GpuMaterials.Tallow);
+        Solids[s + 3] = new(heightInRadii, glow, 1f, alpha);
+        Solids[s + 4] = new(group, screenHeightInRadii, seed & 0xFFFF, -1f);
+        Solids[s + 5] = default;
+    }
+
+    /// A chain link: a stadium ring of outer `length` in the plane of `along` (its long axis) and `normal`'s perpendicular, bar radius `bar` in lengths, in a group (or -1). `film` is
+    /// LinkFilmCells thicknesses in px (half +1 then half -1, each LinkFilmRows along the half from its +along tip by LinkFilmCols across the bar's view-facing half), or empty for none.
+    public void AddLink(Vector3 c, float length, Vector3 normal, Vector3 along, int material, float bar, float tone, float alpha, float rust, int index, int group, ReadOnlySpan<float> film)
+    {
+        if (SolidCount >= MaxSolids) return;
+        int s = SolidCount++ * 6;
+        Solids[s] = new(c, length);
+        Solids[s + 1] = new(normal, ProfileLink);
+        Solids[s + 2] = new(along, material);
+        Solids[s + 3] = new(bar, 0f, tone, alpha);
+        float filmBase = -1f;
+        if (film.Length >= LinkFilmCells && LinkFilmCount < MaxLinkFilm)
+        {
+            int b = MaxRows * 3 + LinkFilmCount++ * 16;
+            for (int j = 0; j < 16; j++) Film[b + j] = default;
+            for (int k = 0; k < LinkFilmCells; k++)
+            {
+                int half = k / (LinkFilmRows * LinkFilmCols), cell = k % (LinkFilmRows * LinkFilmCols);
+                Put(ref Film[b + half * 8 + (cell >> 2)], cell & 3, film[k]);
+            }
+            filmBase = b;
+        }
+        Solids[s + 4] = new(group, rust, index, filmBase);
+        Solids[s + 5] = default;
     }
 }
 
 /// The GPU's material table, built from SurfacePresets so the shader and the matcaps cannot disagree. 4 x float4 per slot.
 public static class GpuMaterials
 {
-    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Slots = 16;
+    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Manila = 10, Slots = 16;
 
     static readonly SurfaceSpec[] Specs =
     {
         SurfacePresets.ParasiteFlesh, SurfacePresets.WetCoat, SurfacePresets.BlackIron, SurfacePresets.WornSteel, SurfacePresets.AgedIron,
-        SurfacePresets.Hemp, SurfacePresets.Tarred, SurfacePresets.Horn, SurfacePresets.Tallow, SurfacePresets.Rust,
+        SurfacePresets.Hemp, SurfacePresets.Tarred, SurfacePresets.Horn, SurfacePresets.Tallow, SurfacePresets.Rust, SurfacePresets.Manila,
     };
 
     public static void Fill(Vector4[] table)

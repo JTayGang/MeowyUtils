@@ -13,7 +13,7 @@ namespace RealDebuffs.Gpu;
 /// Draws a GpuBatch with Gpu3D.hlsl into a private target on the game's device (deferred context, game state restored); ImGui shows it as one image.
 internal sealed unsafe class GpuRenderer : IDisposable
 {
-    const int Samples = 4, Wide = 1024, CupVerts = GpuBatch.CupSegs * GpuBatch.CupRings * 6, SolidVerts = 16 * 32 * 6;
+    const int Samples = 4, Wide = 1024, CupVerts = GpuBatch.CupSegs * GpuBatch.CupRings * 6, SolidVerts = 16 * 48 * 6;
     const uint FrameBytes = 11 * 16, MaterialBytes = GpuMaterials.Slots * 4 * 16, LiquidBytes = GpuBatch.MaxFilms * 3 * 16;
 
     // Native D3D11_QUERY_DATA_TIMESTAMP_DISJOINT layout (UINT64 + 32-bit BOOL), kept local so the query read needs no Vortice wrapper type.
@@ -31,7 +31,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
     ID3D11PixelShader? _ps, _psResolve;
     readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[5];            // rows, tubes, cups, solids, film
     readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[5];
-    static readonly uint[] DataHeight = { 16, 1, 6, 8, 12 };
+    static readonly uint[] DataHeight = { 16, 1, 6, 12, 16 };
     ID3D11Buffer? _frameBody, _frameShadow, _materials, _liquids;
     ID3D11Texture2D? _msaa, _depth, _out;
     ID3D11RenderTargetView? _msaaRtv, _outRtv;
@@ -114,10 +114,11 @@ internal sealed unsafe class GpuRenderer : IDisposable
         ctx.PSSetConstantBuffer(2, _liquids);
         ctx.OMSetBlendState(_alphaBlend);
 
-        if (b.TubeCount > 0)  // the shadow first, under everything
+        if (b.TubeCount > 0 || b.SolidCount > 0)  // the shadow first, under everything
         {
             SetFrame(ctx, _frameShadow!); ctx.OMSetDepthStencilState(_depthOff);
-            ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0);
+            if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }
+            if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
         }
         SetFrame(ctx, _frameBody!); ctx.OMSetDepthStencilState(_depthOn);
         if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }

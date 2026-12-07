@@ -1,6 +1,6 @@
 namespace RealDebuffs.Effects.Framework.Materials;
 
-/// Iron chain: oval links rolled about the strand, matcap-shaded, far halves first so edge-on links interlock.
+/// Iron chain: oval links rolled about the strand; the GPU draws them as lit, interlocking 3D rings (Draw packs them), the coat chart reads the same pose.
 public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfaceProvider
 {
     public string Name => "stroke.chain";
@@ -13,15 +13,10 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     const float BarDiameter = 0.200f, Pitch       = 0.600f, HalfAxis    = 0.400f, HalfLateral = 0.240f;
     const float CapCentre   = HalfAxis - HalfLateral;
 
-    static readonly Matcap Iron  = new(SurfacePresets.BlackIron);
-    static readonly Matcap Steel = new(SurfacePresets.WornSteel);
-    static readonly Matcap Aged  = new(SurfacePresets.AgedIron);
-    static readonly Matcap Rust  = new(SurfacePresets.Rust);
-
     internal sealed class RingTable
     {
         public int M;
-        public float[] X = null!, Y = null!, NX = null!, NY = null!, Cap = null!;
+        public float[] X = null!, Y = null!, NX = null!, NY = null!;
         public float[] Arc = null!, Frac = null!;  // distance along the ring to each station, in link lengths; and as a fraction of the whole half
     }
 
@@ -32,7 +27,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         int m = 2 * (k + 1);
         var t = new RingTable
         {
-            M = m, X = new float[m], Y = new float[m], NX = new float[m], NY = new float[m], Cap = new float[m],
+            M = m, X = new float[m], Y = new float[m], NX = new float[m], NY = new float[m],
         };
 
         for (int q = 0; q <= k; q++)
@@ -49,18 +44,13 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
             t.NX[j] = Cos(phi2); t.NY[j] = Sin(phi2);
         }
 
-        for (int i = 0; i < m; i++)
-        {
-            float q = Abs(t.X[i]) / HalfAxis;
-            t.Cap[i] = Smooth((q - 0.55f) / 0.45f);
-        }
         t.Arc = new float[m]; t.Frac = new float[m];
         for (int i = 1; i < m; i++) t.Arc[i] = t.Arc[i - 1] + Sqrt((t.X[i] - t.X[i - 1]) * (t.X[i] - t.X[i - 1]) + (t.Y[i] - t.Y[i - 1]) * (t.Y[i] - t.Y[i - 1]));
         for (int i = 0; i < m; i++) t.Frac[i] = t.Arc[i] / t.Arc[m - 1];
         return t;
     }
 
-    // Column offsets across the bar (-1..1; first/last are the AA fringe)
+    // Column offsets across the bar (-1..1; the first and last entries repeat the edge columns)
     static readonly float[] Cols7   = { -1f, -1f, -0.62f, 0f, 0.62f, 1f, 1f };
     static readonly float[] Cols5   = { -1f, -1f, 0f, 1f, 1f };
     static readonly float[] Cols7Sq = BuildSq(Cols7);
@@ -78,11 +68,12 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     {
         public Vector2 C, T, N;
         public float Cos, Sin, Tone, Rust, Alpha;
-        public int   Index, BucketPlus, BucketMinus;
+        public int   Index;
+        public bool  Plus, Minus;  // which halves are laid (a far half too thin to read is not)
         public float Arc, Span;  // where along the strand this link sits and how much of it it covers
     }
 
-    /// One chain stroke's geometry at one moment (links, pose, roll, depth buckets, LOD), built once a frame; drawing and charts read it.
+    /// One chain stroke's geometry at one moment (links, pose, roll, which halves, LOD), built once a frame; packing and charts read it.
     internal sealed class Snapshot
     {
         public readonly Link[] Links = new Link[MaxLinks];
@@ -94,7 +85,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         public float L, Total, Pitch, VisibleLen, Bar, Feather, Depth, Agit;
         public bool Closed, FullyRevealed;
         public float[] Cols = Cols7, ColsSq = Cols7Sq;
-        public Matcap Body = Iron;
+        public int Material = GpuMaterials.BlackIron;
     }
 
     readonly record struct SnapKey(DebuffKind Owner, int Seed, PrimitiveRole Role);
@@ -124,7 +115,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         foreach (var k in _dead) _snaps.Remove(k);
     }
 
-    /// Lays out a strand's links: placement, roll and each half's depth bucket; false if there is nothing to draw.
+    /// Lays out a strand's links: placement, roll and which halves count; false if there is nothing to draw.
     bool Build(in StrokePrimitive s, float shortSide, float px, float time, float screenW, float screenH, Snapshot sn)
     {
         var path = s.Path;
@@ -146,7 +137,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         bool smallBar = bar < 9.5f * px;
 
         float pick = Hash01(seed + 41);
-        Matcap body = pick < 0.44f ? Iron : (pick < 0.76f ? Steel : Aged);
+        int material = pick < 0.44f ? GpuMaterials.BlackIron : (pick < 0.76f ? GpuMaterials.WornSteel : GpuMaterials.AgedIron);
         float rustLevel = Pow(Hash01(seed + 42), 1.7f) * 0.85f;
         float twistBase = HashRange(seed + 43, -0.75f, 0.75f);
         float twistAmp  = HashRange(seed + 44, 0.30f, 1.05f);
@@ -219,64 +210,104 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
             lk.Index = idx;
             lk.Arc = sc; lk.Span = pitch;
 
-            float zPlus = sn2;
-            lk.BucketPlus = (int)Round(zPlus * 2f) + 2;
-            lk.BucketMinus = (int)Round(-zPlus * 2f) + 2;
+            lk.Plus = lk.Minus = true;
 
-            // Hide the far half entirely when it's too thin to read.
+            // The far half is not laid when it is too thin to read.
             if (Abs(cs) < 0.06f || (smallBar && Abs(cs) < 0.55f))
             {
-                if (zPlus >= 0f) lk.BucketMinus = -1; else lk.BucketPlus = -1;
+                if (sn2 >= 0f) lk.Minus = false; else lk.Plus = false;
             }
         }
 
         sn.Count = linkCount; sn.LinkCount = count; sn.L = L; sn.Total = total; sn.Pitch = pitch; sn.VisibleLen = visibleLen; sn.Bar = bar;
-        sn.Depth = depth; sn.Agit = agit; sn.Closed = closed; sn.FullyRevealed = fullyRevealed; sn.Seed = seed; sn.Body = body;
+        sn.Depth = depth; sn.Agit = agit; sn.Closed = closed; sn.FullyRevealed = fullyRevealed; sn.Seed = seed; sn.Material = material;
         sn.RingK = bar < 9.5f * px ? 2 : (bar < 14.5f * px ? 3 : 4);
         sn.Cols = smallBar ? Cols5 : Cols7; sn.ColsSq = smallBar ? Cols5Sq : Cols7Sq;
         sn.Feather = (1.0f + 2.4f * depth) * px;
         return true;
     }
 
+    const int HalfCells = GpuBatch.LinkFilmRows * GpuBatch.LinkFilmCols;
+
+    /// Packs every link for the GPU (its pose, tone, rust and the film of both halves); the shader draws the lit rings.
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
     {
-        var path = s.Path;
+        var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
-        if (path.Count < 2 || alpha <= 0.004f) return;
-
+        if (gpu is not { Ready: true } || s.Path.Count < 2 || alpha <= 0.004f) return;
         var sn = Acquire(in s, ctx.ShortSide, ctx.ScreenScale, ctx.Time, ctx.ScreenW, ctx.ScreenH);
         if (sn == null) return;
 
-        StrandShading.DrawShadow(dl, path, sn.L, sn.Depth, alpha, ctx, sn.Closed, sn.VisibleLen);
+        var spec = new GpuBatch.TubeSpec { Z = gpu.TubeCount * GpuBatch.LayerPx, Fog = 0.55f * sn.Depth, Agit = sn.Agit, Seed = sn.Seed & 0xFFFF, Px = ctx.ScreenScale, Recolour = ColorOverrideParams };
+        bool film = false;
+        if (_coatOn && _sib != null)
+            foreach (var c in _sib)
+                if (c.Matter is LiquidMatter lm)
+                {
+                    var ph = lm.Physics; var look = lm.Look; float px = c.Px;
+                    film = true; spec.Hold = ph.Hold * px; spec.MaxDraw = Min(ph.MaxThick, 2.5f * ph.Hold) * px; spec.Dry = ph.WetMin * spec.Hold;
+                    spec.FilmSlot = gpu.Liquid(new(look.Thin, look.Opacity), new(look.Deep, look.EdgeOpacity), new(look.Gloss, look.Caustic, look.Env, ph.Absorb));
+                    PushColorOverride(c.Color); spec.FilmRecolour = ColorOverrideParams; PopColorOverride();
+                    break;
+                }
+        int group = gpu.BeginGroup(in spec);
+        if (group < 0) return;
+        gpu.PlaceOnce(dl);
 
-        int ringK = sn.RingK;
-        float[] cols = sn.Cols, colsSq = sn.ColsSq;
-
-        // Paint back to front by depth bucket.
-        for (int bucket = 0; bucket <= 4; bucket++)
+        Span<float> grid = stackalloc float[GpuBatch.LinkFilmCells];
+        for (int i = 0; i < sn.Count; i++)
         {
-            for (int i = 0; i < sn.Count; i++)
+            ref readonly Link lk = ref sn.Links[i];
+            bool any = false;
+            if (film)
             {
-                ref Link lk = ref sn.Links[i];
-                if (lk.BucketPlus == bucket)
-                {
-                    DrawHalf(dl, in lk, +1, sn.L, ringK, cols, colsSq, sn.Body, sn.Seed, sn.Depth, sn.Agit, sn.Feather, alpha, ctx);
-                    if (_coatOn) DrawCoatHalf(dl, in lk, +1, sn, ringK, cols, colsSq, in ctx);
-                }
-                if (lk.BucketMinus == bucket)
-                {
-                    DrawHalf(dl, in lk, -1, sn.L, ringK, cols, colsSq, sn.Body, sn.Seed, sn.Depth, sn.Agit, sn.Feather, alpha, ctx);
-                    if (_coatOn) DrawCoatHalf(dl, in lk, -1, sn, ringK, cols, colsSq, in ctx);
-                }
+                grid.Clear();
+                bool a = FilmGrid(_byId[1 + lk.Index * 2], sn, grid[..HalfCells]), b = FilmGrid(_byId[2 + lk.Index * 2], sn, grid[HalfCells..]);
+                any = a || b;
             }
+            ReadOnlySpan<float> cells = any ? grid : default;
+            Vector3 along = new(lk.T.X, lk.T.Y, 0f), across = new(lk.N.X * lk.Cos, lk.N.Y * lk.Cos, lk.Sin);  // the link's plane: its long axis and the way it is rolled
+            gpu.AddLink(new(lk.C.X, lk.C.Y, spec.Z), sn.L, Vector3.Cross(along, across), along, sn.Material, BarDiameter * 0.5f, lk.Tone, alpha * lk.Alpha, lk.Rust, lk.Index, group, cells);
         }
 
         if (s.TipFlare > 0.001f && !sn.Closed)
         {
             float tipS = sn.FullyRevealed ? sn.Total : sn.VisibleLen;
-            path.SampleAtArc(tipS, out Vector2 tip, out _);
+            s.Path.SampleAtArc(tipS, out Vector2 tip, out _);
             StrandShading.DrawFlare(dl, tip, sn.Bar, Saturate(s.TipFlare) * alpha, ctx);
         }
+    }
+
+    /// A link half's chart resampled to the GPU's grid (rows along the half from its +T tip, columns across the bar's view-facing half); false if there is no film to show.
+    bool FilmGrid(Coat? coat, Snapshot sn, Span<float> grid)
+    {
+        if (coat == null || coat.Matter is not LiquidMatter lm) return false;
+        int R = coat.N, Vn = coat.V;
+        if (R < 2 || Vn < 2 || R * Vn > 64) return false;
+        Span<float> thick = stackalloc float[R * Vn];
+        if (CoatDraw.FilmThickness(coat, thick) < 0.25f * lm.Physics.Hold * coat.Px) return false;
+
+        var ring = Rings[sn.RingK];  // where the chart's rows and sectors sit along the ring and across the bar
+        Span<int> st = stackalloc int[R], ct = stackalloc int[Vn];
+        PickRows(ring.M, R, st); PickCols(sn.Cols.Length - 2, Vn, ct);
+        Span<float> fr = stackalloc float[R], uc = stackalloc float[Vn];
+        for (int r = 0; r < R; r++) fr[r] = ring.Frac[st[r]];
+        for (int v = 0; v < Vn; v++) uc[v] = sn.Cols[1 + ct[v]];
+
+        for (int gr = 0; gr < GpuBatch.LinkFilmRows; gr++)
+        {
+            float f = gr / (GpuBatch.LinkFilmRows - 1f);
+            int r0 = 0; while (r0 < R - 2 && f > fr[r0 + 1]) r0++;
+            float tr = fr[r0 + 1] > fr[r0] ? Saturate((f - fr[r0]) / (fr[r0 + 1] - fr[r0])) : 0f;
+            for (int gc = 0; gc < GpuBatch.LinkFilmCols; gc++)
+            {
+                float u = -1f + 2f * gc / (GpuBatch.LinkFilmCols - 1f);
+                int v0 = 0; while (v0 < Vn - 2 && u > uc[v0 + 1]) v0++;
+                float tv = uc[v0 + 1] > uc[v0] ? Saturate((u - uc[v0]) / (uc[v0 + 1] - uc[v0])) : 0f;
+                grid[gr * GpuBatch.LinkFilmCols + gc] = Lerp(Lerp(thick[r0 * Vn + v0], thick[r0 * Vn + v0 + 1], tv), Lerp(thick[(r0 + 1) * Vn + v0], thick[(r0 + 1) * Vn + v0 + 1], tv), tr);
+            }
+        }
+        return true;
     }
 
     /// One station of a link half's ring: bar centre on screen, outward direction, cross-section frame; body, charts and film read it.
@@ -323,7 +354,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         if (sn == null) return;
 
         int halves = 0;
-        for (int i = 0; i < sn.Count; i++) { if (sn.Links[i].BucketPlus >= 0) halves++; if (sn.Links[i].BucketMinus >= 0) halves++; }
+        for (int i = 0; i < sn.Count; i++) { if (sn.Links[i].Plus) halves++; if (sn.Links[i].Minus) halves++; }
         if (halves == 0) return;
 
         var ring = Rings[sn.RingK];
@@ -353,7 +384,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
             ref readonly Link lk = ref sn.Links[i];
             for (int h = 1; h >= -1; h -= 2)
             {
-                if ((h > 0 ? lk.BucketPlus : lk.BucketMinus) < 0) continue;
+                if (!(h > 0 ? lk.Plus : lk.Minus)) continue;
                 var ch = charts.Add(1 + lk.Index * 2 + (h > 0 ? 0 : 1), R, Vn);
                 if (ch == null) continue;
                 _laid[i * 2 + (h > 0 ? 0 : 1)] = ch;
@@ -392,7 +423,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
                         float u = sn.Cols[col], sq = sn.ColsSq[col];
                         Vector3 n = ts[j] * u + ns[j] * sq;
                         ref var q = ref ch.S[r * Vn + v];
-                        q.Pos = p2[j] + new Vector2(n.X, n.Y) * half;  // the very vertex DrawHalf puts there
+                        q.Pos = p2[j] + new Vector2(n.X, n.Y) * half;  // where the bar's visible edge column sits on screen
                         q.Normal = n; q.Side = Math.Clamp(zHalf, -1f, 1f); q.Radius = half; q.Visible = true; q.Holds = true;
                         q.Z = h * ring.Y[j] * sn.L * lk.Sin + n.Z * half;  // the bar's own depth at that station (its plane is rolled by Sin), then out along the normal
                         float hold = kept[r * Vn + v];
@@ -434,10 +465,6 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         }
     }
 
-#if REALDEBUFFS_PROFILE
-    internal static long FilmVerts, FilmBare;  // film mesh vertices drawn, and those under 5% opaque (harness builds only)
-#endif
-
     /// Steel clumps liquid more than fibre does: the swing of a chain film's adhesion potential, calibrated so a chain shows a little more bare steel than a rope shows fibre.
     static float Clump(float viscosity) => LiquidPhysics.At(viscosity, 1.85f, 1.8f, 2.4f);
 
@@ -447,7 +474,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     float _coatAlpha;
     bool _coatOn;
 
-    /// Liquid only: a film on each link's own bar, in that half's depth order; other matters keep the generic band.
+    /// Liquid only: a film on each link's own bar; other matters keep the generic band.
     public bool Layers(Coat coat) => coat.Matter is LiquidMatter && coat.Siblings != null;
 
     public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
@@ -462,167 +489,6 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
             if (_sib != null) foreach (var c in _sib) if ((uint)c.ChartId < (uint)_byId.Length) _byId[c.ChartId] = null;
             _sib = null;
         }
-    }
-
-    /// The film on one link half: a mesh on its own stations and columns (holes and gaps stay empty), in its depth bucket, from the chart.
-    void DrawCoatHalf(ImDrawListPtr dl, in Link lk, int h, Snapshot sn, int ringK, float[] cols, float[] colsSq, in MaterialContext ctx)
-    {
-        var coat = _byId[1 + lk.Index * 2 + (h > 0 ? 0 : 1)];
-        if (coat == null || coat.Matter is not LiquidMatter lm) return;
-        int R = coat.N, Vn = coat.V;
-        if (R < 2 || Vn < 2 || R * Vn > 64) return;
-        float px = coat.Px;
-        float dry = lm.Physics.WetMin * lm.Physics.Hold * px;  // where the film is thinner than the liquid wets, the bar shows
-
-        Span<float> thick = stackalloc float[R * Vn];
-        float maxTh = CoatDraw.FilmThickness(coat, thick);
-        if (maxTh < 0.25f * lm.Physics.Hold * px) return;
-
-        float L = sn.L, zHalf = h > 0 ? lk.Sin : -lk.Sin;
-        if (zHalf < -0.35f) { ringK = Math.Max(2, ringK - 1); cols = Cols5; colsSq = Cols5Sq; }
-        var ring = Rings[ringK];
-        int M = ring.M, nc = cols.Length - 2;  // real columns; the fringe is the body's anti-aliasing
-        if (M * nc > MeshDraw.MaxVerts) return;
-
-        // where the chart's rows and sectors sit along the ring and across the bar, to interpolate between
-        var cring = Rings[sn.RingK];
-        int cnc = sn.Cols.Length - 2;
-        Span<int> st = stackalloc int[R], ct = stackalloc int[Vn];
-        PickRows(cring.M, R, st); PickCols(cnc, Vn, ct);
-        Span<float> fr = stackalloc float[R], uc = stackalloc float[Vn];
-        for (int r = 0; r < R; r++) fr[r] = cring.Frac[st[r]];
-        for (int v = 0; v < Vn; v++) uc[v] = sn.Cols[1 + ct[v]];
-
-        Span<Vector2> p2 = stackalloc Vector2[M];
-        Span<Vector3> ns = stackalloc Vector3[M], ts = stackalloc Vector3[M];
-        Vector3 prevN = Vector3.UnitZ, prevT = Vector3.UnitX;
-        for (int j = 0; j < M; j++) Station(in lk, h, ring, j, L, ref prevN, ref prevT, out p2[j], out _, out ns[j], out ts[j]);
-
-        float half = L * BarDiameter * 0.5f, a = Min(1f, _coatAlpha * ctx.Alpha) * lk.Alpha;
-        var mb = CoatDraw.Mb;
-        mb.Reserve(M * nc, M * nc * 6);
-        int first = mb.Vertices;
-        PushColorOverride(coat.Color);
-        try
-        {
-            for (int j = 0; j < M; j++)
-            {
-                float fj = ring.Frac[j];
-                int r0 = 0; while (r0 < R - 2 && fj > fr[r0 + 1]) r0++;
-                float tr = fr[r0 + 1] > fr[r0] ? Saturate((fj - fr[r0]) / (fr[r0 + 1] - fr[r0])) : 0f;
-                for (int c = 1; c <= nc; c++)
-                {
-                    float u = cols[c], sq = colsSq[c];
-                    int v0 = 0; while (v0 < Vn - 2 && u > uc[v0 + 1]) v0++;
-                    float tv = uc[v0 + 1] > uc[v0] ? Saturate((u - uc[v0]) / (uc[v0 + 1] - uc[v0])) : 0f;
-                    float th = Lerp(Lerp(thick[r0 * Vn + v0], thick[r0 * Vn + v0 + 1], tv), Lerp(thick[(r0 + 1) * Vn + v0], thick[(r0 + 1) * Vn + v0 + 1], tv), tr);
-                    Vector3 n = ts[j] * u + ns[j] * sq;
-                    uint shade = lm.FilmShade(n, th, px, a, CoatDraw.Soft(u, 0.3f), dry);
-#if REALDEBUFFS_PROFILE
-                    FilmVerts++; if ((shade >> 24) < 13) FilmBare++;
-#endif
-                    mb.VertexReserved(p2[j] + new Vector2(n.X, n.Y) * (half + th * 0.9f), shade);
-                }
-            }
-        }
-        finally { PopColorOverride(); }
-        mb.StitchGrid(first, M, nc);
-        mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-    }
-
-    static void DrawHalf(ImDrawListPtr dl, in Link lk, int h, float L, int ringK,
-                                 float[] cols, float[] colsSq,
-                                 Matcap body, int seed, float depth, float agit, float feather,
-                                 float alpha, in MaterialContext ctx)
-    {
-        float half = L * BarDiameter * 0.5f;
-        float sin = lk.Sin;
-
-        float zHalf = h > 0 ? sin : -sin;
-        float far = Saturate(-zHalf * 1.6f);
-
-        // Behind-the-plane half is mostly hidden: spend fewer verts on it.
-        if (zHalf < -0.35f) { ringK = Math.Max(2, ringK - 1); cols = Cols5; colsSq = Cols5Sq; }
-
-        var ring = Rings[ringK];
-        int M = ring.M;
-        int nc = cols.Length;
-        if (M * nc > MeshDraw.MaxVerts) return;
-        float linkAlpha = alpha * lk.Alpha;
-
-        float depthFog = 0.55f * depth;
-
-        Vector3 prevN = Vector3.UnitZ, prevT = Vector3.UnitX;
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-
-        // Same bytes WithAlpha would produce (Pack gives alpha 255), without a clamp and conversion per vertex.
-        bool overridden = ColorOverrideActive;
-        uint alphaBits = AlphaBits(linkAlpha);
-        int v = 0;
-
-        for (int j = 0; j < M; j++)
-        {
-            float x = ring.X[j] * L;
-            float y = h * ring.Y[j] * L;
-            Station(in lk, h, ring, j, L, ref prevN, ref prevT, out Vector2 pos2, out Vector3 o, out Vector3 nStar, out Vector3 tStar);
-
-            float cap = ring.Cap[j];
-
-            // Below this a link's rust never rises above a faint tint, so skip the noise entirely.
-            float rustA = 0f, rustB = 0f;
-            bool rusty = lk.Rust > 0.10f;
-            if (rusty)
-            {
-                float nxr = lk.Index * 1.713f + x / L * 3.4f;
-                float nyr = h * 4.1f + y / L * 3.4f + seed * 0.0007f;
-                rustA = Noise.Value(nxr - 0.9f, nyr) * 0.5f + 0.5f;
-                rustB = Noise.Value(nxr + 0.9f, nyr) * 0.5f + 0.5f;
-            }
-
-            // Shade real columns only: the fringe columns share their neighbour's normal and colour
-            int vb = v;
-            for (int c = 1; c < nc - 1; c++)
-            {
-                float u = cols[c];
-                float sq = colsSq[c];
-
-                Vector3 n = tStar * u + nStar * sq;
-                Vector2 pos = pos2 + new Vector2(n.X, n.Y) * half;
-
-                Vector3 col = body.Sample(n.X, n.Y);
-
-                // Rust patches live in link space so they travel with the link
-                float rustMask = 0f;
-                if (rusty)
-                {
-                    float rm = Lerp(rustA, rustB, (u * 0.5f + 0.5f)) + (lk.Rust - 0.5f) * 0.95f;
-                    rustMask = Smooth((rm - 0.56f) / 0.24f) * (1f - 0.85f * cap) * 0.85f;
-                }
-                if (rustMask > 0.01f) col = Vector3.Lerp(col, Rust.Sample(n.X, n.Y), rustMask);
-
-                // AO inside the tips (where the neighbour bears) / brighten the rubbed outside.
-                float outer = n.X * o.X + n.Y * o.Y + n.Z * o.Z;
-                float ao = (1f - 0.50f * cap * Max(0f, -outer)) * (1f - 0.20f * far);
-                float wear = 1f + 0.10f * cap * Max(0f, outer) * (1f - rustMask);
-                col *= ao * wear * lk.Tone;
-
-                if (agit > 0.01f) col += col * (col * (0.55f * agit));
-                if (depthFog > 0f) col = Vector3.Lerp(col, StrandShading.DepthFog, depthFog);
-
-                outP[vb + c] = pos;
-                outC[vb + c] = VertexColor(col, linkAlpha, alphaBits, overridden);
-            }
-
-            // Fringe: the neighbour's colour at alpha 0, pushed outward by the feather.
-            outP[vb] = outP[vb + 1] + new Vector2(tStar.X, tStar.Y) * (cols[0] * feather);
-            outC[vb] = outC[vb + 1] & 0x00FFFFFFu;
-            outP[vb + nc - 1] = outP[vb + nc - 2] + new Vector2(tStar.X, tStar.Y) * (cols[nc - 1] * feather);
-            outC[vb + nc - 1] = outC[vb + nc - 2] & 0x00FFFFFFu;
-            v += nc;
-        }
-
-        MeshDraw.Grid(dl, nc - 1, M - 1, MeshDraw.WhiteUv(ctx.Time));
     }
 
     static Vector2 SampleWrapped(StrandPath path, float s, float total, bool closed)

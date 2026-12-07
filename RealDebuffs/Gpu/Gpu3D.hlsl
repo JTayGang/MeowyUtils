@@ -1,4 +1,4 @@
-// The one GPU pass: swept tubes, tube-attached cups, revolved solids, one surface model. Batch layout: GpuBatch.cs. Entry points: VSTube VSCup VSSolid PSMain VSFull PSResolve.
+// The one GPU pass: swept tubes, tube-attached cups, solids (drops, chain links), one surface model. Batch layout: GpuBatch.cs. Entry points: VSTube VSCup VSSolid PSMain VSFull PSResolve.
 // Space: pixels, x right, y down, z toward the viewer, orthographic.
 
 #define PI  3.14159265
@@ -248,6 +248,12 @@ float3 ShadeLin(float3 n, Surf s, float ao, float spread, float keyVis, float th
 
 float3 Shade(float3 n, Surf s, float ao, float spread, float keyVis, float thin, float studio) { return ToDisplay(ShadeLin(n, s, ao, spread, keyVis, thin, studio)); }
 
+// ---- rope: StrokeRope's strand profile, height by angle (1 crown, 0 valley) and its slope; x = 3 phi / tau, three strands per turn ----
+
+float RopeHeight(float x) { return pow(max(0.03, 0.5 + 0.5 * cos(frac(x) * TAU)), 0.80); }
+
+float RopeSlope(float x) { float a = frac(x) * TAU; return 0.80 * pow(max(0.03, 0.5 + 0.5 * cos(a)), -0.20) * (-0.5 * sin(a)); }
+
 // ---- tube rows ----
 
 struct RowS { float2 P, T; float R, Arc, SinA, CapW, Psi, Wet, Tone, Lump, WX, WRing, Bump, CapAx; };
@@ -341,20 +347,26 @@ V2P VSTube(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     float sa = r.SinA, ca = sqrt(max(0.0, 1.0 - sa * sa));
     float phi = theta + r.Psi, cosPhi = cos(phi), sinPhi = sin(phi);
 
+    float4 h7 = Fetch(Tubes, inst * 8 + 7);
+    bool rope = h7.x > 0.5 && h7.x < 1.5, horn = h7.x > 1.5 && h7.x < 2.5, paint = h7.x > 2.5;
+    // rows of a rope: Psi is minus the lay phase, Tone / Lump / WX the three strands' tones; of a horn: Psi the ridge phase, Wet its emergence, Tone its ridge depth, WX its length fraction;
+    // of paint: Psi the lean of its surface, Tone how thick it lies, Lump the inner glow
+    if (horn && Shadow.w > 0.5) return o;  // a horn throws no shadow
     float th = h6.x > 0.0 ? FilmBody(start, count, f, phi) : 0.0;
     float hgt = r.Bump > 0.0 && Shadow.w < 0.5 ? PapillaHeight(r.WX, r.WRing, h2.x, cosPhi, sinPhi) : 0.0;
-    float rad = r.R + 0.6 * r.Bump * hgt * (1.0 - 0.4 * Smooth(th / max(1.5 * h6.x, 1e-3))) + (h6.x > 0.0 ? 0.9 * FilmOffset(th, h6.x, h6.y) : 0.0);
+    float body = rope ? r.R * (1.0 + (Shadow.w < 0.5 ? h7.y * (RopeHeight(3.0 * phi / TAU) - 0.5) : 0.0)) : r.R + 0.6 * r.Bump * hgt * (1.0 - 0.4 * Smooth(th / max(1.5 * h6.x, 1e-3)));
+    float rad = body + (h6.x > 0.0 ? 0.9 * FilmOffset(th, h6.x, h6.y) : 0.0);
     if (Shadow.w > 0.5) rad *= 1.30;
     float3 p = float3(r.P + (perp * st - T * sa * ct) * rad, h1.z + ca * ct * rad);
 
-    float across = st * r.CapW, along = r.CapAx + (r.Lump - sa * ct) * r.CapW, nz = ca * ct * r.CapW;
+    float across = st * r.CapW, along = r.CapAx + ((h7.x > 0.5 ? 0.0 : r.Lump) - sa * ct) * r.CapW, nz = ca * ct * r.CapW;
     o.n  = normalize(float3(perp * across + T * along, nz) + float3(0, 0, 1e-5));
     o.ax = float3(T * ca, sa);
     o.ar = float3(perp * ct + T * sa * st, -ca * st);
-    o.a = float4(0, h0.z, r.Wet, r.Tone);
-    o.b = float4(r.WX, r.WRing, r.Bump, phi);
+    o.a = float4(rope ? 3.0 : (horn ? 4.0 : (paint ? 5.0 : 0.0)), h0.z, r.Wet, r.Tone);
+    o.b = rope ? float4(r.Tone, r.Lump, r.WX, phi) : (horn ? float4(r.WX, 0, 0, r.Psi) : (paint ? float4(r.Lump, 0, 0, r.Psi) : float4(r.WX, r.WRing, r.Bump, phi)));
     o.c = float4(0, h2.w, h1.w, p.z - h1.z);
-    o.d = float4(h2.y, h2.x, rad, r.Arc);
+    o.d = rope ? float4(r.CapW, 0, rad, r.Arc) : float4(h2.y, h2.x, rad, r.Arc);
     o.e = float4(th, h3.w, h2.z, (float)inst);
     if (Shadow.w > 0.5) p.xy += Shadow.xy * Shadow.z * (rad + (p.z - h1.z));
     o.pos = ToClip(p);
@@ -438,28 +450,105 @@ V2P VSCup(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     return o;
 }
 
-// ---- solids: spheres (drops, eyes, beads) and tori (chain links); profile 0 sphere, 1 ring, 2 oval link ----
+// ---- solids: spheres (drops, eyes, beads), tori and chain links; profile 0 sphere, 1 ring, 2 oval ring, 3 link ----
+
+// StrokeChain's link, in link lengths: a stadium centreline (cap radius, cap centre, half axis) swept by a round bar.
+static const float LinkHA = 0.40, LinkHL = 0.24, LinkCC = 0.16;
+static const float LinkQ = LinkHL * 1.57079633, LinkS = 2.0 * LinkCC, LinkP = 4.0 * LinkQ + 2.0 * LinkS;
+
+void LinkPath(float t, out float2 p, out float2 n)  // t round the loop from the +axis tip, through y > 0 first; p on the centreline, n outward
+{
+    float d = t * LinkP, a;
+    if (d < LinkQ)                       { a = d / LinkHL;                              n = float2(cos(a), sin(a)); p = float2( LinkCC, 0) + n * LinkHL; }
+    else if (d < LinkQ + LinkS)          { n = float2(0, 1);                            p = float2(LinkCC - (d - LinkQ), LinkHL); }
+    else if (d < 2.0 * LinkQ + LinkS)    { a = 1.57079633 + (d - LinkQ - LinkS) / LinkHL;      n = float2(cos(a), sin(a)); p = float2(-LinkCC, 0) + n * LinkHL; }
+    else if (d < 3.0 * LinkQ + LinkS)    { a = PI + (d - 2.0 * LinkQ - LinkS) / LinkHL;        n = float2(cos(a), sin(a)); p = float2(-LinkCC, 0) + n * LinkHL; }
+    else if (d < 3.0 * LinkQ + 2.0 * LinkS) { n = float2(0, -1);                        p = float2(-LinkCC + (d - 3.0 * LinkQ - LinkS), -LinkHL); }
+    else                                 { a = 4.71238898 + (d - 3.0 * LinkQ - 2.0 * LinkS) / LinkHL; n = float2(cos(a), sin(a)); p = float2( LinkCC, 0) + n * LinkHL; }
+}
+
+float LinkCell(uint b, uint k) { return Fetch(Film, b + (k >> 2))[k & 3u]; }
+
+float LinkFilm(uint b, float f, float u)  // a half's film grid (6 along from the +axis tip x 5 across the view-facing half of the bar), bilinear
+{
+    float fy = saturate(f) * 5.0, fx = saturate(u * 0.5 + 0.5) * 4.0;
+    uint y0 = min((uint)fy, 4u), x0 = min((uint)fx, 3u);
+    float ty = fy - (float)y0, tx = fx - (float)x0;
+    uint k = y0 * 5u + x0;
+    return lerp(lerp(LinkCell(b, k), LinkCell(b, k + 1u), tx), lerp(LinkCell(b, k + 5u), LinkCell(b, k + 6u), tx), ty);
+}
 
 V2P VSSolid(uint vid : SV_VertexID, uint inst : SV_InstanceID)
 {
     V2P o = (V2P)0; o.pos = Cull();
-    float4 s0 = Fetch(Solids, inst * 4), s1 = Fetch(Solids, inst * 4 + 1), s2 = Fetch(Solids, inst * 4 + 2), s3 = Fetch(Solids, inst * 4 + 3);
-    const uint rings = 16, segs = 32;
+    float4 s0 = Fetch(Solids, inst * 6), s1 = Fetch(Solids, inst * 6 + 1), s2 = Fetch(Solids, inst * 6 + 2), s3 = Fetch(Solids, inst * 6 + 3), s4 = Fetch(Solids, inst * 6 + 4);
+    const uint rings = 16;
+    uint profile = (uint)s1.w, segs = profile == 3u ? 48u : 32u;
     uint cell = vid / 6u;
+    if (cell >= rings * segs) return o;
     uint2 g = Corner(vid % 6u, cell / segs, cell % segs);
     float3 Z = normalize(s1.xyz), X = normalize(s2.xyz - Z * dot(s2.xyz, Z)), Y = cross(Z, X);
+
+    if (profile == 3u)  // chain link: stadium centreline, round bar; the film of the half this point is on bulges the bar
+    {
+        float t = (float)g.y / (float)segs, b = (float)g.x / (float)rings * TAU;
+        float2 cp, cn; LinkPath(t, cp, cn);
+        float3 ou = X * cn.x + Y * cn.y;                 // outward, in the link's plane
+        float3 n3 = ou * cos(b) + Z * sin(b);
+        float bar = s3.x * s0.w, th = 0.0;
+        float4 hp = 0, h2 = 0, h3 = 0;
+        if (s4.x >= 0.0)
+        {
+            uint grp = (uint)s4.x;
+            hp = Fetch(Tubes, grp * 8 + 6); h2 = Fetch(Tubes, grp * 8 + 2); h3 = Fetch(Tubes, grp * 8 + 3);
+            if (s4.w >= 0.0 && hp.x > 0.0)
+            {
+                float oz = ou.z, mz = Z.z, r = sqrt(oz * oz + mz * mz);
+                float u = r > 1e-3 ? dot(n3, (Z * oz - ou * mz) / r) : 0.0;   // across the bar, in the frame the chart's columns use
+                th = t < 0.5 ? LinkFilm((uint)s4.w, 2.0 * t, u) : LinkFilm((uint)s4.w + 8u, 2.0 - 2.0 * t, u);
+                bar += 0.9 * FilmOffset(th, hp.x, hp.y);
+            }
+        }
+        float3 p = s0.xyz + (X * cp.x + Y * cp.y) * s0.w + n3 * bar;
+        o.n = n3; o.ax = ou; o.ar = Z;
+        o.a = float4(2, s2.w, s3.y, s3.z);
+        o.b = float4(cp, (cp.y < 0.0 ? -Y.z : Y.z), 1);  // centreline point, how far this half leans toward the viewer, and the subtype (1 link)
+        o.c = float4(h3.x, h2.w, s3.w, p.z - s0.z);
+        o.d = float4(s4.y, s4.z, 0, 0);
+        o.e = float4(th, h3.w, 0, s4.x);
+        if (Shadow.w > 0.5) p.xy += Shadow.xy * Shadow.z * (s3.x * s0.w * 1.5 + (p.z - s0.z));
+        o.pos = ToClip(p);
+        return o;
+    }
+
+    if (profile == 5u)  // candle: a cylinder up its axis from the foot (rows 0..13), then the melt on top as a disc (row 14 the rim, 15 inside it, 16 the centre)
+    {
+        float cang = (float)g.y / (float)segs * TAU, v = min((float)g.x, 13.0) / 13.0, rad = g.x <= 14u ? 1.0 : (g.x == 15u ? 0.7 : 0.0);
+        float3 side = X * cos(cang) + Y * sin(cang);
+        float3 p = s0.xyz + Z * (s3.x * s0.w * v) + side * (s0.w * rad);
+        o.n = g.x <= 13u ? side : Z; o.ax = X; o.ar = Z;
+        o.a = float4(2, s2.w, s3.y, s3.z);
+        o.b = float4(v, rad, g.x >= 14u ? 1.0 : 0.0, 3);
+        o.c = float4(0, 0, s3.w, p.z - s0.z);
+        o.d = float4(s4.y, s4.z, 0, 0);
+        o.e = float4(0, 0, 0, s4.x);
+        if (Shadow.w > 0.5) p.xy += Shadow.xy * Shadow.z * (s0.w + (p.z - s0.z));
+        o.pos = ToClip(p);
+        return o;
+    }
+
     float ang = (float)g.y / (float)segs * TAU, u = (float)g.x / (float)rings;
     float3 lp, ln;
-    if ((uint)s1.w == 0u)  // sphere, squashed along its axis by `stretch`
+    if (profile == 0u || profile == 4u)  // sphere (a rope's fist is one, its coils drawn by the pixels), squashed along its axis by `stretch`
     {
         float pol = u * PI;
         ln = float3(sin(pol) * cos(ang), sin(pol) * sin(ang), cos(pol));
         lp = ln * float3(1, 1, s3.x);
         ln = normalize(ln * float3(s3.x, s3.x, 1));
     }
-    else  // torus: major radius 1, minor radius `stretch`; profile 2 is an oval link, a third longer along its tangent
+    else  // torus: major radius 1, minor radius `stretch`; profile 2 is an oval ring, a third longer along its tangent
     {
-        float b = u * TAU, m = s3.x, ov = (uint)s1.w == 2u ? 1.35 : 1.0;
+        float b = u * TAU, m = s3.x, ov = profile == 2u ? 1.35 : 1.0;
         ln = float3(cos(b) * cos(ang), cos(b) * sin(ang), sin(b));
         lp = float3((1 + m * cos(b)) * cos(ang) * ov, (1 + m * cos(b)) * sin(ang), m * sin(b));
         ln = normalize(ln * float3(1.0 / ov, 1, 1));
@@ -468,6 +557,12 @@ V2P VSSolid(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     o.n = normalize(X * ln.x + Y * ln.y + Z * ln.z);
     o.a = float4(2, s2.w, s3.y, s3.z);
     o.c = float4(0, 0, s3.w, p.z - s0.z);
+    o.e = float4(0, 0, 0, s4.x);
+    if (profile == 4u)  // the fist wears its rope's fog and glow; its coil axes are the solid's frame, so the pixels get the object-space normal
+    {
+        float4 h2 = Fetch(Tubes, (uint)s4.x * 8 + 2), h3 = Fetch(Tubes, (uint)s4.x * 8 + 3);
+        o.ax = ln; o.b = float4(0, 0, 0, 2); o.c.x = h3.x; o.c.y = h2.w; o.e.y = h3.w;
+    }
     if (Shadow.w > 0.5) p.xy += Shadow.xy * Shadow.z * (s0.w + (p.z - s0.z));
     o.pos = ToClip(p);
     return o;
@@ -477,8 +572,23 @@ V2P VSSolid(uint vid : SV_VertexID, uint inst : SV_InstanceID)
 
 static const float3 DorsalTint = float3(0.62, 0.78, 0.58), VentralTint = float3(1.16, 1.12, 0.84);
 static const float3 DepthFog = float3(0.105, 0.125, 0.165);
-static const uint   WetCoat = 1;  // material slot of the clear gloss
+static const uint   WetCoat = 1, RustSlot = 9;  // material slots: the clear gloss, rust
 static const float  CoatF0 = 0.26, CoatStudio = 4.0;  // how wet it reads: coat reflectance, mirrored studio brightness (higher = glossier, too high = a veil)
+
+// Wet blood, StrokeBlood's look: soft wrapped light from deep through mid to lit, ruby where thin at the rim, a dim sheen, the surround at grazing angles, and the key's and fill's hard glints
+float3 PaintShade(float3 n)
+{
+    float nz = n.z, diff = pow(saturate((dot(n, Key.xyz) + 0.35) / 1.35), 1.25);
+    float3 deep = float3(0.060, 0.000, 0.008), mid = float3(0.43, 0.018, 0.030), lit = float3(0.80, 0.085, 0.070);
+    float3 body = diff < 0.5 ? lerp(deep, mid, diff * 2.0) : lerp(mid, lit, (diff - 0.5) * 2.0);
+    body += float3(0.34, 0.022, 0.026) * (pow(1.0 - nz, 2.3) * (0.35 + 0.65 * diff));
+    body *= 0.78 + 0.22 * nz;
+    float nhKey = max(0.0, dot(n, normalize(Key.xyz + float3(0, 0, 1)))), nhFill = max(0.0, dot(n, normalize(Fill.xyz + float3(0, 0, 1))));
+    body += KeyCol.rgb * (pow(nhKey, 22.0) * 0.13);
+    body += float3(0.20, 0.10, 0.09) * (0.03 + 0.97 * pow(1.0 - nz, 5.0));
+    body = lerp(body, float3(1.00, 0.93, 0.84), saturate(pow(nhKey, 42.0) * 1.04));
+    return lerp(body, float3(0.80, 0.88, 1.00), saturate(pow(nhFill, 42.0) * 0.30));
+}
 
 float4 PSMain(V2P i) : SV_Target
 {
@@ -493,6 +603,13 @@ float4 PSMain(V2P i) : SV_Target
     Surf s = LoadSurf((uint)i.a.y);
     float ao = 1.0, spread = 0.0, keyVis = 1.0, thin = 0.0, studio = 0.0;
     float3 pattern = float3(1, 1, 1);
+    float3 hornAdd = 0.0, paintCol = 0.0, candleUnder = 0.0, candleAdd = 0.0;
+    float3 candleK = float3(1, 1, 0);                      // a candle's body: shade, streaking, melt
+    bool candle = false;
+    bool paint = false;                                   // a horn's fire-lit underside and rim, added after its keratin is darkened
+    bool horn = false;
+    float rustMask = 0.0, shadeMul = 1.0, shadeAgit = 0.0;  // chain links, rope, fist: rust patches, a brightness factor, the swing's glow
+    bool grouped = kind < 1.5 || i.e.w >= 0.0;           // carries a recolour and may carry a film
 
     if (kind < 0.5)  // ---- skin ----
     {
@@ -577,11 +694,97 @@ float4 PSMain(V2P i) : SV_Target
         spread = (abs(tiltS) + abs(tiltT)) * 0.02;
     }
 
+    else if (kind < 2.5 && i.b.w > 0.5 && i.b.w < 1.5)  // ---- chain link: the bar's rust, the dark where the next link bears, the bright where it is rubbed ----
+    {
+        float3 ou = normalize(i.ax), pn = normalize(i.ar);
+        float cap = Smooth((abs(i.b.x) / LinkHA - 0.55) / 0.45), outer = dot(n, ou), rust = i.d.x;
+        if (rust > 0.10)
+        {
+            float oz = ou.z, mz = pn.z, r = sqrt(oz * oz + mz * mz);
+            float u = r > 1e-3 ? dot(n, (pn * oz - ou * mz) / r) : 0.0;
+            float nx = i.d.y * 1.713 + i.b.x * 3.4, ny = (i.b.y < 0.0 ? -4.1 : 4.1) + i.b.y * 3.4 + i.e.y * 0.0007;
+            float rm = lerp(VNoise(float2(nx - 0.9, ny)), VNoise(float2(nx + 0.9, ny)), u * 0.5 + 0.5) + (rust - 0.5) * 0.95;
+            rustMask = Smooth((rm - 0.56) / 0.24) * (1.0 - 0.85 * cap) * 0.85;
+        }
+        float far = saturate(-i.b.z * 1.6);
+        shadeMul = tone * (1.0 - 0.50 * cap * max(0.0, -outer)) * (1.0 - 0.20 * far) * (1.0 + 0.10 * cap * max(0.0, outer) * (1.0 - rustMask));
+        shadeAgit = 0.55 * i.c.x; studio = 0.35;
+    }
+    else if (kind < 2.5 && i.b.w > 2.5)  // ---- candle: wax lit by the key, the fire's glow below and its own flame; the top a pool of melt ----
+    {
+        float v = i.b.x, glow = wet, hr = i.d.x;
+        wet = 0.0;
+        if (i.b.z < 0.5)
+        {
+            float uc = clamp(dot(n, normalize(i.ax)), -1.0, 1.0), ny = -0.10 - 0.05 * (1.0 - v), ux = uc * 0.96;
+            n = float3(ux, ny, sqrt(max(0.0, 1.0 - ux * ux - ny * ny)));   // a cylinder facing the viewer, seen from a little above
+            float streak = VNoise(float2(uc * 3.1 + i.d.y * 0.37, v * 1.7 + 2.3));   // wax set in runs and thin places
+            float flame = glow * exp(-(1.0 - v) * hr / 5.5);               // the flame lights the top of its own candle most
+            candleK = float3(0.55 + 0.45 * pow(v, 0.7), 0.94 + 0.10 * streak, glow * Smooth((v - 0.70) / 0.30));
+            candleUnder = float3(1.00, 0.30, 0.05) * (0.26 * pow(1.0 - v, 1.6));
+            candleAdd = float3(1.00, 0.50, 0.15) * (flame * 0.50 * (0.55 + 0.45 * sqrt(max(0.0, 1.0 - uc * uc))));
+            candle = true;
+        }
+        else
+        {
+            float3 pool = lerp(float3(0.86, 0.78, 0.60), float3(1.00, 0.72, 0.34), glow * 0.9), rim = Shade(normalize(float3(0, -0.35, 0.937)), s, 1.0, 0.0, 1.0, 0.0, 0.0) * 1.05;
+            float r = i.b.y;
+            paintCol = r < 0.70 ? lerp(pool * (1.0 + 0.25 * glow), pool, r / 0.70) : lerp(pool, rim, (r - 0.70) / 0.32);
+            paint = true;
+        }
+    }
+    else if (kind < 2.5 && i.b.w > 1.5)  // ---- a rope's fist: three coils, the higher one on top where they cross ----
+    {
+        float3 ln = normalize(i.ax);
+        float3 lat = asin(clamp(ln, -1.0, 1.0));
+        float3 coil = 0.5 + 0.5 * cos(4.0 * lat);
+        float h = max(coil.x, max(coil.y, coil.z));
+        shadeMul = tone * (0.42 + 0.72 * h * h); shadeAgit = 0.50 * i.c.x;
+    }
+    else if (kind > 2.5 && kind < 3.5)  // ---- rope: three strands laid round a core; ridges tilt the normal, valleys are shaded by the strands either side ----
+    {
+        float4 rp = Fetch(Tubes, ti * 8 + 7);  // (kind, shape, tilt, groove)
+        float x = 3.0 * i.b.w / TAU, g = RopeHeight(x), gd = RopeSlope(x);
+        float tAround = -rp.z * gd, tAlong = rp.z * (PI / 3.6) * gd;  // 3.6: the lay's length in diameters (StrokeRope.LayLength)
+        n = normalize(n + i.d.x * tAround * i.ar + tAlong * i.ax);
+        int strand = ((int)floor(x) % 3 + 3) % 3;
+        float vg = 1.0 - g;
+        shadeMul = (1.0 - rp.w * vg * vg) * (strand == 0 ? i.b.x : (strand == 1 ? i.b.y : i.b.z));
+        shadeAgit = 0.50 * Fetch(Tubes, ti * 8 + 3).x;
+    }
+    else if (kind > 3.5 && kind < 4.5)  // ---- horn: near-black keratin, growth ridges crowding toward the tip, lit from the fire beneath ----
+    {
+        float f = i.b.x, ridge = 0.5 + 0.5 * sin(i.b.w), fire = 0.55 + 0.45 * Fetch(Tubes, ti * 8 + 3).x;
+        float2 t2 = normalize(i.ax.xy), p2 = float2(-t2.y, t2.x);
+        float w = -0.95 * i.ar.z, nz = sqrt(max(0.0, 1.0 - w * w));
+        n = normalize(float3(p2 * w + t2 * (cos(i.b.w) * 0.46 * tone * nz), nz));  // across the horn, tilted along it by the ridge
+        float below = max(0.0, n.y), rim = pow(1.0 - nz, 3.0);
+        hornAdd = float3(1.00, 0.30, 0.05) * (pow(below, 1.4) * 0.75 * fire + 0.20 * fire * exp(-f * 3.2))
+                + float3(1.00, 0.22, 0.04) * (rim * (0.42 + 0.70 * fire) * (0.50 + 0.50 * (1.0 - f)));
+        shadeMul = 0.55 + 0.65 * ridge;
+        alpha *= wet; wet = 0.0;  // the row's wet slot is how far the horn has risen out of the dark
+        horn = true;
+    }
+    else if (kind > 4.5)  // ---- paint: wet blood, a flattened tube leaning with the paint's unevenness, lit by the key and by the fire below ----
+    {
+        float uc = -i.ar.z, agit = Fetch(Tubes, ti * 8 + 3).x;  // across the ribbon, -1..1
+        float2 t2 = normalize(i.ax.xy), p2 = float2(-t2.y, t2.x);
+        float w = clamp(uc * 0.93 + i.b.w, -0.985, 0.985), nz = sqrt(1.0 - w * w);
+        n = float3(p2 * w, nz);
+        float3 col = PaintShade(n);
+        col *= 1.10 - 0.30 * tone;                                   // thin patches read brighter red, pooled ones nearly black
+        col *= 1.0 - 0.22 * Smooth((abs(uc) - 0.80) / 0.20);          // the edge is a darker bead
+        float below = max(0.0, n.y);
+        col += float3(1.00, 0.30, 0.05) * (below * below * 0.34 * (0.55 + 0.45 * agit));
+        col += float3(1.00, 0.16, 0.03) * (i.b.x * (0.55 + 0.45 * (1.0 - tone)) * (0.45 + 0.55 * (1.0 - nz)));
+        paintCol = col; paint = true; wet = 0.0;
+    }
+
     // the slime film the coat simulation laid down: where it is, how thick, what colour
     float cover = 0.0, soft = Smooth(i.n.z / 0.6), thick01 = 0.0, opacity = 0.0;
     float3 liquid = 0, nf = n;
     float4 ov = 0;
-    if (kind < 1.5)
+    if (grouped)
     {
         ov = Fetch(Tubes, ti * 8 + 4);
         float4 hp = Fetch(Tubes, ti * 8 + 6);
@@ -600,7 +803,13 @@ float4 PSMain(V2P i) : SV_Target
         }
     }
 
-    float3 col = Recolour(Shade(n, s, ao, spread, keyVis, thin, studio), ov, true);
+    float3 base = paint ? paintCol : Shade(n, s, ao, spread, keyVis, thin, studio);
+    if (rustMask > 0.01) base = lerp(base, Shade(n, LoadSurf(RustSlot), ao, spread, keyVis, thin, studio), rustMask);
+    if (candle) { base = base * base * 1.05 * float3(1.00, 0.86, 0.70); base = (base * candleK.x + candleUnder) * candleK.y + candleAdd; base = lerp(base, float3(1.00, 0.70, 0.32), candleK.z * 0.55); }
+    if (horn) base = base * base * 1.35;  // the bake is display-space and lifted; a horn is nearly black
+    if (shadeMul != 1.0) { base *= shadeMul; base += base * (base * shadeAgit); }
+    base += hornAdd;
+    float3 col = Recolour(base, ov, true);
     if (cover > 0.0)  // thin slime glazes the skin (it shows through, tinted); thick slime stands on it, nearly opaque
     {
         Surf sd = s; sd.albedo = liquid; sd.env = 0.0; sd.f0 = 0.0;
@@ -608,7 +817,7 @@ float4 PSMain(V2P i) : SV_Target
         float3 glaze = col * lerp(float3(1, 1, 1), liquid * 1.8 + 0.25, 0.55);
         col = lerp(col, lerp(glaze, bead, thick01 * thick01), cover * soft * lerp(0.55, opacity, thick01));
     }
-    if (kind < 2.5)  // the wet coat: a clear reflective layer added in linear light, brightening highlights and leaving shadows alone
+    if (kind < 2.5 && wet > 0.001)  // the wet coat: a clear reflective layer added in linear light, brightening highlights and leaving shadows alone
     {
         Surf coat = LoadSurf(WetCoat); coat.albedo = 0; coat.scatter = 0; coat.amb = 0; coat.wrap = 0; coat.f0 = CoatF0;
         float3 gloss = ShadeLin(normalize(lerp(n, smoothN, 0.40 + 0.2 * cover)), coat, 1.0, 0.0, 1.0, 0.0, CoatStudio);

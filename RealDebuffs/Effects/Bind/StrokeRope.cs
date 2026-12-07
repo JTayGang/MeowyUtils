@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 
 namespace RealDebuffs.Effects.Framework.Materials;
 
-/// Laid rope: three twisted strands, one ribbon shaded via the shared matcap.
+/// Laid rope: three twisted strands round a core; the GPU draws and lights it from the rows Draw packs (lay phase, strand tones), the coat chart reads the same lay.
 public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurfaceProvider
 {
     public string Name => "stroke.rope";
@@ -18,10 +18,8 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
 
     // buffers
     const int MaxRows = 1200, MaxPathPoints = 512;
-
-    static readonly Matcap Hemp   = new(SurfacePresets.Hemp);
-    static readonly Matcap Manila = new(SurfacePresets.Manila);
-    static readonly Matcap Tarred = new(SurfacePresets.Tarred);
+    const int MaxGpuRows = 500;  // a very long rope gets coarser rows rather than more: the GPU tessellates between them (a tube's length segments top out at 600)
+    const float GpuRowFrac = 0.25f;  // body rows every quarter diameter; the ridges and the lay between them are the shader's
 
     // strand profile (baked): G = height by angle (1 crown, 0 valley), D = its slope
     const int RidgeN = 512;
@@ -40,33 +38,20 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         }
     }
 
-    /// Level of detail: columns over the visible half (even in angle), rows along the length, and how much lay to show.
+    /// Level of detail: row spacing along the length, and how much lay to show.
     sealed class Tier
     {
-        public readonly int Cols;
         public readonly float StepFrac;  // row spacing, in diameters
         public readonly float Detail;  // scales the ridge tilt
-        public readonly float[] Turns3, Sin, Cos;
 
-        public Tier(int cols, float stepFrac, float detail)
-        {
-            Cols = cols; StepFrac = stepFrac; Detail = detail;
-            Turns3 = new float[cols]; Sin = new float[cols]; Cos = new float[cols];
-            for (int c = 0; c < cols; c++)
-            {
-                float theta = (c / (cols - 1f) - 0.5f) * PI;  // -90..+90 degrees
-                Turns3[c] = 3f * theta / Tau;  // pre-multiplied: the lay has three strands
-                Sin[c] = MathF.Sin(theta);
-                Cos[c] = Max(0f, MathF.Cos(theta));
-            }
-        }
+        public Tier(float stepFrac, float detail) { StepFrac = stepFrac; Detail = detail; }
     }
 
-    // Tier by on-screen width (~4 columns per strand): >= 21 px Full, >= 15 Fine, >= 8 Medium, else Coarse.
-    static readonly Tier Full   = new(9, 0.21f, 1.00f);
-    static readonly Tier Fine   = new(7, 0.21f, 1.00f);
-    static readonly Tier Medium = new(5, 0.27f, 0.85f);
-    static readonly Tier Coarse = new(3, 0.42f, 0.55f);
+    // Tier by on-screen width: >= 21 px Full, >= 15 Fine, >= 8 Medium, else Coarse.
+    static readonly Tier Full   = new(0.21f, 1.00f);
+    static readonly Tier Fine   = new(0.21f, 1.00f);
+    static readonly Tier Medium = new(0.27f, 0.85f);
+    static readonly Tier Coarse = new(0.42f, 0.55f);
 
     /// One cross-section of the rope: everything the vertices on it share.
     struct Row
@@ -78,56 +63,90 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         public float CapW;  // 1 on the body; the dome's radius factor on a rounded end
         public float CapAxial;  // 0 on the body; how far the normal leans along the rope on a rounded end
         public float Tone0, Tone1, Tone2;  // brightness of each strand here: mottling x its tone x its fibre grain
-        public float Feather;  // soft edge, in pixels
-        public bool  On;  // any part of this cross-section can be on screen
     }
 
     readonly Row[] _rows = new Row[MaxRows];
     readonly PathRows _path = new(MaxPathPoints);
 
-    /// Per-rope constants, so the vertex loop has one thing to be handed.
+    /// Per-rope constants, so the row loop has one thing to be handed.
     struct Look
     {
-        public Matcap Body;
+        public int Material;
         public float Radius, Shape, Tilt, Groove, Fog, Agit;
         public float Grain, GrainRate;  // fibre grain: amplitude, and how fast it varies down a strand (1/px)
         public float GrainOffset;  // per-rope, so two ropes never share a grain
         public float TonePrimary, ToneSecondary, ToneTertiary;  // each strand is a slightly different batch of fibre
-        public uint  AlphaBits;
         public float Alpha;
-        public bool  Overridden;
-        public float Dye;  // dye saturation under a chromatic override; 0 = the palette's own
     }
 
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx) => DrawCore(dl, in s, in ctx, null, 0f);
 
     public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha) => DrawCore(dl, in s, in ctx, coat, alpha);
 
+    /// Packs the rope for the GPU: its cross-sections with the lay phase and strand tones, the chart's film, and the knot at a struck tip.
     void DrawCore(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat? coat, float coatAlpha)
     {
-        var path = s.Path;
+        var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
-        if (path.Count < 2 || alpha <= 0.004f) return;
+        if (gpu is not { Ready: true } || s.Path.Count < 2 || alpha <= 0.004f) return;
+        if (!Setup(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, out _, out Look look, out Cut cut)) return;
 
-        int n = Prepare(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, ctx.ScreenW, ctx.ScreenH,
-                        ColorOverrideActive, ColorOverrideChroma,
-                        out Tier tier, out Look look, out float visibleLen, out float diameter);
+        var chartCut = cut;  // the chart's rows: the film is sampled where the coat simulation lives
+        float px = ctx.ScreenScale, diameter = cut.Diameter;
+        cut.BodyRows = Math.Max(1, Math.Min(cut.BodyRows, (int)Ceiling((cut.BodyEnd - cut.BodyStart) / Max(Max(diameter * GpuRowFrac, 3f * px), (cut.BodyEnd - cut.BodyStart) / MaxGpuRows))));
+        int n = BuildRows(in cut, in look);
         if (n < 2) return;
+        bool closed = cut.Closed;
 
-        float depth = Saturate(s.Depth);
-        bool closed = s.Closed;
-        float radius = diameter * 0.5f;
-
-        StrandShading.DrawShadow(dl, path, diameter * 3f, depth, alpha, ctx, closed, visibleLen);
-
-        DrawMesh(dl, n, tier, in look, ctx);
-
-        if (coat != null) DrawFilm(dl, n, tier, in look, in ctx, coat, coatAlpha, closed, path.Length);
-
-        if (s.TipFlare > 0.001f && !closed)
+        var spec = new GpuBatch.TubeSpec
         {
-            path.SampleAtArc(visibleLen, out Vector2 tip, out _);
-            DrawKnot(dl, tip, radius * KnotSize, Saturate(s.TipFlare), s.Seed, in look, ctx);
+            Z = gpu.TubeCount * GpuBatch.LayerPx, Alpha = alpha, Diameter = diameter, Fog = look.Fog, Agit = look.Agit, Seed = s.Seed & 0xFFFF, Px = px,
+            Recolour = ColorOverrideParams, Material = look.Material, Kind = GpuBatch.KindRope, Shape = look.Shape, Tilt = look.Tilt, Groove = look.Groove,
+        };
+
+        // the film the coat simulation laid down, if it is thick enough to show anywhere
+        int R = 0; bool film = false; Span<float> thick = stackalloc float[0], arc = stackalloc float[0];
+        if (coat is { Matter: LiquidMatter lm } && coat.N >= 2 && coat.N <= MaxChartRows && coat.V == Sectors)
+        {
+            R = coat.N;
+            thick = stackalloc float[R * Sectors]; arc = stackalloc float[R];
+            if (CoatDraw.FilmThickness(coat, thick) >= 0.25f * lm.Physics.Hold * coat.Px)
+            {
+                film = true;
+                int nb = chartCut.BodyRows + (closed ? 0 : 1);
+                for (int r = 0; r < R; r++) arc[r] = chartCut.Arc(CoatDraw.PickRow(r, R, nb, closed));
+                var ph = lm.Physics; var lk = lm.Look; float cpx = coat.Px;
+                spec.Hold = ph.Hold * cpx; spec.MaxDraw = Min(ph.MaxThick, 2.5f * ph.Hold) * cpx; spec.Dry = ph.WetMin * spec.Hold;  // where the film is thinner than the liquid wets, the fibre shows
+                spec.FilmSlot = gpu.Liquid(new(lk.Thin, lk.Opacity), new(lk.Deep, lk.EdgeOpacity), new(lk.Gloss, lk.Caustic, lk.Env, ph.Absorb));
+                PushColorOverride(coat.Color); spec.FilmRecolour = ColorOverrideParams; PopColorOverride();
+            }
+        }
+
+        int tube = gpu.TubeCount;
+        if (!gpu.BeginTube(in spec)) return;
+        gpu.PlaceOnce(dl);
+
+        Span<float> sectors = stackalloc float[Sectors];
+        int rr = 0;
+        for (int i = 0; i < n; i++)
+        {
+            ref readonly Row r = ref _rows[i];
+            int row = gpu.RowCount;
+            // Psi is minus the lay phase in radians (the shader's body angle is theta + Psi); the strand tones ride in the tone, lump and wx slots
+            gpu.AddRow(r.P, look.Radius * r.Width, r.Arc, r.T, 0f, r.CapW, -r.Psi * Tau, 0f, r.Tone0, r.Tone1, r.Tone2, 0f, 0f, r.CapAxial);
+            if (!film) continue;
+            CoatDraw.RowsAround(arc, ref rr, r.Arc, closed, cut.Total, out int ra, out int rb, out float t);
+            for (int k = 0; k < Sectors; k++) sectors[k] = Lerp(thick[ra * Sectors + k], thick[rb * Sectors + k], t);
+            gpu.SetFilm(row, sectors);
+        }
+        gpu.EndTube(Max(3f * px, 0.18f * diameter), Max(2.5f * px, 0.15f * look.Radius), look.Radius * 1.4f);
+
+        if (s.TipFlare > 0.001f && !closed && gpu.TubeCount > tube)
+        {
+            s.Path.SampleAtArc(cut.VisibleLen, out Vector2 tip, out _);
+            // The three coil axes: any three non-parallel directions look right, so the basis is turned per rope.
+            var q = Quaternion.CreateFromYawPitchRoll(HashRange(s.Seed + 61, 0f, Tau), HashRange(s.Seed + 62, 0f, Tau), HashRange(s.Seed + 63, 0f, Tau));
+            gpu.AddFist(new(tip, spec.Z), look.Radius * KnotSize, Vector3.Transform(Vector3.UnitZ, q), Vector3.Transform(Vector3.UnitX, q), look.Material, look.Alpha * Saturate(s.TipFlare), tube);
         }
     }
 
@@ -139,7 +158,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         public bool Closed, DomeStart, DomeEnd;
         public float Total, VisibleLen, Diameter, Px, Depth, Cap, BodyStart, BodyEnd;
         public float LayRate, WobbleRate, ToneRateA, ToneRateB;  // per pixel of arc
-        public float GrainPeriod, AgitRate, FeatherRate;  // closed ropes only (0 = open): the grain's period, and whole-cycle rates for agitation and the soft edge
+        public float GrainPeriod, AgitRate;  // closed ropes only (0 = open): the grain's period, and a whole-cycle rate for agitation
         public float Psi0, Ph1, Ph2, Ph3, Agit, Time, Twist;
 
         /// Arc of body row i, 0..BodyRows.
@@ -147,7 +166,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
     }
 
     /// This rope's character, detail and cut, for drawing and the chart alike (false = nothing to show).
-    bool Setup(in StrokePrimitive s, float px, float shortSide, float time, float alpha, bool overridden, float dye,
+    bool Setup(in StrokePrimitive s, float px, float shortSide, float time, float alpha,
                        out Tier tier, out Look look, out Cut cut)
     {
         tier = Full; look = default; cut = default;
@@ -173,7 +192,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
 
         // this rope's own character, reseeded from the stroke's seed
         float pick = Hash01(seed + 41);
-        Matcap body = pick < 0.55f ? Hemp : (pick < 0.85f ? Manila : Tarred);
+        int material = pick < 0.55f ? GpuMaterials.Hemp : (pick < 0.85f ? GpuMaterials.Manila : GpuMaterials.Tarred);
         float layLen = diameter * LayLength * HashRange(seed + 43, 0.92f, 1.08f);
         float psi0 = Hash01(seed + 44);
         float ph1 = HashRange(seed + 45, 0f, Tau);
@@ -184,7 +203,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
 
         look = new()
         {
-            Body = body,
+            Material = material,
             Radius = radius,
             Shape = RidgeShape * detail,
             Tilt = RidgeTilt * detail,
@@ -198,9 +217,6 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
             ToneTertiary = HashRange(seed + 50, 1.02f, 1.08f),
             Agit = agit,
             Alpha = alpha,
-            Overridden = overridden,
-            Dye = dye,
-            AlphaBits = DrawHelpers.AlphaBits(alpha),
         };
 
         // the cut: spacing, ends, and the periodic terms of the lay
@@ -234,21 +250,18 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
             ToneRateB = closed ? Max(1f, Round(total / (diameter * 1.7f))) / total : 1f / (diameter * 1.7f),
             GrainPeriod = closed ? total * look.GrainRate : 0f,
             AgitRate = closed ? Tau * Max(1f, Round(total * 2.1f / diameter / Tau)) / total : 0f,
-            FeatherRate = closed ? Tau * Max(1f, Round(total * 0.37f / Tau)) / total : 0f,
             Psi0 = psi0, Ph1 = ph1, Ph2 = ph2, Ph3 = ph3, Agit = agit, Time = time, Twist = s.Twist / Tau,
         };
         return true;
     }
 
     /// Cuts the path into the cross-sections the rope is drawn with (count; 0 = none).
-    int Prepare(in StrokePrimitive s, float px, float shortSide, float time, float alpha, int screenW, int screenH, bool overridden, float dye,
+    int Prepare(in StrokePrimitive s, float px, float shortSide, float time, float alpha,
                         out Tier tier, out Look look, out float visibleLen, out float diameter)
     {
         visibleLen = 0f; diameter = 0f;
-        if (!Setup(in s, px, shortSide, time, alpha, overridden, dye, out tier, out look, out Cut cut)) return 0;
+        if (!Setup(in s, px, shortSide, time, alpha, out tier, out look, out Cut cut)) return 0;
         visibleLen = cut.VisibleLen; diameter = cut.Diameter;
-        _screenW = screenW;
-        _screenH = screenH;
         return BuildRows(in cut, in look);
     }
 
@@ -270,7 +283,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
     public void BuildCoatSurfaces(in StrokePrimitive s, in CoatBuildContext ctx, CoatCharts charts)
     {
         if (s.Path.Count < 2) return;
-        if (!Setup(in s, ctx.Px, ctx.ShortSide, ctx.Time, 1f, false, 0f, out _, out Look look, out Cut cut)) return;
+        if (!Setup(in s, ctx.Px, ctx.ShortSide, ctx.Time, 1f, out _, out Look look, out Cut cut)) return;
 
         bool closed = cut.Closed;
         float total = cut.Total, diameter = cut.Diameter;
@@ -346,158 +359,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         return knee + room * (1f - Exp(-(th - knee) / room));
     }
 
-    /// The film: a second mesh on the cross-sections and columns, thickness interpolated from the chart along and round the lay.
-    void DrawFilm(ImDrawListPtr dl, int rowCount, Tier tier, in Look look, in MaterialContext ctx, Coat coat, float coatAlpha, bool closed, float total)
-    {
-        if (coat.Matter is not LiquidMatter lm) return;
-        int R = coat.N, V = coat.V;
-        if (R < 2 || V != Sectors || R > MaxChartRows) return;
-        float px = coat.Px;
-
-        Span<float> thick = stackalloc float[R * V];
-        float maxTh = CoatDraw.FilmThickness(coat, thick);
-        if (maxTh < 0.25f * lm.Physics.Hold * px) return;
-
-        int nb = _bodyEnd - _bodyFirst - (closed ? 1 : 0);
-        if (nb < 2) return;
-        Span<float> arc = stackalloc float[R];
-        for (int r = 0; r < R; r++) arc[r] = _rows[_bodyFirst + CoatDraw.PickRow(r, R, nb, closed)].Arc;
-
-        int nc = tier.Cols;
-        int chunkRows = MeshDraw.MaxVerts / nc;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-        float a = Min(1f, coatAlpha * ctx.Alpha);
-        Span<float> rowTh = stackalloc float[V];
-        float hold = lm.Physics.Hold * px, maxDraw = Min(lm.Physics.MaxThick, 2.5f * lm.Physics.Hold) * px;
-        float dry = lm.Physics.WetMin * hold;  // where the film is thinner than the liquid wets, the fibre shows
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-
-        PushColorOverride(coat.Color);
-        try
-        {
-            // the film varies slowly: rows about 0.42 diameters apart; the last row always counts
-            int fs = Math.Max(1, (int)Round(0.42f / tier.StepFrac));
-            int m = (rowCount - 1 + fs - 1) / fs + 1;
-            int rr = 0;
-            int j0 = 0;
-            while (j0 < m - 1)
-            {
-                int j1 = Math.Min(j0 + chunkRows - 1, m - 1);
-                bool any = false;
-                for (int j = j0; j <= j1; j++) if (_rows[Math.Min(j * fs, rowCount - 1)].On) { any = true; break; }
-
-                if (any)
-                {
-                    int vb = 0;
-                    for (int j = j0; j <= j1; j++, vb += nc)
-                    {
-                        ref readonly Row row = ref _rows[Math.Min(j * fs, rowCount - 1)];
-                        if (!row.On)
-                        {
-                            for (int c = 0; c < nc; c++) { outP[vb + c] = row.P; outC[vb + c] = 0u; }
-                            continue;
-                        }
-
-                        // the chart rows either side of this cross-section, by arc
-                        CoatDraw.RowsAround(arc, ref rr, row.Arc, closed, total, out int ra, out int rb, out float t);
-                        for (int k = 0; k < V; k++) rowTh[k] = Lerp(thick[ra * V + k], thick[rb * V + k], t);
-
-                        var f = new Frame(in row, in look);
-                        for (int c = 0; c < nc; c++)
-                        {
-                            Column(in f, tier.Turns3[c], tier.Sin[c], tier.Cos[c], out Vector2 pos, out float nx, out float ny, out float nz, out _, out _);
-
-                            float q = (tier.Turns3[c] / 3f - row.Psi) * V;  // this column's body angle, in sectors
-                            q -= Floor(q / V) * V;
-                            int k0 = Math.Min((int)q, V - 1), k1 = k0 + 1 == V ? 0 : k0 + 1;
-                            float th = Lerp(rowTh[k0], rowTh[k1], q - k0);
-
-                            outP[vb + c] = pos + new Vector2(nx, ny) * (FilmOffset(th, hold, maxDraw) * 0.9f);
-                            outC[vb + c] = lm.FilmShade(new(nx, ny, nz), th, px, a, CoatDraw.Soft(tier.Sin[c], 0.6f), dry);
-                        }
-                    }
-                    MeshDraw.Grid(dl, nc - 1, j1 - j0, uv);
-                }
-
-                if (j1 == j0) break;
-                j0 = j1;  // the seam row is shared, so chunks join exactly
-            }
-        }
-        finally { PopColorOverride(); }
-    }
-
-    // the knot
-
     const float KnotSize = 1.75f;  // the fist's radius, in rope radii
-    const int KnotSegs = 28;
-    static readonly float[] KnotRings = { 0f, 0.26f, 0.50f, 0.71f, 0.87f, 1.0f };
-
-    /// Monkey's fist: a sphere of rope in three crossing coils, shaded through the same matcap.
-    static void DrawKnot(ImDrawListPtr dl, Vector2 centre, float radius, float k, int seed,
-                                 in Look look, in MaterialContext ctx)
-    {
-        // The three coil axes: any three non-parallel directions look right, so the basis is turned per rope.
-        var q = Quaternion.CreateFromYawPitchRoll(HashRange(seed + 61, 0f, Tau),
-                                                  HashRange(seed + 62, 0f, Tau),
-                                                  HashRange(seed + 63, 0f, Tau));
-        Vector3 a1 = Vector3.Transform(Vector3.UnitX, q);
-        Vector3 a2 = Vector3.Transform(Vector3.UnitY, q);
-        Vector3 a3 = Vector3.Transform(Vector3.UnitZ, q);
-
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-        float alpha = look.Alpha * k;
-        uint alphaBits = DrawHelpers.AlphaBits(alpha);
-
-        int stride = KnotSegs + 1;
-        int rings = KnotRings.Length;
-        float feather = Max(1f, ctx.ScreenScale * (1f + 2.2f * look.Fog));
-
-        for (int j = 0; j < rings; j++)
-        {
-            float rho = KnotRings[j];
-            for (int i = 0; i <= KnotSegs; i++)
-            {
-                float a = Tau * i / KnotSegs;
-                float ca = Cos(a), sa = Sin(a);
-                int v = j * stride + i;
-                outP[v] = centre + new Vector2(ca, sa) * (rho * radius);
-
-                // A point on the sphere, as seen from the front.
-                Vector3 n = new(rho * ca, rho * sa, Sqrt(Max(0f, 1f - rho * rho)));
-
-                // Coil height: each axis wraps four bands round the ball; where coils cross, the higher one is on top.
-                float h = Max(Coil(n, a1), Max(Coil(n, a2), Coil(n, a3)));
-                Vector3 col = look.Body.Sample(n.X, n.Y) * (0.42f + 0.72f * h * h);
-                if (look.Dye > 0f) col = WithSaturation(col, look.Dye);
-                if (look.Agit > 0.01f) col += col * (col * (0.50f * look.Agit));
-                if (look.Fog > 0f) col = Vector3.Lerp(col, StrandShading.DepthFog, look.Fog);
-
-                outC[v] = VertexColor(col, alpha, alphaBits, look.Overridden);
-            }
-        }
-
-        // Soft edge: one more ring, alpha 0, pushed out by the feather.
-        for (int i = 0; i <= KnotSegs; i++)
-        {
-            int inner = (rings - 1) * stride + i;
-            Vector2 dir = outP[inner] - centre;
-            float len = dir.Length();
-            Vector2 push = len > 1e-3f ? dir / len * feather : Vector2.Zero;
-            outP[rings * stride + i] = outP[inner] + push;
-            outC[rings * stride + i] = outC[inner] & 0x00FFFFFFu;
-        }
-
-        MeshDraw.Grid(dl, KnotSegs, rings, MeshDraw.WhiteUv(ctx.Time));
-    }
-
-    /// One coil's raised band at a point on the sphere: 1 along the crest of a wrap, 0 in the gap between.
-    static float Coil(Vector3 n, Vector3 axis)
-    {
-        float lat = Asin(Math.Clamp(Vector3.Dot(n, axis), -1f, 1f));
-        return 0.5f + 0.5f * Cos(lat * 4f);
-    }
 
     // cross-sections
 
@@ -534,15 +396,10 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         }
 
         // per-row lay and shading inputs
-        float margin = c.Diameter * 1.6f;
         for (int i = 0; i < count; i++)
         {
             ref Row r = ref _rows[i];
             float sArc = r.Arc;
-
-            Vector2 p = r.P;
-            r.On = p.X > -margin && p.Y > -margin && p.X < _screenW + margin && p.Y < _screenH + margin;
-            if (!r.On) continue;  // everything below is only ever read for rows that get drawn
 
             Lay(ref r, in c);
 
@@ -555,25 +412,22 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
             r.Tone1 = tone * look.ToneSecondary * Grain(in look, 1, along, c.GrainPeriod);
             r.Tone2 = tone * look.ToneTertiary  * Grain(in look, 2, along, c.GrainPeriod);
 
-            // The soft edge breathes a little along the rope, which reads as fuzz rather than a hard cut.
-            r.Feather = (1.0f + 2.2f * c.Depth) * c.Px * (1f + 0.45f * Sin((c.Closed ? sArc * c.FeatherRate : sArc * 0.37f) + c.Ph2));
         }
         return count;
     }
 
 #if REALDEBUFFS_PROFILE
     /// Harness: distance from a closed rope's last body row to its first as drawn; all zero when the seam can't be seen.
-    internal bool SeamGap(in StrokePrimitive s, float px, float shortSide, float time, int screenW, int screenH,
-                          out float psi, out float width, out float tone, out float feather, out float pos)
+    internal bool SeamGap(in StrokePrimitive s, float px, float shortSide, float time,
+                          out float psi, out float width, out float tone, out float pos)
     {
-        psi = width = tone = feather = pos = 0f;
-        if (!s.Closed || Prepare(in s, px, shortSide, time, 1f, screenW, screenH, false, 0f, out _, out _, out _, out _) < 2) return false;
+        psi = width = tone = pos = 0f;
+        if (!s.Closed || Prepare(in s, px, shortSide, time, 1f, out _, out _, out _, out _) < 2) return false;
         ref Row a = ref _rows[_bodyFirst]; ref Row b = ref _rows[_bodyEnd - 1];
         float dp = b.Psi - a.Psi;
         psi = Abs(dp - Round(dp));  // whole turns are no gap
         width = Abs(b.Width - a.Width);
         tone = Max(Abs(b.Tone0 - a.Tone0), Max(Abs(b.Tone1 - a.Tone1), Abs(b.Tone2 - a.Tone2)));
-        feather = Abs(b.Feather - a.Feather);
         pos = (b.P - a.P).Length();
         return true;
     }
@@ -604,7 +458,6 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
     }
 
 
-    float _screenW, _screenH;
     int _bodyFirst, _bodyEnd;  // the body's rows among _rows: [first, end); a closed rope's last body row is its first again
 
     void AddRow(StrandPath path, int pn, ref int seg, ref int count, float s, float endSign, float domeT)
@@ -619,37 +472,6 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         count++;
     }
 
-
-    void DrawMesh(ImDrawListPtr dl, int rowCount, Tier tier, in Look look, in MaterialContext ctx)
-    {
-        int nc = tier.Cols;
-        int stride = nc + 2;  // plus the two soft-edge columns
-        int chunkRows = MeshDraw.MaxVerts / stride;  // MeshDraw's buffer holds only so many vertices at once
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-
-        int r0 = 0;
-        while (r0 < rowCount - 1)
-        {
-            int r1 = Math.Min(r0 + chunkRows - 1, rowCount - 1);
-
-            bool any = false;
-            for (int i = r0; i <= r1; i++) if (_rows[i].On) { any = true; break; }
-
-            if (any)
-            {
-                int v = 0;
-                for (int i = r0; i <= r1; i++)
-                {
-                    ShadeRow(in _rows[i], tier, in look, v);
-                    v += stride;
-                }
-                MeshDraw.Grid(dl, stride - 1, r1 - r0, uv);
-            }
-
-            if (r1 == r0) break;
-            r0 = r1;  // the seam row is shared, so chunks join exactly
-        }
-    }
 
     /// What every point of one cross-section shares: the frame its surface is cut in.
     readonly struct Frame
@@ -690,48 +512,6 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         nz = (co - tAround * u) * f.CapW;
         float inv = 1f / Sqrt(nx * nx + ny * ny + nz * nz + 1e-6f);
         nx *= inv; ny *= inv; nz *= inv;
-    }
-
-    static void ShadeRow(in Row row, Tier tier, in Look look, int vb)
-    {
-        Vector2[] outP = MeshDraw.P;
-        uint[] outC = MeshDraw.C;
-
-        int nc = tier.Cols;
-        var f = new Frame(in row, in look);
-        Vector2 perp = f.Perp;
-        Matcap body = look.Body;
-
-        float[] turns3 = tier.Turns3, sinT = tier.Sin, cosT = tier.Cos;
-
-        for (int c = 0; c < nc; c++)
-        {
-            Column(in f, turns3[c], sinT[c], cosT[c], out Vector2 pos, out float nx, out float ny, out _, out float g, out float fl);
-
-            Vector3 col = body.Sample(nx, ny);
-
-            // Valleys between strands are shadowed by the ridges either side of them.
-            float vg = 1f - g;
-
-            // Which strand this is: they come round in threes, and each is its own batch of fibre.
-            int strand = ((int)fl % 3 + 3) % 3;
-            float strandTone = strand == 0 ? row.Tone0 : (strand == 1 ? row.Tone1 : row.Tone2);
-
-            col *= (1f - look.Groove * vg * vg) * strandTone;
-            if (look.Dye > 0f) col = WithSaturation(col, look.Dye);
-
-            if (look.Agit > 0.01f) col += col * (col * (0.50f * look.Agit));
-            if (look.Fog > 0f) col = Vector3.Lerp(col, StrandShading.DepthFog, look.Fog);
-
-            outP[vb + 1 + c] = pos;
-            outC[vb + 1 + c] = VertexColor(col, look.Alpha, look.AlphaBits, look.Overridden);
-        }
-
-        // Soft edge: the neighbouring column's colour at alpha 0, pushed outward by the feather.
-        outP[vb] = outP[vb + 1] - perp * row.Feather;
-        outC[vb] = outC[vb + 1] & 0x00FFFFFFu;
-        outP[vb + nc + 1] = outP[vb + nc] + perp * row.Feather;
-        outC[vb + nc + 1] = outC[vb + nc] & 0x00FFFFFFu;
     }
 
     // what a rope sheds, and what happens when it is hit

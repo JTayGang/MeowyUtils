@@ -481,13 +481,30 @@ float LinkFilm(uint b, float f, float u)  // a half's film grid (6 along from th
 V2P VSSolid(uint vid : SV_VertexID, uint inst : SV_InstanceID)
 {
     V2P o = (V2P)0; o.pos = Cull();
-    float4 s0 = Fetch(Solids, inst * 6), s1 = Fetch(Solids, inst * 6 + 1), s2 = Fetch(Solids, inst * 6 + 2), s3 = Fetch(Solids, inst * 6 + 3), s4 = Fetch(Solids, inst * 6 + 4);
+    float4 s0 = Fetch(Solids, inst * 8), s1 = Fetch(Solids, inst * 8 + 1), s2 = Fetch(Solids, inst * 8 + 2), s3 = Fetch(Solids, inst * 8 + 3), s4 = Fetch(Solids, inst * 8 + 4);
     const uint rings = 16;
     uint profile = (uint)s1.w, segs = profile == 3u ? 48u : 32u;
     uint cell = vid / 6u;
     if (cell >= rings * segs) return o;
     uint2 g = Corner(vid % 6u, cell / segs, cell % segs);
     float3 Z = normalize(s1.xyz), X = normalize(s2.xyz - Z * dot(s2.xyz, Z)), Y = cross(Z, X);
+
+    if (profile == 6u)  // an eye: one quad, ray-cast by the pixels (EyePixel); no shadow of its own, the pool of dark it sits in is part of it
+    {
+        if (Shadow.w > 0.5 || vid >= 6u) return o;
+        uint style = (uint)(s3.x + 0.5);
+        float2 tw = Fetch(Solids, inst * 8 + 7).zw, down = float2(s2.y, s2.x);   // the nerve's direction, and screen-down, in the eye's frame
+        float2 mid = style == 10u ? normalize(tw + 1e-5) * 2.2 : style == 8u ? down : float2(0, 0);
+        float reach = style == 10u ? 4.5 : style == 8u ? 3.1 : 2.7;
+        uint lv = vid % 6u;
+        float2 q = float2((lv == 1u || lv == 4u || lv == 5u) ? 1.0 : -1.0, (lv == 2u || lv == 3u || lv == 5u) ? 1.0 : -1.0), lp = mid + q * reach;
+        o.pos = ToClip(s0.xyz + (float3(s2.x, s2.y, 0.0) * lp.x + float3(-s2.y, s2.x, 0.0) * lp.y) * s0.w);
+        o.n = float3(0, 0, 1);
+        o.a = float4(6, s2.w, 0, 0);
+        o.b = float4(inst, 0, 0, 0);
+        o.d = float4(lp, 0, 0);
+        return o;
+    }
 
     if (profile == 3u)  // chain link: stadium centreline, round bar; the film of the half this point is on bulges the bar
     {
@@ -590,6 +607,459 @@ float3 PaintShade(float3 n)
     return lerp(body, float3(0.80, 0.88, 1.00), saturate(pow(nhFill, 42.0) * 0.30));
 }
 
+// ---- eyes (Hysteria): one quad per eye whose pixels ray-cast it. Frame: x along the opening, y down, z at the viewer; every length is in w, half the opening's width. ----
+// The look of each style mirrors the table that used to live in ParticleEye.LookOf; the palette is HauntColor.Glow's five stops (GpuMaterials.HauntRamp).
+
+static const float3 EyeInk = float3(0.008, 0.010, 0.014), EyeFlesh = float3(0.60, 0.27, 0.27), EyeVein = float3(0.52, 0.16, 0.19),
+                    EyeSkinLit = float3(0.55, 0.45, 0.45), EyeSkinShade = float3(0.10, 0.085, 0.10), EyeLidFlesh = float3(0.36, 0.25, 0.26),
+                    EyeCaruncle = float3(0.74, 0.40, 0.40), EyeHaze = float3(0.40, 0.52, 0.54);
+
+float3 Ramp(float t)
+{
+    t = saturate(t);
+    float3 c0 = Mat[44].rgb, c1 = Mat[45].rgb, c2 = Mat[46].rgb, c3 = Mat[47].rgb, c4 = Mat[48].rgb;
+    if (t < 0.30) return lerp(c0, c1, t / 0.30);
+    if (t < 0.55) return lerp(c1, c2, (t - 0.30) / 0.25);
+    if (t < 0.78) return lerp(c2, c3, (t - 0.55) / 0.23);
+    return lerp(c3, c4, (t - 0.78) / 0.22);
+}
+
+void Over(inout float4 acc, float3 c, float a)  // acc is premultiplied
+{
+    a = saturate(a);
+    acc = float4(c * a + acc.rgb * (1.0 - a), a + acc.a * (1.0 - a));
+}
+
+struct EyeLook { float sclTone, sclScale, flesh, corner, vein, veins, irisR, pupilR, glow; uint pupil; float3 ring, coll, mid, limb; };
+
+EyeLook LookOf(uint style)
+{
+    EyeLook L;
+    L.sclTone = 0.0; L.sclScale = 1.0; L.flesh = 0.0; L.corner = 0.55; L.vein = 0.28; L.veins = 3.0; L.irisR = 0.33; L.pupilR = 0.36; L.glow = 0.17; L.pupil = 0u;
+    L.coll = Ramp(0.60); L.mid = Ramp(0.38); L.limb = Ramp(0.06); L.ring = 0.0;
+    if (style == 1u)      { L.sclScale = 0.22; L.corner = 0.18; L.vein = 0.0; L.irisR = 0.42; L.glow = 0.34; L.pupil = 1u; L.coll = Ramp(0.98); L.mid = Ramp(0.80); L.limb = Ramp(0.30); L.ring = L.coll; }
+    else if (style == 2u) { L.sclTone = 0.12; L.vein = 0.42; L.irisR = 0.27; L.pupilR = 0.14; L.coll = Ramp(0.52); L.mid = Ramp(0.40); L.limb = Ramp(0.22); L.ring = L.coll; }
+    else if (style == 3u) { L.sclTone = -0.04; L.flesh = 0.42; L.vein = 0.58; L.veins = 6.0; L.irisR = 0.30; L.pupilR = 0.46; L.coll = float3(0.86, 0.54, 0.16); L.mid = float3(0.56, 0.24, 0.09); L.limb = float3(0.14, 0.03, 0.02); L.ring = float3(0.92, 0.70, 0.30); }
+    else if (style == 4u) { L.sclScale = 0.10; L.corner = 0.0; L.vein = 0.0; L.irisR = 0.30; L.pupilR = 0.64; L.glow = 0.30; L.coll = Ramp(0.95); L.mid = Ramp(0.75); L.limb = Ramp(0.35); L.ring = L.coll; }
+    else if (style == 5u) { L.vein = 0.22; L.veins = 2.0; L.irisR = 0.40; L.glow = 0.20; L.pupil = 2u; L.coll = float3(0.96, 0.86, 0.36); L.mid = float3(0.66, 0.54, 0.16); L.limb = float3(0.20, 0.14, 0.04); L.ring = float3(0.98, 0.92, 0.50); }
+    else if (style == 6u) { L.sclTone = 0.05; L.vein = 0.20; L.veins = 2.0; L.irisR = 0.38; L.pupilR = 0.16; L.glow = 0.20; L.coll = Ramp(0.85); L.mid = Ramp(0.55); L.limb = Ramp(0.15); }
+    else if (style == 7u) { L.irisR = 0.40; L.pupil = 3u; }
+    else if (style == 8u) { L.sclTone = -0.02; }
+    else if (style == 9u) { L.vein = 0.0; }
+    else if (style == 10u) { L.irisR = 0.40; L.vein = 0.50; L.veins = 9.0; L.glow = 0.20; }
+    if (all(L.ring == 0.0)) L.ring = lerp(L.coll, float3(0.70, 0.52, 0.30), 0.34);  // cold irises have a warm ring round the pupil
+    return L;
+}
+
+void EyeLids(float x, float open, out float yu, out float yl)  // the lids at x (-1..1): the upper bulges more than the lower; both sag when shut
+{
+    float s = max(0.0, 1.0 - x * x), sag = 0.07 * s;
+    yu = lerp(sag, -0.58 * pow(s, 0.85) * (1.0 + 0.10 * x), open);
+    yl = lerp(sag, 0.34 * s, open);
+}
+
+float Band(float d, float hw, float feather) { return 1.0 - smoothstep(hw, hw + max(feather, 1e-4), abs(d)); }  // solid inside hw, fading over `feather`
+float Win8(float2 d) { return max(max(abs(d.x), abs(d.y)), (abs(d.x) + abs(d.y)) * 0.7071); }                  // an eight-sided window's metric
+float GlintA(float m) { return m < 0.62 ? 1.0 : m < 0.86 ? lerp(1.0, 0.55, (m - 0.62) / 0.24) : lerp(0.55, 0.0, saturate((m - 0.86) / 0.26)); }
+float WrapPi(float a) { return a - TAU * floor(a / TAU + 0.5); }
+
+float4 EyePixel(V2P i, float2 dl)
+{
+    uint si = (uint)i.b.x * 8u;
+    float4 s2 = Fetch(Solids, si + 2), s3 = Fetch(Solids, si + 3), s4 = Fetch(Solids, si + 4), s5 = Fetch(Solids, si + 5), s6 = Fetch(Solids, si + 6), s7 = Fetch(Solids, si + 7);
+    uint style = (uint)(s3.x + 0.5), seed = (uint)s4.z;
+    float open = s3.y, haze = s3.z, K = s3.w, inner = s4.y, time = s5.w, sz = max(s7.x, 1.0), cr = s2.x, sr = s2.y;
+    float2 gz = s5.xy, tw = s7.zw;
+    bool orb = style == 10u;
+    float2 p = i.d.xy;
+    float aa = max(max(dl.x, dl.y), 1e-4) * (1.0 + 2.5 * haze), pw = 1.0 / sz;   // one pixel here; one nominal pixel (at the 1080p scale) in w
+    float big = Smooth((sz - 30.0) / 12.0), huge = Smooth((sz - 60.0) / 20.0);
+    bool detailed = sz >= 20.0;
+    float3 L = normalize(s6.xyz);
+    float2 L2 = normalize(L.xy + 1e-5);
+    EyeLook lk = LookOf(style);
+    float4 acc = 0;
+
+    // ---- the darkness it sits in, and the little light it gives off ----
+    {
+        float lit = 0.35 + 0.65 * open;
+        float rp = orb ? length(p) : length(float2(p.x, p.y / 0.78));
+        float r1 = orb ? 0.95 : 0.85, r2 = orb ? 2.0 : 2.1, a0 = orb ? 0.55 : 0.62 * lit, a1 = orb ? 0.40 : 0.46 * lit;
+        Over(acc, EyeInk, (rp < r1 ? lerp(a0, a1, rp / r1) : lerp(a1, 0.0, saturate((rp - r1) / (r2 - r1)))) * K);
+        float glow = orb ? 0.0 : lk.glow * sqrt(open);
+        if (glow > 0.01)
+        {
+            float g1 = 0.75, g2 = lk.glow > 0.3 ? 2.5 : 1.8, rg = length(float2(p.x, p.y / 0.8)), tg = saturate((rg - g1) / (g2 - g1));
+            Over(acc, rg < g1 ? lerp(Ramp(0.55), Ramp(0.42), rg / g1) : lerp(Ramp(0.42), Ramp(0.30), tg), (rg < g1 ? lerp(glow, glow * 0.55, rg / g1) : lerp(glow * 0.55, 0.0, tg)) * K);
+        }
+    }
+
+    float yu, yl;
+    EyeLids(clamp(p.x, -1.0, 1.0), open, yu, yl);
+    float rr = length(p);
+
+    // ---- the nerve an orb hangs from: a fleshy cord trailing toward the middle of the screen, shaded as a tube; the ball is drawn over its root ----
+    if (orb)
+    {
+        float2 t = normalize(tw + 1e-5), ac = float2(-t.y, t.x);
+        float phase = Hash01(seed + 3u) * TAU, along = dot(p, t) - 0.82;
+        float s0 = along / 4.5;
+        if (s0 > -0.05 && s0 < 1.0)
+        {
+            float bd = 1e9, bs = 0.0, lat = 0.0;
+            [unroll] for (int k = -2; k <= 2; k++)
+            {
+                float sk = saturate(s0 + 0.035 * (float)k);
+                float wig = sin(sk * 6.0 - time * 3.0 + phase) * 0.30 * pow(sk, 0.8);
+                float2 q = t * (0.82 + sk * 4.5) + ac * wig;
+                float d = length(p - q);
+                if (d < bd) { bd = d; bs = sk; lat = dot(p - q, ac); }
+            }
+            float half = 0.20 * pow(1.0 - bs, 0.9) + 0.02;
+            float cov = saturate((half - bd) / aa + 0.5);
+            if (cov > 0.0)
+            {
+                float u = clamp(lat / max(half, 1e-4), -1.0, 1.0);
+                float3 n = float3(ac * u, sqrt(max(0.0, 1.0 - u * u)));
+                float3 flesh = lerp(Ramp(0.34), EyeFlesh, 0.5), shadow = lerp(flesh, EyeInk, 0.62), lit = lerp(flesh, Ramp(0.80), 0.38);
+                float sh = saturate(0.30 + 0.85 * dot(n, L));
+                float3 c = lerp(shadow, flesh, saturate(sh * 1.5)); c = lerp(c, lit, saturate(sh - 0.55) * 1.6);
+                float3 hv = normalize(L + float3(0, 0, 1));
+                c += Ramp(0.95) * (0.42 * pow(saturate(dot(n, hv)), 28.0) * (1.0 - bs)) * (detailed ? 1.0 : 0.0);
+                float fade = pow(1.0 - bs, 1.1);
+                Over(acc, lerp(c, EyeHaze, 0.55 * haze), cov * 0.90 * fade * K);
+            }
+        }
+    }
+
+    // ---- the skin round the eye: a mound the lids wrap over, lit from the tunnel's far end; the dark sockets (feral, void) wear none ----
+    if (!orb && detailed && lk.sclScale >= 0.5)
+    {
+        float2 q = float2(p.x / 1.42, (p.y + 0.08) / 0.95);
+        float rho = length(q), op = 0.45 + 0.55 * open;
+        float sa = rho < 0.6 ? lerp(0.55, 0.52, rho / 0.6) : rho < 0.82 ? lerp(0.52, 0.30, (rho - 0.6) / 0.22) : lerp(0.30, 0.0, saturate((rho - 0.82) / 0.18));
+        if (rho < 1.0)
+        {
+            const float Rl = 1.07, r0 = 0.92, Hh = sqrt(Rl * Rl - r0 * r0);
+            float3 ns;
+            if (rr < r0) { float H = sqrt(max(Rl * Rl - rr * rr, 1e-3)); ns = normalize(float3(p / H, 1.0)); }
+            else { float t = saturate((rr - r0) / (1.55 - r0)); float dH = -1.6 * Hh * pow(1.0 - t, 0.6) / (1.55 - r0); ns = normalize(float3(-dH * p / max(rr, 1e-3), 1.0)); }
+            float sl = saturate(0.30 + 0.70 * (0.5 + 0.5 * dot(ns, L))) * (p.y > 0.0 ? lerp(1.0, 0.62, saturate(p.y / 0.9)) : 1.0);
+            float3 sc = lerp(EyeSkinShade, EyeSkinLit, sl);
+            Over(acc, lerp(sc, EyeHaze, 0.55 * haze), sa * op * K);
+        }
+    }
+
+    // ---- the ball ----
+    float mB = orb ? (rr < 1.0 ? 1.0 : saturate(1.0 - (rr - 1.0) / 0.05)) * 0.97 : (open >= 0.06 ? 1.0 : 0.0) * saturate((p.y - yu) / aa + 0.5) * saturate((yl - p.y) / aa + 0.5) * saturate((1.0 - rr) / aa + 0.5);
+    float3 gazeV = normalize(float3(gz, sqrt(max(0.04, 1.0 - dot(gz, gz)))));
+    float shutAmt = 1.0 - Smooth(open / 0.30);
+    if (mB > 0.002)
+    {
+        float f = min(rr, 1.0), nz = sqrt(max(0.0, 1.0 - f * f));
+        float2 dir = rr > 1e-4 ? p / rr : float2(0, 0);
+        float3 P = float3(dir * f, nz);
+        float xax = min(abs(p.x), 1.0);
+        float v = saturate((p.y - yu) / max(yl - yu, 1e-3));
+        float3 c;
+        float calpha = 0.97;
+        if (orb)
+        {
+            float ndl = max(0.0, dot(P, L));
+            float tone = 0.14 + 0.72 * pow(ndl, 0.85) + 0.10 * nz + 0.30 * pow(1.0 - nz, 3.0) * saturate(dot(dir, L2) * 1.4);
+            float flush = Smooth(ndl * 5.0) * (1.0 - Smooth(ndl * 1.6)) * pow(f, 1.5);
+            c = lerp(Ramp(saturate(tone)), EyeFlesh, saturate(0.20 * pow(f, 3.0) + 0.42 * flush));
+        }
+        else
+        {
+            float lit = 0.80 * pow(nz, 0.75) + 0.12 * dot(P.xy, L.xy);
+            float lid = 0.66 * pow(1.0 - v, 2.2) * (0.45 + 0.55 * open), under = 0.20 * v * v * v;
+            float tone = (lit - lid - under + lk.sclTone) * lk.sclScale;
+            float warm = min(lk.flesh + lk.corner * (p.x * inner > 0.0 ? 1.25 : 0.85) * pow(xax, 2.6), 0.95);
+            c = lerp(Ramp(saturate(tone)), EyeFlesh, warm);
+            calpha = (lk.sclScale < 0.5 ? 0.88 : 0.97) * (1.0 - 0.45 * pow(xax, 4.0));
+        }
+
+        // veins crawling over the white
+        float va = 0.0;
+        if (detailed && lk.vein > 0.0)
+        {
+            if (orb)
+            {
+                float reachIn = max(0.30, length(gz) + lk.irisR * 1.12);
+                if (rr < 0.985 && rr > reachIn)
+                {
+                    float u = pow(saturate((0.985 - rr) / (0.985 - reachIn)), 1.0 / 0.9), th = atan2(p.y, p.x), Lang = atan2(L2.y, L2.x);
+                    float half = max(0.12 * aa, (0.62 * pw + 0.008) * (1.0 - 0.75 * u));
+                    [loop] for (uint vi = 0u; vi < 14u; vi++)
+                    {
+                        uint h = seed * 7u + vi * 13u;
+                        float a = TAU * ((float)vi + Hash01(h)) / 14.0, bend = (Hash01(h + 1u) - 0.5) * 1.1, ph = Hash01(h + 2u) * TAU;
+                        float ang = a + bend * u * (1.0 - u) * 2.2 + 0.05 * sin(u * 8.0 + ph);
+                        float d = abs(WrapPi(th - ang)) * rr;
+                        va = max(va, saturate((half - d) / aa + 0.5) * lk.vein * (0.55 + 0.45 * cos(a - Lang)) * (1.0 - 0.6 * u * u));
+                    }
+                }
+            }
+            else
+            {
+                float side = p.x >= 0.0 ? 1.0 : -1.0, ax = abs(p.x);
+                int count = big > 0.02 ? (int)lk.veins : min(2, (int)lk.veins);
+                [loop] for (int vi = 0; vi < count; vi++)
+                {
+                    uint h = seed * 11u + (uint)(side + 1.0) * 7u + (uint)vi * 3u;
+                    float vf = vi < 2 ? 1.0 : big;
+                    float y0 = (Hash01(h) - 0.5) * 0.20 * open;
+                    float x3 = gz.x + side * lk.irisR * (1.10 + 0.34 * Hash01(h + 3u));
+                    float a3 = side > 0.0 ? min(x3, 0.49) : -max(x3, -0.49);
+                    a3 = clamp(a3, 0.0, 0.49);
+                    float y1 = y0 * 1.5 + (Hash01(h + 1u) - 0.5) * 0.14 * open, y2 = y0 * 1.8 + (Hash01(h + 2u) - 0.5) * 0.16 * open, y3 = gz.y + (Hash01(h + 4u) - 0.5) * 0.5 * lk.irisR;
+                    if (ax > 0.93 || ax < a3) continue;
+                    float yv, u;
+                    if (ax > 0.72) { float t = (0.93 - ax) / 0.21; yv = lerp(y0, y1, Smooth(t)); u = t * 0.33; }
+                    else if (ax > 0.53) { float t = (0.72 - ax) / 0.19; yv = lerp(y1, y2, Smooth(t)); u = 0.33 + t * 0.33; }
+                    else { float t = (0.53 - ax) / max(0.53 - a3, 1e-3); yv = lerp(y2, y3, Smooth(t)); u = 0.66 + t * 0.34; }
+                    yv += 0.012 * open * sin(u * 9.4 + Hash01(h + 5u) * TAU);
+                    float half = max(0.12 * aa, (0.50 * pw + 0.006) * (1.0 - 0.72 * u));
+                    va = max(va, saturate((half - abs(p.y - yv)) / aa + 0.5) * lk.vein * open * vf * (1.0 - 0.55 * u * u));
+                }
+            }
+        }
+        c = lerp(c, EyeVein, saturate(va));
+
+        // the iris, on the ball: its distance from the gaze axis is a true angle on the sphere, so it foreshortens as the eye turns
+        float ndG = dot(P, gazeV);
+        float3 Uv = normalize(float3(1, 0, 0) - gazeV * gazeV.x), Vv = cross(gazeV, Uv);
+        float3 off = P - gazeV * ndG;
+        float sr3 = length(off), r = sr3 / lk.irisR;
+        float2 cv = sr3 > 1e-5 ? float2(dot(off, Uv), dot(off, Vv)) / sr3 : float2(1, 0);   // (cos, sin) round the gaze axis
+        float th = atan2(cv.y, cv.x), t2 = time;
+        float pr;
+        if (lk.pupil == 1u) pr = 1.0 / sqrt(cv.x * cv.x / (0.13 * 0.13) + cv.y * cv.y / (0.92 * 0.92));
+        else if (lk.pupil == 2u) pr = 1.0 / pow(pow(abs(cv.x) / 0.86, 4.0) + pow(abs(cv.y) / 0.22, 4.0), 0.25);
+        else if (lk.pupil == 3u) pr = 0.04;
+        else pr = lk.pupilR + 0.05 * sin(t2 * 1.3);
+        float rRuff = pr + 0.05, rRing = max(0.40, rRuff + 0.06), rColl = max(0.56, rRing + 0.06), rBody = max(0.82, rColl + 0.08), rLimb = max(0.96, rBody + 0.05), rEdge = max(1.0, rLimb + 0.03), rOut = rEdge + 0.07;
+        float squeeze = saturate((pr - 0.70) / 0.22);
+        if (ndG > 0.0 && r < rOut)
+        {
+            float under = orb ? saturate(0.5 - p.y / 1.6) : saturate(1.0 - (p.y - yu) / (0.55 * lk.irisR + 0.12));   // how near the top of the eye (the lid, or an orb's own crown) it sits
+            float shadeLid = 1.0 - 0.62 * (lk.sclScale < 0.5 ? 0.35 : 1.0) * under * under;
+            float fx = 2.4 + 2.8 * Smooth((sz - 14.0) / 30.0), rf = saturate(r / 1.07), nx = Hash01(seed * 7u + 1u) * 60.0, ny = Hash01(seed * 7u + 2u) * 60.0;
+            // fibres flow out from the pupil: noise round a circle (so it closes), changing slowly with radius; crypts are the darker pits further out
+            float fibre = 0.76 + 0.36 * VNoise(float2(cv.x * fx + nx, cv.y * fx + rf * 1.7 + ny)) + 0.10 * (Hash01(seed * 131u + (uint)(th * 7.0 + 21.0)) - 0.5);
+            float crypt = Smooth((VNoise(float2(cv.x * 1.7 + nx * 0.3, cv.y * 1.7 + rf * 2.5 + ny * 0.3)) - 0.65) / 0.175);
+            float caustic = saturate(-dot(cv, L2));   // light on the far side of the iris from the light, as a lens throws it
+            float3 nC = normalize(gazeV + (Uv * cv.x + Vv * cv.y) * (min(r, 1.2) * lk.irisR / 0.8));
+            float cornea = 0.78 + 0.22 * saturate(dot(nC, L) + 0.3);
+            float base = shadeLid * fibre * cornea;
+            float3 cRuff = lerp(lk.ring, EyeInk, 0.62) * base, cRing = lk.ring * base * (1.0 + 0.25 * caustic), cColl = lk.coll * base * (1.0 + 0.40 * caustic),
+                   cBody = lk.mid * base * (1.0 - 0.32 * crypt) * (1.0 + 0.30 * caustic), cLimb = lerp(lk.mid, lk.limb, 0.65) * base * (1.0 - 0.20 * crypt), cEdge = lk.limb * base;
+            float3 ic3; float ia = 0.97;
+            if (r <= pr) { ic3 = EyeInk; ia = 0.98; }
+            else if (r <= rRuff) ic3 = lerp(EyeInk, cRuff, (r - pr) / (rRuff - pr));
+            else if (r <= rRing) ic3 = lerp(cRuff, cRing, (r - rRuff) / (rRing - rRuff));
+            else if (r <= rColl) ic3 = lerp(cRing, cColl, (r - rRing) / (rColl - rRing));
+            else if (r <= rBody) ic3 = lerp(cColl, cBody, (r - rColl) / (rBody - rColl));
+            else if (r <= rLimb) ic3 = lerp(cBody, cLimb, (r - rBody) / (rLimb - rBody));
+            else if (r <= rEdge) ic3 = lerp(cLimb, cEdge, (r - rLimb) / (rEdge - rLimb));
+            else { ic3 = cEdge; ia = 0.97 * (1.0 - (r - rEdge) / (rOut - rEdge)); }
+            if (r > pr) ia *= lerp(1.0, 1.0 - squeeze, smoothstep(pr, rRuff, r));
+            // a spiral that winds away from the pupil, or three small pupils circling in one iris
+            if (style == 6u && r > 0.12 && r < 1.0)
+            {
+                float tt = (r - 0.16) / 0.80;
+                [unroll] for (int arm = 0; arm < 2; arm++)
+                {
+                    float d = abs(WrapPi(th - (t2 * 0.9 + (float)arm * PI + saturate(tt) * TAU * 1.1))) * r * lk.irisR;
+                    float hw = max(0.3 * pw, lk.irisR * 0.075 * (1.0 - 0.6 * saturate(tt)));
+                    float cv2 = saturate((hw - d) / aa + 0.5) * 0.78;
+                    ic3 = lerp(ic3, EyeInk, cv2); ia = max(ia, cv2);
+                }
+            }
+            if (style == 7u)
+            {
+                [unroll] for (int k = 0; k < 3; k++)
+                {
+                    float ang = t2 * 0.35 + (float)k * TAU / 3.0;
+                    float d = length(cv * r - float2(cos(ang), sin(ang)) * 0.40) * lk.irisR;
+                    float cv3 = saturate((0.17 * lk.irisR - d) / aa + 0.5) * 0.98;
+                    ic3 = lerp(ic3, EyeInk, cv3); ia = max(ia, cv3);
+                }
+            }
+            // blends into the white at the rim
+            c = lerp(c, ic3, saturate(ia));
+        }
+
+        // the wet glint on the cornea (a window shaped like the lit end of the tunnel) and a faint answer opposite
+        if (detailed && (orb || open >= 0.35))
+        {
+            float flick = 0.94 + 0.06 * sin(time * 2.3), gain = 1.0 - 0.5 * haze;
+            float3 white = Ramp(1.0);
+            if (orb)
+            {
+                float3 h3 = normalize(L + float3(0, 0, 1));
+                [unroll] for (int g = 0; g < 2; g++)
+                {
+                    float2 at = g == 0 ? h3.xy * 0.92 : -h3.xy * 0.62;
+                    float size = g == 0 ? 0.20 : 0.08, ga = (g == 0 ? 1.0 : 0.28) * gain;
+                    float2 d = (p - at) / size; if (g == 0) d.y /= 0.86;
+                    c = lerp(c, white, GlintA(Win8(d)) * ga);
+                }
+            }
+            else if (ndG > 0.0 && r < 1.6)
+            {
+                float2 sp = cv * r;   // the point's place on the iris plane, in iris radii
+                [unroll] for (int g = 0; g < 2; g++)
+                {
+                    float2 hc = g == 0 ? L.xy * 0.30 + float2(0, -0.10) : -L.xy * 0.30 + float2(0, 0.08);
+                    float size = g == 0 ? 0.27 : 0.13, ga = (g == 0 ? 1.0 : 0.30) * gain * flick;
+                    float2 d = (sp - hc) / size; if (g == 0) d.y /= 0.86;
+                    c = lerp(c, white, GlintA(Win8(d)) * ga);
+                }
+            }
+        }
+
+        // the caruncle: the small pink bump in the inner corner, wet
+        if (!orb && detailed && open >= 0.35)
+        {
+            float x = 0.90 * inner, yu2, yl2; EyeLids(x, open, yu2, yl2);
+            float2 cc = float2(x - inner * 0.03, 0.5 * (yu2 + yl2) + 0.01);
+            float rc = max(0.06, 0.9 * pw);
+            float2 d = (p - cc) / float2(rc, rc * 0.80);
+            float dd = length(d);
+            if (dd < 1.55)
+            {
+                float3 nC = normalize(float3(d, sqrt(max(0.05, 1.6 - dd * dd))));
+                float3 cc3 = lerp(EyeCaruncle, EyeFlesh, smoothstep(0.0, 1.55, dd)) * (0.55 + 0.45 * saturate(dot(nC, L) + 0.2));
+                float a = dd < 1.0 ? lerp(0.92, 0.80, dd) : lerp(0.80, 0.0, (dd - 1.0) / 0.55);
+                c = lerp(c, cc3, saturate(a));
+            }
+        }
+
+        // the lid's soft shadow on the eye, and the tear film along the lower lid
+        if (!orb)
+        {
+            float shw = 0.42 * saturate(1.0 - abs(p.y - yu) / max(0.24 * open, 1e-3)) * (open >= 0.06 ? 1.0 : 0.0);
+            c = lerp(c, EyeInk, shw);
+            if (detailed)
+            {
+                float wetLine = Band(yl - 0.018 * open - p.y, 0.011 + 0.35 * pw, 0.5 * pw * (1.0 + 2.5 * haze) + 0.001) * 0.55 * open;
+                c = lerp(c, Ramp(0.95), wetLine);
+            }
+        }
+        Over(acc, lerp(c, EyeHaze, 0.55 * haze), calpha * mB * K);
+    }
+
+    if (!orb)
+    {
+        // ---- the lids' own marks: shadow beneath, margin, lashes ----
+        float soft = pw * (1.0 + 2.5 * haze), lm = 1.0 - smoothstep(0.90, 1.0, abs(p.x));   // the marks run only along the opening
+        if (open >= 0.06 && detailed)
+        {
+            if (big > 0.02)
+            {
+                float a = Band(p.y - (yl + 0.045), 0.025, 0.03 + soft) * 0.32 * big * lm;
+                Over(acc, lerp(EyeInk, EyeHaze, 0.55 * haze), a * K);
+            }
+            if (huge > 0.02)
+            {
+                float a = Band(p.y - (yl + 0.016), 0.016, 0.02 + 0.6 * soft) * 0.38 * huge * lm;
+                Over(acc, lerp(EyeLidFlesh, EyeHaze, 0.55 * haze), a * K);
+            }
+            if (huge > 0.02)  // sparse lower lashes
+            {
+                float span = 0.62; float fi = (p.x + span) / (2.0 * span) * 7.0;
+                [unroll] for (int dk = -1; dk <= 1; dk++)
+                {
+                    int li = (int)floor(fi) + dk;
+                    if (li < 0 || li >= 7) continue;
+                    uint h = seed * 37u + 101u + (uint)li * 13u;
+                    if (Hash01(h) < 0.25) continue;
+                    float lx = -span + 2.0 * span * ((float)li + 0.6 * Hash01(h + 1u)) / 7.0;
+                    float ly0, ly1, lu; EyeLids(lx, open, lu, ly0); EyeLids(lx + 0.03, open, lu, ly1);
+                    float2 tn = normalize(float2(0.03, ly1 - ly0)), outw = float2(-tn.y, tn.x);
+                    float len = (0.040 + 0.040 * Hash01(h + 2u)) * (1.0 - 0.55 * lx * lx);
+                    float fan = lx * 0.30 + (Hash01(h + 3u) - 0.5) * 0.45;
+                    float2 dirv = normalize(outw + tn * fan), root = float2(lx, ly0) - outw * 0.004;
+                    float2 ab = dirv * len, ap2 = p - root;
+                    float tt = saturate(dot(ap2, ab) / max(dot(ab, ab), 1e-6));
+                    float d = length(ap2 - ab * tt);
+                    float hw = max(0.25 * pw, 0.010) * (1.0 - 0.85 * tt);
+                    Over(acc, lerp(EyeInk, EyeHaze, 0.55 * haze), saturate((hw - d) / aa + 0.5) * 0.45 * min(big, huge) * K);
+                }
+            }
+        }
+        if (shutAmt > 0.01)
+        {
+            // shut: light leaking under a single dark lash line
+            float a = saturate(1.0 - abs(p.y - (yu + 0.02)) / 0.16) * 0.30 * shutAmt;
+            Over(acc, lerp(Ramp(0.62), EyeHaze, 0.55 * haze), a * K * (1.0 - smoothstep(0.9, 1.0, abs(p.x))));
+            float s = max(0.0, 1.0 - p.x * p.x);
+            float hw = lerp(0.008, 0.026, s) + 0.8 * pw;
+            Over(acc, lerp(EyeInk, EyeHaze, 0.55 * haze), Band(p.y - yu, hw, 0.7 * pw + 0.01) * 0.90 * shutAmt * K * (abs(p.x) < 1.0 ? 1.0 : 0.0));
+            if (style == 9u)
+            {
+                // sewn: the skin gone red round the seam, short pale threads through it
+                Over(acc, EyeFlesh, saturate(1.0 - abs(p.y - yu) / 0.13) * 0.30 * K * (1.0 - smoothstep(0.9, 1.0, abs(p.x))));
+                uint nst = 5u + (seed & 1u);
+                [loop] for (uint k = 0u; k < nst; k++)
+                {
+                    float x = -0.72 + 1.44 * ((float)k + 0.5 * Hash01(seed + k)) / (float)nst;
+                    float seam = 0.07 * max(0.0, 1.0 - x * x), slant = (Hash01(seed + 40u + k) - 0.5) * 0.10;
+                    float2 a0 = float2(x - slant, seam - 0.17), a1 = float2(x + slant, seam + 0.19), ab = a1 - a0, ap2 = p - a0;
+                    float tt = saturate(dot(ap2, ab) / dot(ab, ab));
+                    float2 dv = ap2 - ab * tt;
+                    float d = length(dv), hw = max(0.5 * pw, 0.016);
+                    float cov = saturate((hw - d) / aa + 0.5);
+                    if (cov > 0.0)
+                    {
+                        float2 nrm = normalize(float2(-ab.y, ab.x));
+                        float u = clamp(dot(dv, nrm) / hw, -1.0, 1.0);
+                        float3 n = float3(nrm * u, sqrt(max(0.0, 1.0 - u * u)));
+                        float3 th = Ramp(0.78) * (0.55 + 0.55 * saturate(dot(n, L)));
+                        Over(acc, lerp(th, EyeHaze, 0.55 * haze), cov * 0.88 * K);
+                    }
+                }
+            }
+        }
+
+        // ---- a black tear running straight down the screen from the lower lid, with a bead at its end ----
+        if (style == 8u && open >= 0.2)
+        {
+            float sd = (seed & 1u) == 0u ? -0.45 : 0.45, ly0, lu; EyeLids(sd, open, lu, ly0);
+            float2 so = float2(sd * cr - ly0 * sr, sd * sr + ly0 * cr);        // the lower lid's point, on screen axes
+            float2 sp = float2(p.x * cr - p.y * sr, p.x * sr + p.y * cr);       // this pixel, on screen axes (screen y down)
+            float len = 0.7 + 0.9 * frac(time * 0.22), tt = (sp.y - so.y) / len;
+            if (tt > -0.05 && tt < 1.12)
+            {
+                float tc = saturate(tt);
+                float xc = so.x + sin(tc * 5.0 + time) * 0.025, half = max(0.5 * pw, 0.085 - 0.045 * tc);
+                float2 bead = float2(so.x + sin(5.0 + time) * 0.025, so.y + len);
+                float br = max(1.1 * pw, 0.075);
+                float dBead = length((sp - bead) / float2(1.0, 1.25)) / br;
+                float cov = max(saturate((half - abs(sp.x - xc)) / aa + 0.5) * step(0.0, tt) * step(tt, 1.0), saturate((1.0 - dBead) * br / aa + 0.5));
+                if (cov > 0.0)
+                {
+                    float u = clamp((sp.x - xc) / half, -1.0, 1.0);
+                    float3 n = float3(u, 0.0, sqrt(max(0.0, 1.0 - u * u)));
+                    float3 Ls = float3(L.x * cr - L.y * sr, L.x * sr + L.y * cr, L.z);   // the light on screen axes
+                    float3 hv = normalize(normalize(Ls) + float3(0, 0, 1));
+                    float gl = pow(saturate(dot(n, hv)), 30.0) * 0.55;
+                    Over(acc, lerp(EyeInk + Ramp(0.95) * gl, EyeHaze, 0.55 * haze), cov * 0.88 * K);
+                }
+            }
+        }
+    }
+
+    // a colour override recolours the lot, as it does everything else on the GPU
+    float4 ov = s4.x >= 0.0 ? Fetch(Tubes, (uint)s4.x * 8u + 4u) : float4(0, 0, 0, 0);
+    float a = saturate(acc.a);
+    clip(a - 0.004);   // nothing here: do not write depth over an eye behind
+    float3 rgb = a > 1e-4 ? Recolour(acc.rgb / a, ov, true) : float3(0, 0, 0);
+    return float4(rgb * a, a);
+}
+
 float4 PSMain(V2P i) : SV_Target
 {
     float alpha = i.c.z;
@@ -597,6 +1067,8 @@ float4 PSMain(V2P i) : SV_Target
         return float4(0, 0, 0, Env.w * 0.36 * alpha * pow(Smooth(i.n.z / 1.0), 1.4));
 
     float2 dsp = fwidth(float2(i.d.w, i.b.w * max(i.d.z, 1.0)));  // skin footprint, taken outside the branches below (gradients need uniform flow)
+    float2 dloc = fwidth(i.d.xy);                                 // an eye's footprint, in w
+    if (i.a.x > 5.5) return EyePixel(i, dloc);
     float3 n = normalize(i.n), smoothN = n;
     float kind = i.a.x, wet = i.a.z, tone = i.a.w;
     uint ti = (uint)i.e.w;

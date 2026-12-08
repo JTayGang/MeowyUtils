@@ -108,7 +108,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         ctx.RSSetState(_raster);
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         ctx.VSSetShaderResources(0, _dataSrv!);                           // t0-t4: rows, tubes, cups, solids, film
-        ctx.PSSetShaderResources(1, new[] { _dataSrv[1]! });              // the pixels read the tube table too (recolour, film)
+        ctx.PSSetShaderResources(1, new[] { _dataSrv[1]!, _dataSrv[2]!, _dataSrv[3]!, _dataSrv[4]! });  // the pixels read the tube and solid tables too (recolour, film, an eye's record)
         ctx.PSSetShader(_ps);
         ctx.PSSetConstantBuffer(1, _materials);
         ctx.PSSetConstantBuffer(2, _liquids);
@@ -128,7 +128,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         ctx.OMSetRenderTargets(_outRtv!, null);  // resolve: average the samples, hand ImGui straight alpha
         ctx.OMSetBlendState(_opaque); ctx.OMSetDepthStencilState(_depthOff);
         ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psResolve);
-        ctx.PSUnsetShaderResources(1, 1);
+        ctx.PSUnsetShaderResources(1, 4);
         ctx.PSSetShaderResources(5, new[] { _msaaSrv! });
         ctx.Draw(3, 0);
 

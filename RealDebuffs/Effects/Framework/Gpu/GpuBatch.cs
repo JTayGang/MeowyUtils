@@ -3,10 +3,11 @@ namespace RealDebuffs.Effects.Framework;
 /// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, and solids (drops, chain links). Layout is shared with Gpu3D.hlsl.
 public sealed class GpuBatch
 {
-    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 2048, MaxFilms = 8, MaxLinkFilm = 256;
+    public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 1536, MaxFilms = 8, MaxLinkFilm = 256;
     public const int FilmSectors = 12, CupFilmCells = 18;  // film values per row; per cup (3 rows x 6 sectors)
     public const int LinkFilmRows = 6, LinkFilmCols = 5, LinkFilmCells = 2 * LinkFilmRows * LinkFilmCols;  // a link's film: per half, rows along it by columns across the bar
-    public const int ProfileSphere = 0, ProfileRing = 1, ProfileOval = 2, ProfileLink = 3, ProfileFist = 4, ProfileCandle = 5;
+    public const int ProfileSphere = 0, ProfileRing = 1, ProfileOval = 2, ProfileLink = 3, ProfileFist = 4, ProfileCandle = 5, ProfileEye = 6;
+    public const int SolidFloats = 8;  // float4 per solid
     public const int KindSkin = 0, KindRope = 1, KindHorn = 2, KindPaint = 3;  // what a tube's rows are the cross-sections of
     public const int CupSegs = 32, CupRings = 23;           // cup tessellation: segments round, rings out from the skirt (small cups use fewer segments)
     public const float DepthRange = 20000f, LayerPx = 600f;  // depth of the pass in px; tube i sits i * LayerPx in front of the first
@@ -19,8 +20,8 @@ public sealed class GpuBatch
     public readonly Vector4[] Tubes = new Vector4[1024];
     // Cup, 6 x float4: (arc px, belt side +-1, radius px, tube index) then 18 film thicknesses in px (3 rows x 6 sectors, padded to 20)
     public readonly Vector4[] Cups = new Vector4[MaxCups * 6];
-    // Solid, 6 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha) (group, rust, index, filmBase; -1 = none) (reserved)
-    public readonly Vector4[] Solids = new Vector4[MaxSolids * 6];
+    // Solid, 8 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha) (group, rust, index, filmBase; -1 = none) then three float4 only some profiles read (an eye: gaze, light, size)
+    public readonly Vector4[] Solids = new Vector4[MaxSolids * SolidFloats];
     // Liquids the films are made of, 3 x float4 each: (thin rgb, opacity) (deep rgb, edge opacity) (gloss, caustic, env, absorb)
     public readonly Vector4[] Liquids = new Vector4[MaxFilms * 3];
 
@@ -140,26 +141,26 @@ public sealed class GpuBatch
     public void AddSolid(Vector3 c, float radius, Vector3 axis, int profile, Vector3 tangent, int material, float stretch, float wet, float tone, float alpha)
     {
         if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * 6;
+        int s = SolidCount++ * SolidFloats;
         Solids[s] = new(c, radius);
         Solids[s + 1] = new(axis, profile);
         Solids[s + 2] = new(tangent, material);
         Solids[s + 3] = new(stretch, wet, tone, alpha);
         Solids[s + 4] = new(-1f, 0f, 0f, -1f);
-        Solids[s + 5] = default;
+        Solids[s + 5] = Solids[s + 6] = Solids[s + 7] = default;
     }
 
     /// A rope's monkey's fist: a sphere of three crossing coils; `along` and `normal` are two of the coil axes (the third follows). `group` is the rope's tube, for its colour and fog.
     public void AddFist(Vector3 c, float radius, Vector3 normal, Vector3 along, int material, float alpha, int group)
     {
         if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * 6;
+        int s = SolidCount++ * SolidFloats;
         Solids[s] = new(c, radius);
         Solids[s + 1] = new(normal, ProfileFist);
         Solids[s + 2] = new(along, material);
         Solids[s + 3] = new(1f, 0f, 1f, alpha);
         Solids[s + 4] = new(group, 0f, 0f, -1f);
-        Solids[s + 5] = default;
+        Solids[s + 5] = Solids[s + 6] = Solids[s + 7] = default;
     }
 
     /// A candle's pillar: a cylinder of `radius` and `heightInRadii` along `axis` from its foot (the axis leans toward the viewer so the melt on top shows), `right` across it.
@@ -167,13 +168,13 @@ public sealed class GpuBatch
     public void AddCandle(Vector3 foot, float radius, Vector3 axis, Vector3 right, float heightInRadii, float screenHeightInRadii, float glow, float alpha, int seed, int group)
     {
         if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * 6;
+        int s = SolidCount++ * SolidFloats;
         Solids[s] = new(foot, radius);
         Solids[s + 1] = new(axis, ProfileCandle);
         Solids[s + 2] = new(right, GpuMaterials.Tallow);
         Solids[s + 3] = new(heightInRadii, glow, 1f, alpha);
         Solids[s + 4] = new(group, screenHeightInRadii, seed & 0xFFFF, -1f);
-        Solids[s + 5] = default;
+        Solids[s + 5] = Solids[s + 6] = Solids[s + 7] = default;
     }
 
     /// A chain link: a stadium ring of outer `length` in the plane of `along` (its long axis) and `normal`'s perpendicular, bar radius `bar` in lengths, in a group (or -1). `film` is
@@ -181,7 +182,7 @@ public sealed class GpuBatch
     public void AddLink(Vector3 c, float length, Vector3 normal, Vector3 along, int material, float bar, float tone, float alpha, float rust, int index, int group, ReadOnlySpan<float> film)
     {
         if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * 6;
+        int s = SolidCount++ * SolidFloats;
         Solids[s] = new(c, length);
         Solids[s + 1] = new(normal, ProfileLink);
         Solids[s + 2] = new(along, material);
@@ -199,14 +200,29 @@ public sealed class GpuBatch
             filmBase = b;
         }
         Solids[s + 4] = new(group, rust, index, filmBase);
-        Solids[s + 5] = default;
+        Solids[s + 5] = Solids[s + 6] = Solids[s + 7] = default;
+    }
+    /// A watching eye as one impostor quad whose pixels ray-cast the ball, cornea, iris, lids and skin (and an orb's nerve); the eye frame is x along the opening, y down, z toward the viewer.
+    /// `w` is half the opening's width in px, `size` the same in screen-scale px, `gaze` where the iris points (in w), `light` the unit direction toward the light and `toward` the nerve's direction, both in the eye frame.
+    public void AddEye(Vector3 c, float w, float roll, int style, float open, float bright, float haze, float forward, Vector2 gaze, Vector3 light, Vector2 toward, bool mirror, int seed, float time, float size, float px, int group)
+    {
+        if (SolidCount >= MaxSolids) return;
+        int s = SolidCount++ * SolidFloats;
+        Solids[s] = new(c, w);
+        Solids[s + 1] = new(0f, 0f, 1f, ProfileEye);
+        Solids[s + 2] = new(Cos(roll), Sin(roll), 0f, GpuMaterials.HauntRamp);
+        Solids[s + 3] = new(style, open, haze, bright);
+        Solids[s + 4] = new(group, mirror ? -1f : 1f, seed & 0xFFFF, -1f);
+        Solids[s + 5] = new(gaze.X, gaze.Y, forward, time);
+        Solids[s + 6] = new(light, 0f);
+        Solids[s + 7] = new(size, px, toward.X, toward.Y);
     }
 }
 
 /// The GPU's material table, built from SurfacePresets so the shader and the matcaps cannot disagree. 4 x float4 per slot.
 public static class GpuMaterials
 {
-    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Manila = 10, Slots = 16;
+    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Manila = 10, HauntRamp = 11, Slots = 16;  // HauntRamp: slots 11 and 12 hold the eye palette's five stops at RampAt
 
     static readonly SurfaceSpec[] Specs =
     {
@@ -214,8 +230,14 @@ public static class GpuMaterials
         SurfacePresets.Hemp, SurfacePresets.Tarred, SurfacePresets.Horn, SurfacePresets.Tallow, SurfacePresets.Rust, SurfacePresets.Manila,
     };
 
+    /// Where on HauntColor.Glow the five stops sit (the shader's Ramp() interpolates between them, so these are the same numbers as there).
+    public static readonly float[] RampAt = { 0f, 0.30f, 0.55f, 0.78f, 1f };
+
+    static Vector4 Rgb(uint c) => new((c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f, 0f);
+
     public static void Fill(Vector4[] table)
     {
+        for (int k = 0; k < RampAt.Length; k++) table[HauntRamp * 4 + k] = Rgb(HauntColor.Glow.SampleBase(RampAt[k]));
         for (int i = 0; i < Specs.Length; i++)
         {
             ref readonly SurfaceSpec s = ref Specs[i];

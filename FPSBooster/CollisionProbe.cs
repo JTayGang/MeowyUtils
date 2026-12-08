@@ -645,15 +645,29 @@ public sealed unsafe class CollisionProbe : IDisposable
 
     /// <summary>Samples the BGCollision scene directly below a world X/Z position and returns its usable up-facing normal.</summary>
     public static bool TrySampleGroundPoint(Vector3 position, float startHeight, float maxDistance, int layerMask, out Vector3 hitPoint, out Vector3 surfaceNormal)
-        => TrySampleGroundPoint(position, startHeight, maxDistance, layerMask, out hitPoint, out surfaceNormal, out _);
+        => TrySampleGroundPoint(position, startHeight, maxDistance, layerMask, out hitPoint, out surfaceNormal, out _, out _, out _, out _, out _);
 
     /// <summary>Samples BGCollision beneath a world X/Z point and also returns the raw native material ID.</summary>
     public static bool TrySampleGroundPoint(Vector3 position, float startHeight, float maxDistance, int layerMask,
         out Vector3 hitPoint, out Vector3 surfaceNormal, out ulong material)
+        => TrySampleGroundPoint(position, startHeight, maxDistance, layerMask,
+            out hitPoint, out surfaceNormal, out material, out _, out _, out _, out _);
+
+    /// <summary>
+    /// Samples BGCollision and returns the collision mesh identity when the hit is a mesh.
+    /// Resource path and layout object ID are diagnostic metadata; callers must not retain native pointers.
+    /// </summary>
+    public static bool TrySampleGroundPoint(Vector3 position, float startHeight, float maxDistance, int layerMask,
+        out Vector3 hitPoint, out Vector3 surfaceNormal, out ulong material,
+        out string resourcePath, out ulong layoutObjectId, out int colliderType, out nint colliderAddress)
     {
         hitPoint = default;
         surfaceNormal = default;
         material = 0;
+        resourcePath = string.Empty;
+        layoutObjectId = 0;
+        colliderType = -1;
+        colliderAddress = 0;
         try
         {
             var framework = Framework.Instance();
@@ -673,6 +687,32 @@ public sealed unsafe class CollisionProbe : IDisposable
 
             hitPoint = hit.Point;
             material = hit.Material;
+            if (hit.Object != null)
+            {
+                // Keep metadata lookup best-effort: a valid ground hit remains usable even if
+                // one of the reverse-engineered collider fields is unavailable in this client build.
+                try
+                {
+                    colliderAddress = (nint)hit.Object;
+                    ColliderType type = hit.Object->GetColliderType();
+                    colliderType = (int)type;
+                    if (type == ColliderType.Mesh)
+                    {
+                        ColliderMesh* mesh = (ColliderMesh*)hit.Object;
+                        layoutObjectId = mesh->LayoutObjectId;
+                        if (mesh->Resource != null)
+                            resourcePath = mesh->Resource->PathString ?? string.Empty;
+                    }
+                }
+                catch
+                {
+                    resourcePath = string.Empty;
+                    layoutObjectId = 0;
+                    colliderType = -1;
+                    colliderAddress = 0;
+                }
+            }
+
             return float.IsFinite(hitPoint.X) && float.IsFinite(hitPoint.Y) && float.IsFinite(hitPoint.Z);
         }
         catch
@@ -680,6 +720,10 @@ public sealed unsafe class CollisionProbe : IDisposable
             hitPoint = default;
             surfaceNormal = default;
             material = 0;
+            resourcePath = string.Empty;
+            layoutObjectId = 0;
+            colliderType = -1;
+            colliderAddress = 0;
             return false;
         }
     }

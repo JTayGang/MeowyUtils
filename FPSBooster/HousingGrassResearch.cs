@@ -1,12 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -15,21 +14,24 @@ using Vortice.Mathematics;
 namespace FPSBooster;
 
 /// <summary>
-/// Experimental world-space housing grass. A procedural crossed-blade mesh is generated in
-/// the vertex shader from SV_InstanceID and rendered into a plugin-owned transparent target.
-/// Plot placement is derived from the active native OutdoorAreaLayoutData instead of manual
-/// player capture / width / rotation controls.
+/// Experimental world-space housing grass. It deliberately does not resolve a plot number,
+/// entrance position, frontage, or plot-layout array. Instead it captures the collision material
+/// beneath the player, flood-fills the contiguous matching ground surface, and fits a bounded
+/// axis-aligned square inside that surface. Ground heights are uploaded to the GPU so the grass
+/// roots follow the sampled terrain.
 /// </summary>
 public sealed unsafe class HousingGrassResearch : IDisposable
 {
     private const float RootHeightOffset = 0.025f;
-    private const float PlotEdgeInset = 4.0f;
-    private const float PlotFootprintScale = 0.82f;
-    // Do not decide which side of the entrance is the yard while the player is still
-    // standing in/just outside the gate trigger. Wait until they are clearly inside.
-    private const float MinimumInteriorDepth = 6.5f;
-    private const int PlotsPerDivision = 30;
-    private const int TotalHousingPlots = PlotsPerDivision * 2;
+    private const float SampleSpacing = 0.75f;
+    private const float DefaultScanRadius = 15.0f;
+    private const float RayStartHeight = 3.0f;
+    private const float RayMaxDistance = 14.0f;
+    private const float MinimumSurfaceNormalY = 0.82f;
+    private const float MaximumAdjacentHeightDelta = 0.55f;
+    private const float MinimumSquareWidth = 4.5f;
+    private const int QueriesPerFrameworkUpdate = 80;
+    private const int CollisionLayerMask = 1;
 
     private readonly IObjectTable _objectTable;
     private readonly IFramework _framework;
@@ -38,62 +40,58 @@ public sealed unsafe class HousingGrassResearch : IDisposable
     private readonly SceneDepthCaptureProbe _sceneDepth;
     private readonly HousingGrassGpuRenderer _renderer;
 
-    private Vector3 _plotCenter;
-    private Vector3 _plotEntrance;
-    private nint _plotTerritory;
-    private sbyte _plotIndex = -1;
-    private byte _plotDivision;
-    private sbyte _apiPlotIndex = -1;
-    private byte _apiHousePlotIndex = byte.MaxValue;
-    private ushort _apiHouseTerritoryId;
-    private sbyte _apiWardIndex = -1;
-    private byte _apiDivision;
-    private int _plotLayoutIndex = -1;
-    private int _layoutSpanLength;
-    private int _divisionSliceStart;
-    private string _layoutSource = "Not resolved";
-    private string _plotIndexMapping = "Not resolved";
-    private nint _lastTerritory;
-    private sbyte _lastPlot = -1;
-    private byte _lastDivision;
-    private float _plotWidth;
-    private float _neighborPitch;
-    private float _plotYawDegrees;
-    private float _entrancePlayerDistance;
-    private float _plotGroundY;
-    private float _playerYAtFit;
-    private Vector3 _groundSampleOrigin;
-    private float _groundSampleMinY;
-    private float _groundSampleMaxY;
-    private int _groundSampleCount;
-    private float _frontageProjection;
-    private Vector2 _frontageAxis;
-    private bool _reverseYardSideForDiagnostics;
-    private float _entranceVfxY;
-    private float _entranceToCenterOffset;
-    private int _axisSupportCount;
-    private int _axisValidAnchorCount;
-    private float _axisNearestAnchorDistance;
-    private string _axisBasis = "Not resolved";
-    private float _yardSideProjection;
-    private float _yardSideConfidence;
-    private string _yardSideBasis = "Not resolved";
-    private Vector2 _inwardDirection;
-    private Vector3 _playerFitPosition;
-    private int _neighborCount;
-    private string _fitBasis = "Not fitted";
-    private string _plotSizeName = "Unknown";
-    private string _lastAnchorFailureLog = string.Empty;
+    private struct GroundSample
+    {
+        public bool Found;
+        public Vector3 Point;
+        public Vector3 Normal;
+        public ulong Material;
+        public string? ResourcePath;
+        public ulong LayoutObjectId;
+        public int ColliderType;
+        public nint ColliderAddress;
+    }
+
+    private GroundSample[] _scanSamples = Array.Empty<GroundSample>();
+    private bool[] _surfaceComponent = Array.Empty<bool>();
+    private float[] _heightField = Array.Empty<float>();
+    private int _scanSide;
+    private int _scanCursor;
+    private int _scanValidSamples;
+    private int _componentSamples;
+    private int _heightFieldSide;
+    private bool _scanRunning;
+    private bool _hasAutoFit;
+    private bool _enabled;
+    private bool _resumeEnabledAfterScan;
+    private bool _showAutoFitBounds = true;
+    private bool _wasOutdoor;
+    private bool _disposed;
+
+    private nint _territoryAddress;
+    private Vector3 _scanOrigin;
+    private Vector3 _fieldCenter;
+    private float _fieldWidth;
+    private float _fieldMinY;
+    private float _fieldMaxY;
+    private ulong _surfaceMaterial;
+    private string _seedResourcePath = string.Empty;
+    private string _seedColliderType = "unknown";
+    private ulong _seedLayoutObjectId;
+    private nint _seedColliderAddress;
+    private string[] _scanMaterialSummary = Array.Empty<string>();
+    private int _componentResourceCount;
+    private int _componentLayoutObjectCount;
+    private int _componentColliderCount;
+    private string[] _componentResourcePaths = Array.Empty<string>();
+    private float _scanRadius = DefaultScanRadius;
+    private float _maximumFieldWidth = 16.0f;
     private float _bladeHeight = 0.30f;
     private float _bladeWidth = 0.024f;
     private float _windStrength = 0.055f;
     private float _windSpeed = 1.2f;
     private int _gridSide = 96;
-    private bool _hasAutoFit;
-    private bool _showAutoFitBounds = true;
-    private bool _enabled;
-    private bool _disposed;
-    private string _status = "Waiting for an outdoor housing plot and its native layout data.";
+    private string _status = "Enter an outdoor housing ward to scan the ground around the player.";
 
     public bool IsActive => _enabled && _hasAutoFit;
 
@@ -115,80 +113,61 @@ public sealed unsafe class HousingGrassResearch : IDisposable
         _disposed = true;
         _framework.Update -= OnFrameworkUpdate;
         _enabled = false;
+        _scanRunning = false;
         _hasAutoFit = false;
         _renderer.Dispose();
     }
 
     public void Draw()
     {
-        ImGui.TextDisabled("Experimental GPU-instanced grass for housing plots.");
-        ImGui.Separator();
-
-        bool inPlot = TryGetOutdoorPlot(out var territory, out var plotIndex, out var division);
-        if (inPlot)
+        bool inOutdoorHousing = TryGetOutdoorHousing(out nint territoryAddress);
+        if (inOutdoorHousing)
         {
-            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), $"Outdoor plot detected · {GetDivisionName(division)} · plot {GetLocalPlotNumber(plotIndex, division)}");
-            if (!_hasAutoFit || _plotTerritory != (nint)territory || _plotIndex != plotIndex || _plotDivision != division)
-                TryAutoFitPlot(territory, plotIndex, division);
+            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), "Outdoor housing ward detected · plot identity not used");
         }
         else
         {
-            _enabled = false;
-            ImGui.TextColored(new Vector4(1f, .65f, .35f, 1f), "Enter a housing plot exterior to calculate its footprint.");
+            ImGui.TextColored(new Vector4(1f, .65f, .35f, 1f), "Enter an outdoor housing ward to use Housing Grass.");
         }
 
-        if (ImGui.TreeNode("Plot detection diagnostics"))
+        ImGui.TextDisabled("Scans the collision surface under you, finds its connected area, and fits a square inside it.");
+        ImGui.Separator();
+
+        float scanRadius = _scanRadius;
+        if (ImGui.SliderFloat("Scan radius", ref scanRadius, 8f, 22f, "%.1f yalms"))
+            _scanRadius = scanRadius;
+        float maxWidth = _maximumFieldWidth;
+        if (ImGui.SliderFloat("Maximum square width", ref maxWidth, 4.5f, 24f, "%.1f yalms"))
+            _maximumFieldWidth = maxWidth;
+        ImGui.TextDisabled($"Ground samples: {_scanSide} × {_scanSide} · spacing {SampleSpacing:0.00} yalms · {_scanSamples.Length:N0} raycasts per scan");
+
+        bool canScan = inOutdoorHousing && !_scanRunning;
+        if (!canScan) ImGui.BeginDisabled();
+        if (ImGui.Button("Scan ground around player"))
+            BeginScan(territoryAddress);
+        if (!canScan) ImGui.EndDisabled();
+        if (_scanRunning)
         {
-            ImGui.TextDisabled($"Territory: 0x{(nint)territory:X} · ward {_apiWardIndex} · division {_apiDivision}");
-            ImGui.TextDisabled($"GetCurrentPlot: {_apiPlotIndex} · HouseId plot: {_apiHousePlotIndex} · territory ID: {_apiHouseTerritoryId}");
-            if (_plotLayoutIndex >= 0)
-            {
-                ImGui.TextDisabled($"Layout: {_layoutSource} · slot {_plotLayoutIndex} · ward slot {_plotIndex}");
-                ImGui.TextDisabled($"Mapping: {_plotIndexMapping} · array length {_layoutSpanLength} · division slice [{_divisionSliceStart},{_divisionSliceStart + PlotsPerDivision})");
-                ImGui.TextDisabled($"Valid anchors: {_axisValidAnchorCount} · nearest: {_axisNearestAnchorDistance:0.0} yalms · axis supports: {_axisSupportCount}");
-                ImGui.TextDisabled($"Axis: {_axisBasis} · vector ({_frontageAxis.X:0.000}, {_frontageAxis.Y:0.000}) · yaw {_plotYawDegrees:0.0}°");
-                ImGui.TextDisabled($"Entrance: ({_plotEntrance.X:0.00}, {_plotEntrance.Y:0.00}, {_plotEntrance.Z:0.00}) · player distance {_entrancePlayerDistance:0.0}");
-                ImGui.TextDisabled($"Center: ({_plotCenter.X:0.00}, {_plotCenter.Y:0.00}, {_plotCenter.Z:0.00}) · offset {_entranceToCenterOffset:0.0} yalms · {_plotWidth:0.0} × {_plotWidth:0.0}");
-                ImGui.TextDisabled($"Yard side: ({_inwardDirection.X:0.000}, {_inwardDirection.Y:0.000}) · projection {_yardSideProjection:0.0} · confidence {_yardSideConfidence:P0} · {_yardSideBasis}");
-                ImGui.TextDisabled($"Ground Y: {_plotGroundY:0.00} · range {_groundSampleMinY:0.00}..{_groundSampleMaxY:0.00} · hits {_groundSampleCount} · probe ({_groundSampleOrigin.X:0.0}, {_groundSampleOrigin.Z:0.0})");
-                ImGui.TextDisabled($"Player at fit: ({_playerFitPosition.X:0.00}, {_playerFitPosition.Y:0.00}, {_playerFitPosition.Z:0.00}) · player Y {_playerYAtFit:0.00} · entrance Y {_entranceVfxY:0.00}");
-                ImGui.TextDisabled($"Fit basis: {_fitBasis} · local anchors {_neighborCount} · frontage projection {_frontageProjection:0.0}");
-            }
-            ImGui.TreePop();
+            float progress = _scanSamples.Length > 0 ? (float)_scanCursor / _scanSamples.Length : 0f;
+            ImGui.TextDisabled($"Scanning collision ground · {_scanCursor:N0}/{_scanSamples.Length:N0} ({progress:P0})");
         }
 
         ImGui.Separator();
-        ImGui.Text("Plot fit");
+        ImGui.Text("Detected surface");
         if (_hasAutoFit)
         {
-            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), $"Fit ready · {GetDivisionName(_plotDivision)} · plot {GetLocalPlotNumber(_plotIndex, _plotDivision)} · {_plotSizeName} · {_plotWidth:0.0} yalms");
-            if (_fitBasis.Contains("fallback", StringComparison.OrdinalIgnoreCase) || _yardSideConfidence < 0.35f)
-                ImGui.TextColored(new Vector4(1f, .72f, .32f, 1f), "Low-confidence orientation. Check the outline before enabling grass.");
-            if (ImGui.Button("Refresh fit"))
-            {
-                bool wasEnabled = _enabled;
-                if (TryGetOutdoorPlot(out var refreshTerritory, out var refreshPlot, out var refreshDivision)
-                    && TryAutoFitPlot(refreshTerritory, refreshPlot, refreshDivision))
-                    _enabled = wasEnabled;
-            }
-            ImGui.SameLine();
-            ImGui.Checkbox("Show footprint", ref _showAutoFitBounds);
-            bool reverseYardSide = _reverseYardSideForDiagnostics;
-            if (ImGui.Checkbox("Reverse yard side (test)", ref reverseYardSide))
-            {
-                _reverseYardSideForDiagnostics = reverseYardSide;
-                _hasAutoFit = false;
-                _enabled = false;
-                _status = reverseYardSide
-                    ? "Using the opposite yard side on the next fit."
-                    : "Using the player-inferred yard side on the next fit.";
-            }
-            ImGui.TextDisabled("The outline is an estimate, not an exact plot boundary.");
+            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), $"Square fit · {_fieldWidth:0.00} × {_fieldWidth:0.00} yalms");
+            ImGui.TextDisabled($"Seed material: 0x{_surfaceMaterial:X} · connected samples: {_componentSamples:N0} · usable hits: {_scanValidSamples:N0}");
+            ImGui.TextDisabled($"Seed collider: {_seedColliderType} · LayoutObjectId: 0x{_seedLayoutObjectId:X}");
+            ImGui.TextWrapped($"Seed resource: {(_seedResourcePath.Length > 0 ? _seedResourcePath : "(no mesh resource path)")}");
+            ImGui.TextDisabled($"Component: {_componentResourceCount} mesh resources · {_componentLayoutObjectCount} layout objects · {_componentColliderCount} colliders");
+            ImGui.TextDisabled($"Center: ({_fieldCenter.X:0.00}, {_fieldCenter.Y:0.00}, {_fieldCenter.Z:0.00}) · ground range {_fieldMinY:0.00}..{_fieldMaxY:0.00}");
+            ImGui.Checkbox("Show fitted square", ref _showAutoFitBounds);
         }
-        else
+        else if (!_scanRunning)
         {
             ImGui.TextColored(new Vector4(1f, .72f, .32f, 1f), _status);
-            ImGui.TextDisabled($"Auto-fit waits until you are at least {MinimumInteriorDepth:0.0} yalms inside the yard.");
+            ImGui.TextDisabled("Stand on the surface you want to cover before scanning. The material under your feet seeds the connected-region search.");
         }
 
         ImGui.Separator();
@@ -204,33 +183,13 @@ public sealed unsafe class HousingGrassResearch : IDisposable
         if (ImGui.SliderFloat("Blade width", ref bladeWidth, 0.006f, 0.08f, "%.3f yalms"))
             _bladeWidth = bladeWidth;
         float windStrength = _windStrength;
-        if (ImGui.SliderFloat("Wind strength", ref windStrength, 0f, 0.30f, "%.3f yalms"))
+        if (ImGui.SliderFloat("Wind strength", ref windStrength, 0f, 0.25f, "%.3f yalms"))
             _windStrength = windStrength;
         float windSpeed = _windSpeed;
-        if (ImGui.SliderFloat("Wind speed", ref windSpeed, 0f, 4f, "%.2f"))
+        if (ImGui.SliderFloat("Wind speed", ref windSpeed, 0f, 4f, "%.2f×"))
             _windSpeed = windSpeed;
 
-        ImGui.Separator();
-        ImGui.Text("Requirements");
-        if (!_fluid.IsCreated)
-        {
-            ImGui.TextColored(new Vector4(1f, .72f, .32f, 1f), "Shared GPU device not initialized.");
-            if (ImGui.Button("Create shared GPU device"))
-                _fluid.Create();
-        }
-        else
-        {
-            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), "GPU device ready.");
-        }
-
-        if (!_sceneDepth.IsCapturing)
-            ImGui.TextColored(new Vector4(1f, .72f, .32f, 1f), "Scene-depth capture is off. Start it in Liquid Lab > Grounded Patch > Scene depth tools.");
-        else
-            ImGui.TextColored(new Vector4(.45f, .85f, .45f, 1f), "Scene-depth capture running.");
-
-        bool canEnable = _hasAutoFit && inPlot && _fluid.IsCreated && _sceneDepth.IsCapturing
-            && (nint)territory == _plotTerritory && plotIndex == _plotIndex && division == _plotDivision;
-        bool canToggle = _enabled || canEnable;
+        bool canToggle = inOutdoorHousing && !_scanRunning && _hasAutoFit;
         bool enabled = _enabled;
         if (!canToggle) ImGui.BeginDisabled();
         if (ImGui.Checkbox("Enable GPU grass", ref enabled))
@@ -239,6 +198,31 @@ public sealed unsafe class HousingGrassResearch : IDisposable
             _status = enabled ? "GPU grass enabled." : "GPU grass disabled.";
         }
         if (!canToggle) ImGui.EndDisabled();
+
+        if (ImGui.TreeNode("Surface scan diagnostics"))
+        {
+            ImGui.TextDisabled($"Territory pointer: 0x{_territoryAddress:X} · scan origin: ({_scanOrigin.X:0.00}, {_scanOrigin.Y:0.00}, {_scanOrigin.Z:0.00})");
+            ImGui.TextDisabled($"Grid: {_scanSide} × {_scanSide} · cursor {_scanCursor}/{_scanSamples.Length} · valid {_scanValidSamples} · component {_componentSamples}");
+            ImGui.TextDisabled($"Material: 0x{_surfaceMaterial:X} · field grid {_heightFieldSide} × {_heightFieldSide} · width {_fieldWidth:0.00}");
+            ImGui.TextDisabled($"Seed collider: {_seedColliderType} · address 0x{_seedColliderAddress:X}");
+            ImGui.TextDisabled($"Seed LayoutObjectId: 0x{_seedLayoutObjectId:X} · component resources/layouts/colliders: {_componentResourceCount}/{_componentLayoutObjectCount}/{_componentColliderCount}");
+            ImGui.TextWrapped($"Seed resource: {(_seedResourcePath.Length > 0 ? _seedResourcePath : "(no mesh resource path)")}");
+            if (_scanMaterialSummary.Length > 0 && ImGui.TreeNode($"Scan material histogram ({_scanMaterialSummary.Length} shown)"))
+            {
+                foreach (string materialLine in _scanMaterialSummary)
+                    ImGui.TextDisabled(materialLine);
+                ImGui.TreePop();
+            }
+            if (_componentResourcePaths.Length > 0 && ImGui.TreeNode($"Component resource paths ({_componentResourcePaths.Length} shown)"))
+            {
+                foreach (string path in _componentResourcePaths)
+                    ImGui.TextWrapped(path);
+                ImGui.TreePop();
+            }
+            ImGui.TextDisabled($"Ground min/max: {_fieldMinY:0.000} / {_fieldMaxY:0.000} · sample spacing {SampleSpacing:0.000}");
+            ImGui.TextWrapped(_status);
+            ImGui.TreePop();
+        }
 
         ImGui.Separator();
         ImGui.Text("Status");
@@ -254,12 +238,11 @@ public sealed unsafe class HousingGrassResearch : IDisposable
 
         try
         {
-            if (!TryGetOutdoorPlot(out var territory, out var plotIndex, out var division)
-                || (nint)territory != _plotTerritory || plotIndex != _plotIndex || division != _plotDivision)
+            if (!TryGetOutdoorHousing(out nint territoryAddress) || territoryAddress != _territoryAddress)
             {
                 _enabled = false;
                 _hasAutoFit = false;
-                _status = "Grass overlay stopped because the active housing plot changed.";
+                _status = "Grass overlay stopped because the active outdoor housing territory changed.";
                 return;
             }
 
@@ -292,8 +275,9 @@ public sealed unsafe class HousingGrassResearch : IDisposable
                 }
 
                 if (_renderer.Render(device, immediate, depthSrv, depthWidth, depthHeight,
-                        controlViewProjection, viewportSize, _plotCenter, _plotWidth, _plotYawDegrees,
-                        RootHeightOffset, _gridSide, _bladeHeight, _bladeWidth, _windStrength, _windSpeed))
+                        controlViewProjection, viewportSize, _fieldCenter, _fieldWidth, 0f,
+                        RootHeightOffset, _gridSide, _bladeHeight, _bladeWidth, _windStrength, _windSpeed,
+                        _heightField, _heightFieldSide))
                 {
                     Vector2 min = viewport.Pos;
                     Vector2 max = viewport.Pos + viewport.Size;
@@ -301,7 +285,7 @@ public sealed unsafe class HousingGrassResearch : IDisposable
                     drawList.AddImage(_renderer.TextureId, min, max, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
                     if (_showAutoFitBounds)
                         DrawAutoFitBounds(drawList, viewport.Pos, viewportSize, controlViewProjection);
-                    _status = "World-space grass rendered using automatic LayoutWorld plot fit, the DSV-bound Control.ViewProjection matrix, and per-pixel reversed-Z occlusion.";
+                    _status = $"Rendered ground-conforming grass · {_fieldWidth:0.0} × {_fieldWidth:0.0} yalms · material 0x{_surfaceMaterial:X} · per-pixel reversed-Z occlusion.";
                 }
                 else
                 {
@@ -316,593 +300,425 @@ public sealed unsafe class HousingGrassResearch : IDisposable
         }
     }
 
-    private bool TryAutoFitPlot(HousingTerritory* territory, sbyte globalPlotIndex, byte division)
+    private void OnFrameworkUpdate(IFramework _)
     {
-        int globalDivisionStart = (division - 1) * PlotsPerDivision;
-        int globalDivisionEnd = globalDivisionStart + PlotsPerDivision;
-        if (territory == null || division is < 1 or > 2
-            || globalPlotIndex < globalDivisionStart || globalPlotIndex >= globalDivisionEnd)
+        if (_disposed) return;
+        try
         {
-            _status = $"Cannot auto-fit: invalid outdoor plot context (division={division}, normalized global slot={globalPlotIndex}, GetCurrentPlot()={_apiPlotIndex}).";
-            return false;
-        }
+            if (!TryGetOutdoorHousing(out nint territoryAddress))
+            {
+                if (_wasOutdoor || _territoryAddress != 0)
+                    ResetForTerritory(0);
+                _wasOutdoor = false;
+                return;
+            }
 
+            if (!_wasOutdoor || _territoryAddress != territoryAddress)
+            {
+                ResetForTerritory(territoryAddress);
+                _wasOutdoor = true;
+                BeginScan(territoryAddress);
+            }
+
+            if (_scanRunning)
+                ProcessScanBatch();
+        }
+        catch (Exception ex)
+        {
+            _scanRunning = false;
+            _enabled = false;
+            _status = "Surface scan failed: " + ex.GetBaseException().Message;
+            _log.Warning(ex, "FPSBooster: housing grass surface scan failed.");
+        }
+    }
+
+    private static bool TryGetOutdoorHousing(out nint territoryAddress)
+    {
+        territoryAddress = 0;
+        HousingManager* manager = HousingManager.Instance();
+        if (manager == null || manager->CurrentTerritory == null
+            || manager->GetCurrentHousingTerritoryType() != HousingTerritoryType.Outdoor)
+            return false;
+
+        // This is only a territory-type gate. No plot, ward, division, or entrance identity is read.
+        territoryAddress = (nint)manager->CurrentTerritory;
+        return true;
+    }
+
+    private void ResetForTerritory(nint territoryAddress)
+    {
+        _enabled = false;
+        _scanRunning = false;
+        _hasAutoFit = false;
+        _scanSamples = Array.Empty<GroundSample>();
+        _surfaceComponent = Array.Empty<bool>();
+        _heightField = Array.Empty<float>();
+        _fieldCenter = default;
+        _fieldWidth = 0f;
+        _fieldMinY = 0f;
+        _fieldMaxY = 0f;
+        _surfaceMaterial = 0;
+        _scanSide = 0;
+        _scanCursor = 0;
+        _scanValidSamples = 0;
+        _componentSamples = 0;
+        _heightFieldSide = 0;
+        _seedResourcePath = string.Empty;
+        _seedColliderType = "unknown";
+        _seedLayoutObjectId = 0;
+        _seedColliderAddress = 0;
+        _scanMaterialSummary = Array.Empty<string>();
+        _componentResourceCount = 0;
+        _componentLayoutObjectCount = 0;
+        _componentColliderCount = 0;
+        _componentResourcePaths = Array.Empty<string>();
+        _territoryAddress = territoryAddress;
+        _status = territoryAddress == 0
+            ? "Not in an outdoor housing ward."
+            : "Outdoor housing ward detected. Preparing a collision surface scan.";
+    }
+
+    private void BeginScan(nint territoryAddress)
+    {
         var player = _objectTable.LocalPlayer;
         if (player == null)
         {
-            _status = "Cannot auto-fit: local player is unavailable.";
-            return false;
+            _status = "Cannot scan: local player is unavailable.";
+            return;
         }
 
-        LayoutWorld* layoutWorld = LayoutWorld.Instance();
-        if (layoutWorld == null)
-        {
-            _status = "Cannot auto-fit: LayoutWorld is not available yet.";
-            return false;
-        }
-
-        // GetCurrentPlot() is a plot identity, not a hint for a spatial nearest-neighbor search.
-        // Resolve that exact ward slot in both native layout candidates. The selected layout must
-        // also contain usable same-division anchor geometry; current-entrance distance alone does
-        // not prove that the rest of its OutdoorAreaData is the correct world-space set.
-        bool activeFound = TryGetMappedLayoutPlotEntrance(layoutWorld->ActiveLayout, division,
-            globalPlotIndex, player.Position, out var activeArea, out int activeLayoutIndex,
-            out int activeDivisionStart, out int activeDivisionEnd, out var activeEntrance,
-            out float activeDistance, out string activeFailure);
-
-        bool globalFound = false;
-        OutdoorAreaLayoutData* globalArea = null;
-        int globalLayoutIndex = -1;
-        int globalLayoutDivisionStart = 0;
-        int globalLayoutDivisionEnd = 0;
-        Vector3 globalEntrance = default;
-        float globalDistance = float.MaxValue;
-        string globalFailure = "not checked";
-        if (layoutWorld->GlobalLayout != layoutWorld->ActiveLayout)
-        {
-            globalFound = TryGetMappedLayoutPlotEntrance(layoutWorld->GlobalLayout, division,
-                globalPlotIndex, player.Position, out globalArea, out globalLayoutIndex,
-                out globalLayoutDivisionStart, out globalLayoutDivisionEnd, out globalEntrance,
-                out globalDistance, out globalFailure);
-        }
-
-        // Select the layout candidate using both the exact plot anchor and its division-wide
-        // geometry. A nearby current-plot anchor alone is not enough: ActiveLayout can contain
-        // a valid current entrance while its other plot records are sparse/unusable. Prefer the
-        // candidate whose same-division entrance set yields a supported frontage axis.
-        bool activeAxisFound = false;
-        Vector2 activeAxis = default;
-        float activePitch = 0f;
-        int activeSupport = 0;
-        int activeNeighborCount = 0;
-        int activeValidAnchorCount = 0;
-        float activeNearestAnchorDistance = float.MaxValue;
-        string activeAxisBasis = "not available";
-        string activeAxisFailure = activeFound ? "not evaluated" : activeFailure;
-        if (activeFound && activeArea != null)
-        {
-            Span<OutdoorPlotLayoutData> activePlots = activeArea->Plots;
-            activeAxisFound = TryInferFrontageAxis(activePlots, activeLayoutIndex,
-                activeDivisionStart, activeDivisionEnd, out activeAxis, out activePitch,
-                out activeSupport, out activeNeighborCount, out activeValidAnchorCount,
-                out activeNearestAnchorDistance, out activeAxisBasis, out activeAxisFailure);
-        }
-
-        bool globalAxisFound = false;
-        Vector2 globalAxis = default;
-        float globalPitch = 0f;
-        int globalSupport = 0;
-        int globalNeighborCount = 0;
-        int globalValidAnchorCount = 0;
-        float globalNearestAnchorDistance = float.MaxValue;
-        string globalAxisBasis = "not available";
-        string globalAxisFailure = globalFound ? "not evaluated" : globalFailure;
-        if (globalFound && globalArea != null)
-        {
-            Span<OutdoorPlotLayoutData> globalPlots = globalArea->Plots;
-            globalAxisFound = TryInferFrontageAxis(globalPlots, globalLayoutIndex,
-                globalLayoutDivisionStart, globalLayoutDivisionEnd, out globalAxis, out globalPitch,
-                out globalSupport, out globalNeighborCount, out globalValidAnchorCount,
-                out globalNearestAnchorDistance, out globalAxisBasis, out globalAxisFailure);
-        }
-
-        bool useActive;
-        if (activeAxisFound && globalAxisFound)
-        {
-            // Prefer stronger collinear support. When support is equal, prefer a more complete
-            // local neighborhood, then the closer exact entrance anchor.
-            useActive = activeSupport > globalSupport
-                || (activeSupport == globalSupport && activeNeighborCount > globalNeighborCount)
-                || (activeSupport == globalSupport && activeNeighborCount == globalNeighborCount
-                    && activeDistance <= globalDistance);
-        }
-        else if (activeAxisFound)
-        {
-            useActive = true;
-        }
-        else if (globalAxisFound)
-        {
-            useActive = false;
-        }
-        else
-        {
-            if (!activeFound && !globalFound)
-            {
-                _status = $"Cannot auto-fit {GetDivisionName(division)} plot {GetLocalPlotNumber(globalPlotIndex, division)}: exact layout record is unavailable. " +
-                    $"Expected global slot {globalPlotIndex} (GetCurrentPlot()={_apiPlotIndex}). ActiveLayout: {activeFailure}; GlobalLayout: {globalFailure}.";
-            }
-            else
-            {
-                _status = $"Exact plot slot resolved, but neither layout has enough same-division entrance geometry to infer frontage. " +
-                    $"ActiveLayout: {activeAxisFailure} (valid anchors={activeValidAnchorCount}, nearest={FormatDistance(activeNearestAnchorDistance)}); " +
-                    $"GlobalLayout: {globalAxisFailure} (valid anchors={globalValidAnchorCount}, nearest={FormatDistance(globalNearestAnchorDistance)}).";
-            }
-            if (!string.Equals(_lastAnchorFailureLog, _status, StringComparison.Ordinal))
-            {
-                _lastAnchorFailureLog = _status;
-                _log.Warning("FPSBooster: housing grass frontage inference failed division={Division} globalPlot={Plot} apiPlot={ApiPlot} ward={Ward} activeFound={ActiveFound} activeAxis={ActiveAxis} activeReason={ActiveReason} activeValid={ActiveValid} activeNearest={ActiveNearest:0.0} globalFound={GlobalFound} globalAxis={GlobalAxis} globalReason={GlobalReason} globalValid={GlobalValid} globalNearest={GlobalNearest:0.0}.",
-                    division, globalPlotIndex, _apiPlotIndex, _apiWardIndex, activeFound, activeAxisFound,
-                    activeAxisFailure, activeValidAnchorCount, activeNearestAnchorDistance,
-                    globalFound, globalAxisFound, globalAxisFailure, globalValidAnchorCount,
-                    globalNearestAnchorDistance);
-            }
-            return false;
-        }
-
-        bool foundLayoutAnchor = useActive ? activeFound : globalFound;
-        OutdoorAreaLayoutData* area = useActive ? activeArea : globalArea;
-        int layoutPlotIndex = useActive ? activeLayoutIndex : globalLayoutIndex;
-        int divisionStart = useActive ? activeDivisionStart : globalLayoutDivisionStart;
-        Vector3 entrance = useActive ? activeEntrance : globalEntrance;
-        float playerDistance = useActive ? activeDistance : globalDistance;
-        Vector2 rowAxis = useActive ? activeAxis : globalAxis;
-        float inferredPlotPitch = useActive ? activePitch : globalPitch;
-        int axisSupport = useActive ? activeSupport : globalSupport;
-        int neighborCount = useActive ? activeNeighborCount : globalNeighborCount;
-        int validAnchorCount = useActive ? activeValidAnchorCount : globalValidAnchorCount;
-        float nearestAnchorDistance = useActive ? activeNearestAnchorDistance : globalNearestAnchorDistance;
-        string axisBasis = useActive ? activeAxisBasis : globalAxisBasis;
-        _layoutSource = useActive ? "ActiveLayout" : "GlobalLayout";
-
-        if (!foundLayoutAnchor || area == null)
-        {
-            _status = $"Cannot auto-fit {GetDivisionName(division)} plot {GetLocalPlotNumber(globalPlotIndex, division)}: exact layout record is unavailable. " +
-                $"Expected global slot {globalPlotIndex} (GetCurrentPlot()={_apiPlotIndex}). ActiveLayout: {activeFailure}; GlobalLayout: {globalFailure}.";
-            return false;
-        }
-
-        Span<OutdoorPlotLayoutData> plots = area->Plots;
-        sbyte resolvedPlotIndex = globalPlotIndex;
-        string sizeName = GetPlotSizeName(territory, resolvedPlotIndex);
-
-        // EntrancePosition is the entrance VFX object location, not a yard normal. Test both
-        // perpendicular directions against the player; only the plot's already-resolved entrance
-        // and same-division entrance-anchor geometry participate in the transform.
-        Vector2 towardPlayer = new(player.Position.X - entrance.X, player.Position.Z - entrance.Z);
-        Vector2 normalA = new(-rowAxis.Y, rowAxis.X);
-        float frontageProjection = Vector2.Dot(towardPlayer, rowAxis);
-        float sideProjection = Vector2.Dot(towardPlayer, normalA);
-        float planarPlayerDistance = towardPlayer.Length();
-        float sideConfidence = planarPlayerDistance > 0.001f
-            ? MathF.Abs(sideProjection) / planarPlayerDistance
-            : 0f;
-
-        float fieldWidth = inferredPlotPitch * PlotFootprintScale - PlotEdgeInset * 2f;
-        if (!float.IsFinite(fieldWidth) || fieldWidth < 4f)
-        {
-            _status = $"Inferred plot pitch ({inferredPlotPitch:0.0}) is too small after the {PlotEdgeInset:0.0}-yalm safety inset.";
-            return false;
-        }
-
-        float halfField = fieldWidth * 0.5f;
-        float lateralMargin = 3.0f;
-        bool playerInsidePositive = sideProjection >= MinimumInteriorDepth
-            && MathF.Abs(frontageProjection) <= halfField + lateralMargin;
-        bool playerInsideNegative = sideProjection <= -MinimumInteriorDepth
-            && MathF.Abs(frontageProjection) <= halfField + lateralMargin;
-        if (playerInsidePositive == playerInsideNegative)
-        {
-            _status = $"Exact plot and frontage axis found, but the player is not clearly inside one candidate yard side. Move at least {MinimumInteriorDepth:0.0} yalms into the yard; fit will retry automatically.";
-            return false;
-        }
-
-        Vector2 inferredYardDirection = playerInsidePositive ? normalA : -normalA;
-        Vector2 yardDirection = _reverseYardSideForDiagnostics ? -inferredYardDirection : inferredYardDirection;
-        float directionConfidence = Math.Clamp(0.65f + sideConfidence * 0.35f, 0.65f, 1f);
-        string yardSideBasis = _reverseYardSideForDiagnostics
-            ? "diagnostic override: opposite of player-inferred side"
-            : "player confirmed inside one candidate yard side";
-
-        float yawRadians = MathF.Atan2(rowAxis.Y, rowAxis.X);
-        float yawDegrees = yawRadians * (180f / MathF.PI);
-        float centerOffset = fieldWidth * 0.5f + PlotEdgeInset;
-        float centerX = entrance.X + yardDirection.X * centerOffset;
-        float centerZ = entrance.Z + yardDirection.Y * centerOffset;
-        Vector3 groundSampleOrigin = new(player.Position.X, player.Position.Y, player.Position.Z);
-        if (!TrySamplePlotGroundY(groundSampleOrigin.X, groundSampleOrigin.Z, rowAxis, yardDirection,
-                groundSampleOrigin.Y, out float plotGroundY, out int groundSamples, out float groundMinY, out float groundMaxY))
-        {
-            _status = "Yard side identified, but BGCollision did not find at least three upward-facing ground samples beneath the player's current plot position.";
-            return false;
-        }
-
-        Vector3 fieldCenter = new(centerX, plotGroundY, centerZ);
-        _plotCenter = fieldCenter;
-        _plotEntrance = entrance;
-        _neighborPitch = inferredPlotPitch;
-        _plotWidth = fieldWidth;
-        _plotYawDegrees = yawDegrees;
-        _entrancePlayerDistance = playerDistance;
-        _plotGroundY = plotGroundY;
-        _playerYAtFit = player.Position.Y;
-        _groundSampleOrigin = groundSampleOrigin;
-        _groundSampleMinY = groundMinY;
-        _groundSampleMaxY = groundMaxY;
-        _groundSampleCount = groundSamples;
-        _frontageProjection = frontageProjection;
-        _frontageAxis = rowAxis;
-        _entranceVfxY = entrance.Y;
-        _entranceToCenterOffset = centerOffset;
-        _axisSupportCount = axisSupport;
-        _axisValidAnchorCount = validAnchorCount;
-        _axisNearestAnchorDistance = nearestAnchorDistance;
-        _axisBasis = axisBasis;
-        _yardSideProjection = sideProjection;
-        _yardSideConfidence = directionConfidence;
-        _yardSideBasis = yardSideBasis;
-        _inwardDirection = yardDirection;
-        _playerFitPosition = player.Position;
-        _neighborCount = neighborCount;
-        _fitBasis = "exact HousingManager plot slot + " + axisBasis + " + " + yardSideBasis;
-        _plotSizeName = sizeName;
-        _plotTerritory = (nint)territory;
-        _plotIndex = resolvedPlotIndex;
-        _plotDivision = division;
-        _plotLayoutIndex = layoutPlotIndex;
-        _layoutSpanLength = plots.Length;
-        _divisionSliceStart = divisionStart;
-        _plotIndexMapping = $"GetCurrentPlot()={_apiPlotIndex} → local index={globalPlotIndex - globalDivisionStart} → global layout slot={globalPlotIndex}; HouseId.Unit.PlotIndex={_apiHousePlotIndex}";
-        _hasAutoFit = true;
+        _resumeEnabledAfterScan = _enabled;
         _enabled = false;
-        int localPlotNumber = GetLocalPlotNumber(resolvedPlotIndex, division);
-        _status = $"Automatically fitted {GetDivisionName(division)} plot {localPlotNumber} from {_layoutSource} (exact array slot {layoutPlotIndex}, global slot {globalPlotIndex}, entrance distance {playerDistance:0.0}, pitch {inferredPlotPitch:0.0}, field {fieldWidth:0.0}, yaw {yawDegrees:0.0}°, axis {axisBasis}); ground Y from {groundSamples} BGCollision sample(s).";
-        _lastAnchorFailureLog = string.Empty;
-        _log.Information("FPSBooster: housing grass auto-fit division={Division} apiPlot={ApiPlot} plotGlobal={Plot} plotNumber={PlotNumber} layoutSource={LayoutSource} layoutSlot={LayoutSlot} entranceDistance={EntranceDistance:0.0} size={Size} neighbors={NeighborCount} axisSupport={AxisSupport} axisBasis={AxisBasis} pitch={Pitch:0.0} center=({X:0.00},{Y:0.00},{Z:0.00}) width={Width:0.0} yaw={Yaw:0.0} direction=({DirX:0.000},{DirZ:0.000}) plotGroundY={GroundY:0.00} groundSamples={GroundSamples} playerY={PlayerY:0.00} basis={Basis}.",
-            division, _apiPlotIndex, globalPlotIndex, localPlotNumber, _layoutSource, layoutPlotIndex, playerDistance,
-            _plotSizeName, _neighborCount, _axisSupportCount, _axisBasis, _neighborPitch, _plotCenter.X, _plotCenter.Y,
-            _plotCenter.Z, _plotWidth, _plotYawDegrees, _inwardDirection.X, _inwardDirection.Y,
-            _plotGroundY, groundSamples, _playerYAtFit, _fitBasis);
+        _hasAutoFit = false;
+        _scanOrigin = player.Position;
+        _territoryAddress = territoryAddress;
+        int halfSamples = Math.Max(1, (int)MathF.Ceiling(_scanRadius / SampleSpacing));
+        _scanSide = halfSamples * 2 + 1;
+        int sampleCount = checked(_scanSide * _scanSide);
+        _scanSamples = new GroundSample[sampleCount];
+        _surfaceComponent = new bool[sampleCount];
+        _heightField = Array.Empty<float>();
+        _heightFieldSide = 0;
+        _fieldCenter = default;
+        _fieldWidth = 0f;
+        _fieldMinY = 0f;
+        _fieldMaxY = 0f;
+        _surfaceMaterial = 0;
+        _seedResourcePath = string.Empty;
+        _seedColliderType = "unknown";
+        _seedLayoutObjectId = 0;
+        _seedColliderAddress = 0;
+        _scanMaterialSummary = Array.Empty<string>();
+        _componentResourceCount = 0;
+        _componentLayoutObjectCount = 0;
+        _componentColliderCount = 0;
+        _componentResourcePaths = Array.Empty<string>();
+        _scanCursor = 0;
+        _scanValidSamples = 0;
+        _componentSamples = 0;
+        _scanRunning = true;
+        _status = $"Scanning {_scanSide} × {_scanSide} ground points around the player; matching the seed collision material.";
+    }
+
+    private void ProcessScanBatch()
+    {
+        if (!_scanRunning || _scanSide < 3 || _scanSamples.Length == 0)
+            return;
+
+        int half = _scanSide / 2;
+        int end = Math.Min(_scanCursor + QueriesPerFrameworkUpdate, _scanSamples.Length);
+        for (; _scanCursor < end; _scanCursor++)
+        {
+            int x = _scanCursor % _scanSide;
+            int z = _scanCursor / _scanSide;
+            Vector3 query = new(
+                _scanOrigin.X + (x - half) * SampleSpacing,
+                _scanOrigin.Y,
+                _scanOrigin.Z + (z - half) * SampleSpacing);
+
+            if (!CollisionProbe.TrySampleGroundPoint(query, RayStartHeight, RayMaxDistance,
+                    CollisionLayerMask, out Vector3 hitPoint, out Vector3 normal, out ulong material,
+                    out string resourcePath, out ulong layoutObjectId, out int colliderType, out nint colliderAddress))
+                continue;
+
+            if (!IsFinite(hitPoint) || !IsFinite(normal) || normal.Y < MinimumSurfaceNormalY)
+                continue;
+
+            _scanSamples[_scanCursor] = new GroundSample
+            {
+                Found = true,
+                Point = hitPoint,
+                Normal = Vector3.Normalize(normal),
+                Material = material,
+                ResourcePath = resourcePath,
+                LayoutObjectId = layoutObjectId,
+                ColliderType = colliderType,
+                ColliderAddress = colliderAddress,
+            };
+            _scanValidSamples++;
+        }
+
+        if (_scanCursor >= _scanSamples.Length)
+            FinishScan();
+    }
+
+    private void FinishScan()
+    {
+        _scanRunning = false;
+        CollectScanMaterialSummary();
+        int half = _scanSide / 2;
+        int seedX = half;
+        int seedZ = half;
+        if (!FindSeedSample(ref seedX, ref seedZ))
+        {
+            _status = $"No usable ground hit near the player's feet ({_scanValidSamples:N0}/{_scanSamples.Length:N0} valid samples). Move onto the surface and scan again.";
+            _enabled = false;
+            return;
+        }
+
+        GroundSample seed = _scanSamples[seedZ * _scanSide + seedX];
+        _surfaceMaterial = seed.Material;
+        _surfaceComponent = new bool[_scanSamples.Length];
+        int[] queue = new int[_scanSamples.Length];
+        int head = 0;
+        int tail = 0;
+        int seedIndex = seedZ * _scanSide + seedX;
+        _surfaceComponent[seedIndex] = true;
+        queue[tail++] = seedIndex;
+
+        while (head < tail)
+        {
+            int index = queue[head++];
+            int x = index % _scanSide;
+            int z = index / _scanSide;
+            TryVisit(x - 1, z, index);
+            TryVisit(x + 1, z, index);
+            TryVisit(x, z - 1, index);
+            TryVisit(x, z + 1, index);
+        }
+
+        _componentSamples = tail;
+        CollectComponentDiagnostics(seed);
+        if (!TryFitLargestSquare(seedX, seedZ, out int left, out int top, out int bestSide))
+        {
+            _hasAutoFit = false;
+            _enabled = false;
+            _status = $"Found {_componentSamples:N0} connected samples with material 0x{_surfaceMaterial:X}, but no square at least {MinimumSquareWidth:0.0} yalms wide fits around the seed. Try a larger open surface or scan from its center.";
+            return;
+        }
+
+        _heightFieldSide = bestSide;
+        _heightField = new float[bestSide * bestSide];
+        float minY = float.MaxValue;
+        float maxY = float.MinValue;
+        double sumY = 0.0;
+        for (int z = 0; z < bestSide; z++)
+        {
+            for (int x = 0; x < bestSide; x++)
+            {
+                GroundSample sample = _scanSamples[(top + z) * _scanSide + left + x];
+                float y = sample.Point.Y;
+                _heightField[z * bestSide + x] = y;
+                minY = MathF.Min(minY, y);
+                maxY = MathF.Max(maxY, y);
+                sumY += y;
+            }
+        }
+
+        float centerGridX = left + (bestSide - 1) * 0.5f;
+        float centerGridZ = top + (bestSide - 1) * 0.5f;
+        float centerX = _scanOrigin.X + (centerGridX - half) * SampleSpacing;
+        float centerZ = _scanOrigin.Z + (centerGridZ - half) * SampleSpacing;
+        float centerY = (float)(sumY / _heightField.Length);
+        _fieldCenter = new Vector3(centerX, centerY, centerZ);
+        _fieldWidth = (bestSide - 1) * SampleSpacing;
+        _fieldMinY = minY;
+        _fieldMaxY = maxY;
+        _hasAutoFit = true;
+        _enabled = _resumeEnabledAfterScan;
+        _resumeEnabledAfterScan = false;
+        _status = $"Fitted {_fieldWidth:0.00}-yalm square inside {_componentSamples:N0} connected samples (material 0x{_surfaceMaterial:X}, {_componentResourceCount} mesh resources); ground height range {minY:0.00}..{maxY:0.00}.";
+        _log.Information("FPSBooster: housing grass surface fit material=0x{Material:X} validSamples={ValidSamples} componentSamples={ComponentSamples} fieldGrid={FieldGrid} width={Width:0.00} center=({X:0.00},{Y:0.00},{Z:0.00}) heightRange={MinY:0.00}..{MaxY:0.00}.",
+            _surfaceMaterial, _scanValidSamples, _componentSamples, _heightFieldSide, _fieldWidth,
+            _fieldCenter.X, _fieldCenter.Y, _fieldCenter.Z, _fieldMinY, _fieldMaxY);
+        return;
+
+        void TryVisit(int x, int z, int fromIndex)
+        {
+            if ((uint)x >= (uint)_scanSide || (uint)z >= (uint)_scanSide)
+                return;
+            int candidateIndex = z * _scanSide + x;
+            if (_surfaceComponent[candidateIndex])
+                return;
+
+            GroundSample candidate = _scanSamples[candidateIndex];
+            if (!candidate.Found || candidate.Material != _surfaceMaterial)
+                return;
+
+            GroundSample from = _scanSamples[fromIndex];
+            if (MathF.Abs(candidate.Point.Y - from.Point.Y) > MathF.Max(MaximumAdjacentHeightDelta, SampleSpacing * 0.72f))
+                return;
+            if (Vector3.Dot(candidate.Normal, from.Normal) < 0.78f)
+                return;
+
+            _surfaceComponent[candidateIndex] = true;
+            queue[tail++] = candidateIndex;
+        }
+    }
+
+    private void CollectScanMaterialSummary()
+    {
+        var counts = new Dictionary<ulong, int>();
+        foreach (GroundSample sample in _scanSamples)
+        {
+            if (!sample.Found)
+                continue;
+            counts.TryGetValue(sample.Material, out int count);
+            counts[sample.Material] = count + 1;
+        }
+
+        var ordered = new List<KeyValuePair<ulong, int>>(counts);
+        ordered.Sort((a, b) => b.Value.CompareTo(a.Value));
+        int take = Math.Min(8, ordered.Count);
+        _scanMaterialSummary = new string[take];
+        for (int i = 0; i < take; i++)
+            _scanMaterialSummary[i] = $"0x{ordered[i].Key:X16} · {ordered[i].Value:N0} hits";
+    }
+
+    private void CollectComponentDiagnostics(in GroundSample seed)
+    {
+        _seedResourcePath = seed.ResourcePath ?? string.Empty;
+        _seedLayoutObjectId = seed.LayoutObjectId;
+        _seedColliderAddress = seed.ColliderAddress;
+        _seedColliderType = seed.ColliderType >= 0
+            ? ((ColliderType)seed.ColliderType).ToString()
+            : "unknown";
+
+        var resourceSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resourcePaths = new List<string>(8);
+        var layoutObjects = new HashSet<ulong>();
+        var colliders = new HashSet<nint>();
+        for (int i = 0; i < _surfaceComponent.Length; i++)
+        {
+            if (!_surfaceComponent[i])
+                continue;
+
+            GroundSample sample = _scanSamples[i];
+            if (!string.IsNullOrWhiteSpace(sample.ResourcePath) && resourceSet.Add(sample.ResourcePath)
+                && resourcePaths.Count < 8)
+                resourcePaths.Add(sample.ResourcePath);
+            if (sample.LayoutObjectId != 0)
+                layoutObjects.Add(sample.LayoutObjectId);
+            if (sample.ColliderAddress != 0)
+                colliders.Add(sample.ColliderAddress);
+        }
+
+        _componentResourceCount = resourceSet.Count;
+        _componentLayoutObjectCount = layoutObjects.Count;
+        _componentColliderCount = colliders.Count;
+        _componentResourcePaths = resourcePaths.ToArray();
+    }
+
+    private bool FindSeedSample(ref int seedX, ref int seedZ)
+    {
+        int directIndex = seedZ * _scanSide + seedX;
+        if (_scanSamples[directIndex].Found)
+            return true;
+
+        int bestX = -1;
+        int bestZ = -1;
+        float bestDistanceSquared = float.MaxValue;
+        for (int z = Math.Max(0, seedZ - 2); z <= Math.Min(_scanSide - 1, seedZ + 2); z++)
+        {
+            for (int x = Math.Max(0, seedX - 2); x <= Math.Min(_scanSide - 1, seedX + 2); x++)
+            {
+                if (!_scanSamples[z * _scanSide + x].Found)
+                    continue;
+                float dx = x - seedX;
+                float dz = z - seedZ;
+                float distanceSquared = dx * dx + dz * dz;
+                if (distanceSquared >= bestDistanceSquared)
+                    continue;
+                bestDistanceSquared = distanceSquared;
+                bestX = x;
+                bestZ = z;
+            }
+        }
+
+        if (bestX < 0)
+            return false;
+        seedX = bestX;
+        seedZ = bestZ;
         return true;
     }
 
-    private static bool TryInferFrontageAxis(Span<OutdoorPlotLayoutData> plots, int selectedArrayIndex,
-        int divisionStart, int divisionEnd, out Vector2 axis, out float pitch,
-        out int supportCount, out int neighborCount, out int validAnchorCount,
-        out float nearestAnchorDistance, out string basis, out string failure)
+    private bool TryFitLargestSquare(int seedX, int seedZ, out int bestLeft, out int bestTop, out int bestSide)
     {
-        axis = default;
-        pitch = 0f;
-        supportCount = 0;
-        neighborCount = 0;
-        validAnchorCount = 0;
-        nearestAnchorDistance = float.MaxValue;
-        basis = "not resolved";
-        failure = "not resolved";
+        bestLeft = 0;
+        bestTop = 0;
+        bestSide = 0;
+        int maxNodeSide = Math.Max(2, (int)MathF.Floor(_maximumFieldWidth / SampleSpacing) + 1);
+        int minimumNodeSide = Math.Max(2, (int)MathF.Ceiling(MinimumSquareWidth / SampleSpacing) + 1);
+        int[] previous = new int[_scanSide];
+        int[] current = new int[_scanSide];
+        float bestCenterDistanceSquared = float.MaxValue;
 
-        if (selectedArrayIndex < divisionStart || selectedArrayIndex >= divisionEnd
-            || selectedArrayIndex >= plots.Length)
+        for (int z = 0; z < _scanSide; z++)
         {
-            failure = $"selected array index {selectedArrayIndex} is outside division slice [{divisionStart},{divisionEnd}) (array length={plots.Length})";
-            return false;
-        }
-
-        Vector3 selected = plots[selectedArrayIndex].EntrancePosition;
-        if (!IsFinite(selected)
-            || (MathF.Abs(selected.X) < 0.001f && MathF.Abs(selected.Z) < 0.001f))
-        {
-            failure = $"selected entrance position is invalid at array index {selectedArrayIndex}";
-            return false;
-        }
-
-        Vector2 selectedXZ = new(selected.X, selected.Z);
-        var neighbors = new List<(Vector2 Delta, float Distance)>(Math.Max(0, divisionEnd - divisionStart - 1));
-        int validRecords = 0;
-        const float MinimumAnchorSeparation = 2f;
-        const float MaximumAnchorSearchDistance = 300f;
-
-        // Do not assume the 30 records are stored in plot-number adjacency order. Collect the
-        // actual world-space entrance positions for the entire selected division, then infer
-        // the row axis from collinear anchor clusters around this exact plot.
-        for (int i = divisionStart; i < divisionEnd && i < plots.Length; i++)
-        {
-            if (!TryGetEntranceXZ(plots, i, divisionStart, divisionEnd, out Vector2 candidate))
-                continue;
-
-            validRecords++;
-            if (i == selectedArrayIndex)
-                continue;
-
-            Vector2 delta = candidate - selectedXZ;
-            float distance = delta.Length();
-            if (!float.IsFinite(distance) || distance < MinimumAnchorSeparation
-                || distance > MaximumAnchorSearchDistance)
-                continue;
-
-            neighbors.Add((delta, distance));
-            nearestAnchorDistance = MathF.Min(nearestAnchorDistance, distance);
-        }
-
-        validAnchorCount = validRecords;
-        neighborCount = neighbors.Count;
-        if (neighbors.Count == 0)
-        {
-            failure = $"only {validRecords} valid EntrancePosition record(s) in division slice [{divisionStart},{divisionEnd}); no other entrance lies within {MinimumAnchorSeparation:0.0}–{MaximumAnchorSearchDistance:0.0} yalms";
-            return false;
-        }
-
-        // Score candidate axes by how many nearby entrance anchors lie on the same line.
-        // This uses the spatial pattern rather than N-1/N+1 array records (the array's ordering
-        // is not documented). Bilateral support and consistent spacing break ties, preventing
-        // a lone perpendicular vector from winning over a populated row.
-        int bestSupport = 0;
-        int bestPositiveSupport = 0;
-        int bestNegativeSupport = 0;
-        float bestPitch = float.MaxValue;
-        float bestSymmetry = float.MaxValue;
-        Vector2 bestAxis = default;
-        int bestLineCount = 0;
-
-        foreach (var seed in neighbors)
-        {
-            Vector2 candidateAxis = Vector2.Normalize(seed.Delta);
-            if (candidateAxis.X < 0f || (MathF.Abs(candidateAxis.X) < 0.0001f && candidateAxis.Y < 0f))
-                candidateAxis = -candidateAxis;
-
-            int support = 0;
-            int positiveSupport = 0;
-            int negativeSupport = 0;
-            float nearestPositive = float.MaxValue;
-            float nearestNegative = float.MaxValue;
-            float localRadius = MathF.Min(MaximumAnchorSearchDistance, nearestAnchorDistance * 2.5f + 4f);
-            if (seed.Distance > localRadius)
-                continue;
-
-            foreach (var candidate in neighbors)
+            Array.Clear(current);
+            for (int x = 0; x < _scanSide; x++)
             {
-                if (candidate.Distance > localRadius)
+                int index = z * _scanSide + x;
+                if (!_surfaceComponent[index])
                     continue;
 
-                float along = Vector2.Dot(candidate.Delta, candidateAxis);
-                float cross = MathF.Abs(candidate.Delta.X * candidateAxis.Y - candidate.Delta.Y * candidateAxis.X);
-                float tolerance = MathF.Max(2.0f, candidate.Distance * 0.055f);
-                if (MathF.Abs(along) < MinimumAnchorSeparation || cross > tolerance)
+                int side = 1;
+                if (x > 0 && z > 0)
+                    side += Math.Min(previous[x], Math.Min(current[x - 1], previous[x - 1]));
+                side = Math.Min(side, maxNodeSide);
+                current[x] = side;
+                if (side < minimumNodeSide)
                     continue;
 
-                support++;
-                if (along > 0f)
+                int left = x - side + 1;
+                int top = z - side + 1;
+                if (seedX < left || seedX > x || seedZ < top || seedZ > z)
+                    continue;
+
+                float centerX = (left + x) * 0.5f;
+                float centerZ = (top + z) * 0.5f;
+                float dx = centerX - seedX;
+                float dz = centerZ - seedZ;
+                float distanceSquared = dx * dx + dz * dz;
+                if (side > bestSide || (side == bestSide && distanceSquared < bestCenterDistanceSquared))
                 {
-                    positiveSupport++;
-                    nearestPositive = MathF.Min(nearestPositive, along);
-                }
-                else
-                {
-                    negativeSupport++;
-                    nearestNegative = MathF.Min(nearestNegative, -along);
+                    bestSide = side;
+                    bestLeft = left;
+                    bestTop = top;
+                    bestCenterDistanceSquared = distanceSquared;
                 }
             }
 
-            if (support == 0)
-                continue;
-
-            bool bilateral = positiveSupport > 0 && negativeSupport > 0;
-            float localPitch = bilateral
-                ? (nearestPositive + nearestNegative) * 0.5f
-                : MathF.Min(nearestPositive, nearestNegative);
-            if (!float.IsFinite(localPitch) || localPitch < 2f || localPitch > MaximumAnchorSearchDistance)
-                continue;
-
-            float symmetry = bilateral
-                ? MathF.Abs(nearestPositive - nearestNegative) / MathF.Max(nearestPositive, nearestNegative)
-                : 1f;
-
-            bool bestBilateral = bestPositiveSupport > 0 && bestNegativeSupport > 0;
-            bool better = support > bestSupport
-                || (support == bestSupport && bilateral && !bestBilateral)
-                || (support == bestSupport && bilateral == bestBilateral && symmetry < bestSymmetry - 0.01f)
-                || (support == bestSupport && bilateral == bestBilateral
-                    && MathF.Abs(symmetry - bestSymmetry) <= 0.01f && localPitch < bestPitch);
-            if (!better)
-                continue;
-
-            bestAxis = candidateAxis;
-            bestSupport = support;
-            bestPositiveSupport = positiveSupport;
-            bestNegativeSupport = negativeSupport;
-            bestPitch = localPitch;
-            bestSymmetry = symmetry;
-            bestLineCount = support;
+            (previous, current) = (current, previous);
         }
 
-        if (bestSupport == 0 || !float.IsFinite(bestPitch)
-            || bestPitch < 2f || bestPitch > MaximumAnchorSearchDistance)
-        {
-            failure = $"found {validRecords} valid division anchors and {neighbors.Count} other anchors within {MaximumAnchorSearchDistance:0.0} yalms, but none form a stable collinear row";
-            return false;
-        }
-
-        axis = bestAxis;
-        pitch = bestPitch;
-        supportCount = bestSupport;
-        neighborCount = bestLineCount;
-        basis = bestSupport >= 2
-            ? "same-division collinear entrance-anchor cluster"
-            : "single neighboring entrance anchor (low confidence)";
-        failure = string.Empty;
-        return true;
-    }
-
-    private static string FormatDistance(float distance)
-        => float.IsFinite(distance) && distance < float.MaxValue ? $"{distance:0.0}" : "none";
-
-    private static bool TryGetEntranceXZ(Span<OutdoorPlotLayoutData> plots, int index,
-        int divisionStart, int divisionEnd, out Vector2 position)
-    {
-        position = default;
-        if (index < divisionStart || index >= divisionEnd || index >= plots.Length)
-            return false;
-        Vector3 entrance = plots[index].EntrancePosition;
-        if (!IsFinite(entrance) || MathF.Abs(entrance.X) > 100000f
-            || MathF.Abs(entrance.Z) > 100000f
-            || (MathF.Abs(entrance.X) < 0.001f && MathF.Abs(entrance.Z) < 0.001f))
-            return false;
-        position = new Vector2(entrance.X, entrance.Z);
-        return true;
-    }
-
-    private static bool TrySamplePlotGroundY(float centerX, float centerZ, Vector2 frontageAxis,
-        Vector2 inwardDirection, float referenceY, out float groundY, out int sampleCount,
-        out float minGroundY, out float maxGroundY)
-    {
-        groundY = 0f;
-        sampleCount = 0;
-        minGroundY = float.PositiveInfinity;
-        maxGroundY = float.NegativeInfinity;
-
-        // Five short-offset downward rays around the player's current X/Z. The player is known
-        // to be within the active plot, unlike the not-yet-validated predicted lawn center.
-        // Start high and cast far enough to reach the lawn even when the player is jumping.
-        const float sampleOffset = 1.5f;
-        Span<Vector2> offsets = stackalloc Vector2[5];
-        offsets[0] = Vector2.Zero;
-        offsets[1] = frontageAxis * sampleOffset;
-        offsets[2] = -frontageAxis * sampleOffset;
-        offsets[3] = inwardDirection * sampleOffset;
-        offsets[4] = -inwardDirection * sampleOffset;
-        Span<float> heights = stackalloc float[5];
-        foreach (Vector2 offset in offsets)
-        {
-            Vector3 query = new(centerX + offset.X, referenceY, centerZ + offset.Y);
-            if (!CollisionProbe.TrySampleGroundPoint(query, 64f, 160f, 1,
-                    out Vector3 hitPoint, out Vector3 surfaceNormal)
-                || !float.IsFinite(hitPoint.Y) || surfaceNormal.Y < 0.65f)
-                continue;
-
-            heights[sampleCount++] = hitPoint.Y;
-            minGroundY = MathF.Min(minGroundY, hitPoint.Y);
-            maxGroundY = MathF.Max(maxGroundY, hitPoint.Y);
-        }
-
-        if (sampleCount < 3)
-            return false;
-
-        // In-place insertion sort for the at-most-five valid height samples.
-        for (int i = 1; i < sampleCount; i++)
-        {
-            float value = heights[i];
-            int j = i - 1;
-            while (j >= 0 && heights[j] > value)
-            {
-                heights[j + 1] = heights[j];
-                j--;
-            }
-            heights[j + 1] = value;
-        }
-
-        groundY = heights[sampleCount / 2];
-        return float.IsFinite(groundY) && float.IsFinite(minGroundY) && float.IsFinite(maxGroundY);
-    }
-
-    private static bool TryGetMappedLayoutPlotEntrance(LayoutManager* layout, byte division,
-        sbyte globalPlotIndex, Vector3 playerPosition, out OutdoorAreaLayoutData* area,
-        out int layoutPlotIndex, out int divisionStart, out int divisionEnd,
-        out Vector3 entrance, out float playerDistance, out string failure)
-    {
-        area = null;
-        layoutPlotIndex = -1;
-        divisionStart = 0;
-        divisionEnd = 0;
-        entrance = default;
-        playerDistance = float.MaxValue;
-        failure = string.Empty;
-
-        if (layout == null)
-        {
-            failure = "layout pointer is null";
-            return false;
-        }
-        if (layout->InitState < 7)
-        {
-            failure = $"layout is not ready (InitState={layout->InitState}, requires 7)";
-            return false;
-        }
-        if (layout->OutdoorAreaData == null)
-        {
-            failure = $"OutdoorAreaData is null (territory={layout->TerritoryTypeId})";
-            return false;
-        }
-
-        int globalDivisionStart = (division - 1) * PlotsPerDivision;
-        int globalDivisionEnd = globalDivisionStart + PlotsPerDivision;
-        if (globalPlotIndex < globalDivisionStart || globalPlotIndex >= globalDivisionEnd)
-        {
-            failure = $"normalized global plot slot {globalPlotIndex} is outside division range [{globalDivisionStart},{globalDivisionEnd})";
-            return false;
-        }
-
-        OutdoorAreaLayoutData* candidateArea = layout->OutdoorAreaData;
-        Span<OutdoorPlotLayoutData> plots = candidateArea->Plots;
-        int localPlotIndex = globalPlotIndex - globalDivisionStart;
-        int arrayIndex;
-        if (plots.Length >= TotalHousingPlots)
-        {
-            arrayIndex = globalPlotIndex;
-            divisionStart = globalDivisionStart;
-            divisionEnd = globalDivisionEnd;
-        }
-        else if (plots.Length >= PlotsPerDivision)
-        {
-            arrayIndex = localPlotIndex;
-            divisionStart = 0;
-            divisionEnd = PlotsPerDivision;
-        }
-        else
-        {
-            failure = $"OutdoorAreaData has only {plots.Length} plot records (requires 30 for the active division)";
-            return false;
-        }
-
-        if (!TryGetEntranceXZ(plots, arrayIndex, divisionStart, divisionEnd, out _))
-        {
-            failure = $"exact plot record at array slot {arrayIndex} has an invalid EntrancePosition (array length={plots.Length}, territory={layout->TerritoryTypeId})";
-            return false;
-        }
-
-        entrance = plots[arrayIndex].EntrancePosition;
-        playerDistance = Vector2.Distance(new Vector2(playerPosition.X, playerPosition.Z),
-            new Vector2(entrance.X, entrance.Z));
-        if (!float.IsFinite(playerDistance) || playerDistance > 100f)
-        {
-            failure = $"exact plot entrance at slot {arrayIndex} is {playerDistance:0.0} yalms from player (maximum 100; territory={layout->TerritoryTypeId})";
-            return false;
-        }
-
-        area = candidateArea;
-        layoutPlotIndex = arrayIndex;
-        return true;
+        return bestSide >= minimumNodeSide && (bestSide - 1) * SampleSpacing >= MinimumSquareWidth;
     }
 
     private void DrawAutoFitBounds(ImDrawListPtr drawList, Vector2 viewportPosition, Vector2 viewportSize, Matrix4x4 viewProjection)
     {
-        float half = _plotWidth * 0.5f;
-        float yaw = _plotYawDegrees * (MathF.PI / 180f);
-        float c = MathF.Cos(yaw);
-        float s = MathF.Sin(yaw);
+        float half = _fieldWidth * 0.5f;
+        int last = _heightFieldSide - 1;
+        float y00 = _heightField.Length > 0 ? _heightField[0] : _fieldCenter.Y;
+        float y10 = _heightField.Length > 0 ? _heightField[last] : _fieldCenter.Y;
+        float y11 = _heightField.Length > 0 ? _heightField[last * _heightFieldSide + last] : _fieldCenter.Y;
+        float y01 = _heightField.Length > 0 ? _heightField[last * _heightFieldSide] : _fieldCenter.Y;
         Vector3[] corners =
         {
-            GetCorner(-half, -half),
-            GetCorner( half, -half),
-            GetCorner( half,  half),
-            GetCorner(-half,  half),
+            new(_fieldCenter.X - half, y00 + RootHeightOffset + 0.02f, _fieldCenter.Z - half),
+            new(_fieldCenter.X + half, y10 + RootHeightOffset + 0.02f, _fieldCenter.Z - half),
+            new(_fieldCenter.X + half, y11 + RootHeightOffset + 0.02f, _fieldCenter.Z + half),
+            new(_fieldCenter.X - half, y01 + RootHeightOffset + 0.02f, _fieldCenter.Z + half),
         };
         Vector2[] screen = new Vector2[4];
         bool[] visible = new bool[4];
@@ -916,11 +732,6 @@ public sealed unsafe class HousingGrassResearch : IDisposable
             if (visible[i] && visible[next])
                 drawList.AddLine(screen[i], screen[next], color, 2f);
         }
-
-        Vector3 GetCorner(float localX, float localZ)
-            => new(_plotCenter.X + localX * c - localZ * s,
-                _plotCenter.Y + RootHeightOffset + 0.015f,
-                _plotCenter.Z + localX * s + localZ * c);
     }
 
     private static bool TryProjectWorld(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPosition, Vector2 viewportSize, out Vector2 screen)
@@ -946,112 +757,8 @@ public sealed unsafe class HousingGrassResearch : IDisposable
         return true;
     }
 
-    private static string GetPlotSizeName(HousingTerritory* territory, sbyte plotIndex)
-    {
-        if (territory == null || plotIndex < 0)
-            return "Unknown size";
-
-        OutdoorTerritory* outdoor = (OutdoorTerritory*)territory;
-        Span<PlotDetail> plots = outdoor->Plots;
-        if (plotIndex >= plots.Length)
-            return "Unknown size";
-
-        return plots[plotIndex].Size.ToString();
-    }
-
     private static bool IsFinite(Vector3 value)
         => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
-
-    private bool TryGetOutdoorPlot(out HousingTerritory* territory, out sbyte globalPlotIndex, out byte division)
-    {
-        territory = null;
-        globalPlotIndex = -1;
-        division = 0;
-        _apiPlotIndex = -1;
-        _apiHousePlotIndex = byte.MaxValue;
-        _apiHouseTerritoryId = 0;
-        _apiWardIndex = -1;
-        _apiDivision = 0;
-
-        HousingManager* manager = HousingManager.Instance();
-        if (manager == null || manager->CurrentTerritory == null
-            || manager->GetCurrentHousingTerritoryType() != HousingTerritoryType.Outdoor)
-            return false;
-
-        division = manager->GetCurrentDivision(); // 1 = Main, 2 = Subdivision.
-        _apiDivision = division;
-        _apiPlotIndex = manager->GetCurrentPlot();
-        _apiWardIndex = manager->GetCurrentWard();
-        HouseId currentHouseId = manager->GetCurrentHouseId();
-        _apiHousePlotIndex = currentHouseId.Unit.PlotIndex;
-        _apiHouseTerritoryId = currentHouseId.TerritoryTypeId;
-        if (division is < 1 or > 2 || _apiPlotIndex < 0)
-            return false;
-
-        int globalDivisionStart = (division - 1) * PlotsPerDivision;
-        int globalDivisionEnd = globalDivisionStart + PlotsPerDivision;
-        int normalizedGlobalIndex;
-        if (_apiPlotIndex >= 0 && _apiPlotIndex < PlotsPerDivision)
-        {
-            // GetCurrentPlot is the division-local, zero-based plot selector.
-            normalizedGlobalIndex = globalDivisionStart + _apiPlotIndex;
-        }
-        else if (_apiPlotIndex >= globalDivisionStart && _apiPlotIndex < globalDivisionEnd)
-        {
-            // Retain compatibility if a client build reports the already-global slot.
-            normalizedGlobalIndex = _apiPlotIndex;
-        }
-        else
-        {
-            return false;
-        }
-
-        territory = manager->CurrentTerritory;
-        globalPlotIndex = (sbyte)normalizedGlobalIndex;
-        return true;
-    }
-
-    private static int GetLocalPlotNumber(sbyte globalPlotIndex, byte division)
-        => globalPlotIndex - ((division - 1) * PlotsPerDivision) + 1;
-
-    private static string GetDivisionName(byte division)
-        => division == 1 ? "Main Division" : division == 2 ? "Subdivision" : $"Unknown division ({division})";
-
-    private void OnFrameworkUpdate(IFramework _)
-    {
-        if (_disposed) return;
-        try
-        {
-            HousingTerritory* currentTerritory = null;
-            sbyte currentPlot = -1;
-            if (TryGetOutdoorPlot(out var current, out currentPlot, out var currentDivision))
-                currentTerritory = current;
-
-            nint address = (nint)currentTerritory;
-            if (_lastTerritory != 0 && (address != _lastTerritory || currentPlot != _lastPlot || currentDivision != _lastDivision))
-            {
-                _enabled = false;
-                _hasAutoFit = false;
-                _plotTerritory = 0;
-                _plotIndex = -1;
-                _plotDivision = 0;
-                _plotLayoutIndex = -1;
-                _layoutSpanLength = 0;
-                _divisionSliceStart = 0;
-                _yardSideProjection = 0f;
-                _yardSideConfidence = 0f;
-                _yardSideBasis = "Not resolved";
-                _status = "Housing plot or division changed; the next UI frame will calculate a fresh automatic fit.";
-            }
-            _lastTerritory = address;
-            _lastPlot = currentPlot;
-            _lastDivision = currentDivision;
-        }
-        catch (Exception ex)
-        {
-            _log.Warning(ex, "FPSBooster: housing grass plot monitor failed.");
-        }
-    }
 }
 
 /// <summary>Procedural GPU renderer for a deterministic square field of crossed grass blades.</summary>
@@ -1062,6 +769,7 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
     private const string ShaderSource = """
         Texture2D<float> SceneDepth : register(t0);
         Texture2D<float4> Parameters : register(t1);
+        Texture2D<float> GroundHeight : register(t2);
 
         uint Hash(uint x)
         {
@@ -1092,8 +800,8 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
             float4 m1 = Parameters.Load(int3(1, 0, 0));
             float4 m2 = Parameters.Load(int3(2, 0, 0));
             float4 m3 = Parameters.Load(int3(3, 0, 0));
-            float4 field = Parameters.Load(int3(4, 0, 0)); // world-space field center xyz, plot width
-            float4 layout = Parameters.Load(int3(5, 0, 0)); // width, yaw, grid side, reserved
+            float4 field = Parameters.Load(int3(4, 0, 0)); // world-space field center X/Z, root lift, field width
+            float4 layout = Parameters.Load(int3(5, 0, 0)); // width, yaw, clump grid side, ground-height grid side
             float4 blade = Parameters.Load(int3(6, 0, 0)); // height, width, wind strength, time
 
             uint gridSide = max(1u, (uint)round(layout.z));
@@ -1111,10 +819,25 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
             float localZ = ((row + jitterZ) / gridSide - 0.5) * layout.x;
             float fieldCos = cos(layout.y);
             float fieldSin = sin(layout.y);
+            float2 localXZ = float2(localX, localZ);
+            float2 heightUv = saturate(localXZ / max(layout.x, 0.001) + 0.5);
+            uint heightSide = max(2u, (uint)round(layout.w));
+            float2 heightCoord = heightUv * (heightSide - 1u);
+            int2 heightA = (int2)floor(heightCoord);
+            int maxHeightCoord = (int)heightSide - 1;
+            int2 heightB = min(heightA + 1, int2(maxHeightCoord, maxHeightCoord));
+            float2 heightFraction = frac(heightCoord);
+            float h00 = GroundHeight.Load(int3(heightA.x, heightA.y, 0));
+            float h10 = GroundHeight.Load(int3(heightB.x, heightA.y, 0));
+            float h01 = GroundHeight.Load(int3(heightA.x, heightB.y, 0));
+            float h11 = GroundHeight.Load(int3(heightB.x, heightB.y, 0));
+            float groundY = lerp(lerp(h00, h10, heightFraction.x),
+                                 lerp(h01, h11, heightFraction.x), heightFraction.y);
             float3 clumpBase = field.xyz + float3(
                 localX * fieldCos - localZ * fieldSin,
                 0.0,
                 localX * fieldSin + localZ * fieldCos);
+            clumpBase.y = groundY + field.y;
 
             uint bladeIndex = vertexId / 6u;
             uint corner = vertexId % 6u;
@@ -1184,6 +907,9 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
     private ID3D11PixelShader? _pixelShader;
     private ID3D11Texture2D? _parameterTexture;
     private ID3D11ShaderResourceView? _parameterSrv;
+    private ID3D11Texture2D? _heightTexture;
+    private ID3D11ShaderResourceView? _heightSrv;
+    private int _heightTextureSide;
     private ID3D11Texture2D? _outputTexture;
     private ID3D11ShaderResourceView? _outputSrv;
     private ID3D11RenderTargetView? _outputRtv;
@@ -1211,11 +937,14 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
 
     public bool Render(ID3D11Device device, ID3D11DeviceContext immediate, ID3D11ShaderResourceView sceneDepthSrv,
         uint depthWidth, uint depthHeight, Matrix4x4 viewProjection, Vector2 viewportSize,
-        Vector3 plotCenter, float plotWidth, float plotYawDegrees, float rootHeightOffset,
-        int gridSide, float bladeHeight, float bladeWidth, float windStrength, float windSpeed)
+        Vector3 fieldCenter, float fieldWidth, float fieldYawDegrees, float rootHeightOffset,
+        int gridSide, float bladeHeight, float bladeWidth, float windStrength, float windSpeed,
+        float[] groundHeights, int heightFieldSide)
     {
         if (_disposed || sceneDepthSrv == null || depthWidth == 0 || depthHeight == 0
-            || viewportSize.X <= 1f || viewportSize.Y <= 1f || gridSide < 1)
+            || viewportSize.X <= 1f || viewportSize.Y <= 1f || gridSide < 1
+            || groundHeights == null || heightFieldSide < 2 || groundHeights.Length != heightFieldSide * heightFieldSide
+            || !float.IsFinite(fieldWidth) || fieldWidth <= 0f)
         {
             _status = "Invalid renderer inputs or missing scene depth.";
             return false;
@@ -1224,10 +953,11 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
         try
         {
             EnsurePipeline(device);
+            EnsureHeightField(device, heightFieldSide);
             uint width = checked((uint)Math.Clamp((int)MathF.Ceiling(viewportSize.X), 1, 4096));
             uint height = checked((uint)Math.Clamp((int)MathF.Ceiling(viewportSize.Y), 1, 4096));
             EnsureOutput(device, width, height);
-            if (_outputRtv == null || _outputSrv == null || _parameterSrv == null || _deferredContext == null
+            if (_outputRtv == null || _outputSrv == null || _parameterSrv == null || _heightSrv == null || _deferredContext == null
                 || _vertexShader == null || _pixelShader == null)
             {
                 _status = "GPU grass pipeline resources are incomplete.";
@@ -1245,13 +975,20 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
             _parameters[4] = viewProjection.M12; _parameters[5] = viewProjection.M22; _parameters[6] = viewProjection.M32; _parameters[7] = viewProjection.M42;
             _parameters[8] = viewProjection.M13; _parameters[9] = viewProjection.M23; _parameters[10] = viewProjection.M33; _parameters[11] = viewProjection.M43;
             _parameters[12] = viewProjection.M14; _parameters[13] = viewProjection.M24; _parameters[14] = viewProjection.M34; _parameters[15] = viewProjection.M44;
-            _parameters[16] = plotCenter.X; _parameters[17] = plotCenter.Y + rootHeightOffset; _parameters[18] = plotCenter.Z; _parameters[19] = plotWidth;
-            _parameters[20] = plotWidth; _parameters[21] = plotYawDegrees * (MathF.PI / 180f); _parameters[22] = gridSide; _parameters[23] = 0f;
+            // field.y carries the small root lift; each individual base Y comes from GroundHeight.
+            _parameters[16] = fieldCenter.X; _parameters[17] = rootHeightOffset; _parameters[18] = fieldCenter.Z; _parameters[19] = fieldWidth;
+            _parameters[20] = fieldWidth; _parameters[21] = fieldYawDegrees * (MathF.PI / 180f); _parameters[22] = gridSide; _parameters[23] = heightFieldSide;
             _parameters[24] = bladeHeight; _parameters[25] = bladeWidth; _parameters[26] = windStrength; _parameters[27] = (float)_clockSeconds * windSpeed;
             _parameters[28] = _outputWidth; _parameters[29] = _outputHeight; _parameters[30] = depthWidth; _parameters[31] = depthHeight;
 
             fixed (float* parameterPointer = _parameters)
                 immediate.UpdateSubresource(_parameterTexture!, 0u, null, (IntPtr)parameterPointer, ParameterTexelCount * 16u, ParameterTexelCount * 16u);
+            fixed (float* heightPointer = groundHeights)
+            {
+                uint rowPitch = checked((uint)(heightFieldSide * sizeof(float)));
+                uint depthPitch = checked(rowPitch * (uint)heightFieldSide);
+                immediate.UpdateSubresource(_heightTexture!, 0u, null, (IntPtr)heightPointer, rowPitch, depthPitch);
+            }
 
             immediate.ClearRenderTargetView(_outputRtv, new Color4(0f, 0f, 0f, 0f));
 
@@ -1266,16 +1003,17 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
             // with that register; binding at t0 leaves every VS parameter read unbound and
             // collapses the generated world-space blades even though DrawInstanced succeeds.
             _deferredContext.VSSetShaderResources(1, new[] { _parameterSrv! });
+            _deferredContext.VSSetShaderResources(2, new[] { _heightSrv! });
             _deferredContext.PSSetShaderResources(0, new[] { sceneDepthSrv, _parameterSrv! });
             _deferredContext.DrawInstanced(24u, checked((uint)(gridSide * gridSide)), 0u, 0u);
-            _deferredContext.VSUnsetShaderResources(1, 1);
+            _deferredContext.VSUnsetShaderResources(1, 2);
             _deferredContext.PSUnsetShaderResources(0, 2);
             _deferredContext.UnsetRenderTargets();
 
             using ID3D11CommandList commandList = _deferredContext.FinishCommandList(false);
             immediate.ExecuteCommandList(commandList, true);
 
-            _status = $"Rendered {gridSide * gridSide:N0} clumps / {gridSide * gridSide * 4L:N0} blades ({gridSide * gridSide * 24L:N0} vertex invocations) · target {_outputWidth}×{_outputHeight} · scene depth {depthWidth}×{depthHeight} · DSV-bound Control VP · reversed-Z occlusion.";
+            _status = $"Rendered {gridSide * gridSide:N0} clumps / {gridSide * gridSide * 4L:N0} blades · ground height field {heightFieldSide}×{heightFieldSide} · target {_outputWidth}×{_outputHeight} · scene depth {depthWidth}×{depthHeight} · DSV-bound Control VP · reversed-Z occlusion.";
             return true;
         }
         catch (Exception ex)
@@ -1305,6 +1043,21 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
             _parameterSrv = device.CreateShaderResourceView(_parameterTexture,
                 new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
         }
+    }
+
+    private void EnsureHeightField(ID3D11Device device, int side)
+    {
+        if (_heightTexture != null && _heightSrv != null && _heightTextureSide == side)
+            return;
+
+        _heightSrv?.Dispose(); _heightSrv = null;
+        _heightTexture?.Dispose(); _heightTexture = null;
+        _heightTexture = device.CreateTexture2D(Format.R32_Float,
+            (uint)side, (uint)side, arraySize: 1, mipLevels: 1, initialData: null,
+            bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+        _heightSrv = device.CreateShaderResourceView(_heightTexture,
+            new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, 0, 1));
+        _heightTextureSide = side;
     }
 
     private void EnsureOutput(ID3D11Device device, uint width, uint height)
@@ -1338,6 +1091,9 @@ internal sealed unsafe class HousingGrassGpuRenderer : IDisposable
     {
         ReleaseOutput();
         _rasterizerState?.Dispose(); _rasterizerState = null;
+        _heightSrv?.Dispose(); _heightSrv = null;
+        _heightTexture?.Dispose(); _heightTexture = null;
+        _heightTextureSide = 0;
         _parameterSrv?.Dispose(); _parameterSrv = null;
         _parameterTexture?.Dispose(); _parameterTexture = null;
         _pixelShader?.Dispose(); _pixelShader = null;

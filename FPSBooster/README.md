@@ -1,6 +1,87 @@
+## 0.3.0.137 — Stronger, anatomically constrained visual limb pull
+
+- Increased the optional `j_sako_<side>` clavicle assist to a 22° cap so the shoulder girdle contributes more visibly to a forearm pull. The downward clavicle response remains attenuated; the upper arm supplies most of a downward reach.
+- Tightened the interior joint-angle limits to elbows 78–168° and knees 100–172° (180° is straight), preventing the solver from satisfying a close coil point by collapsing the elbow/knee into an extreme bend.
+- Removed independent upper/lower segment rotation caps. The old caps could stop the upper bone short of the solved joint and make the lower bone compensate; the angle-limited two-bone geometry now determines the valid pose, and both segment rotations align to that solution.
+- Reference-pose hinge alignment now fully aligns the elbow/knee front with the solved lower-segment plane, following SlappyGrabby's `AlignElbow` method. The bend pole also eases 24% toward the current animation pole each frame while preserving its side, reducing hinge snapping.
+- Diagnostics report achieved endpoint movement in world-space yalms, matching the requested displacement units. Added headless tests for safer elbow/knee limits, exact segment lengths, and pole easing.
+- Retains the pre-IK pose snapshot and write-journal feedback isolation. The local rendered skeleton only is modified; player world position, collision, hitbox, movement, velocity, and physics remain untouched.
+- Source/static checks only in this environment; build, headless test execution, and in-game pose quality need verification on the Windows/.NET 10 development machine.
+
+## 0.3.0.135 — Make the visual limb pull more apparent
+
+- Increased the default visual hand/foot pull cap from 0.18 to 0.48 yalms and expanded the adjustment slider to 0.08–0.75 yalms.
+- Replaced the fixed tiny endpoint nudge with an adaptive goal: move the endpoint toward the current coil point by up to 82% of the actual gap, capped by the slider and scaled by the existing capture/release weight. This avoids overshooting when the hand/foot is already close to the coil while making a farther-away hold visibly draw the limb toward it.
+- Raised the per-joint rotation cap from 58 to 72 degrees so the two-bone solver can realize a more noticeable pull when the target direction requires substantial bending. Segment lengths remain fixed and the solver still clamps the endpoint to the chain's reachable range.
+- Per-limb diagnostics now report requested and achieved endpoint displacement, making the distinction between a stronger goal and a successful IK result measurable.
+- Added headless tests for adaptive pull distance, maximum-distance capping, no-overshoot behavior, capture-weight scaling, and invalid target rejection.
+- The feedback-loop isolation remains unchanged: the coil goal still comes from the unmodified pre-IK P0 pose snapshot. Player world position, collision, movement, velocity, and physics remain untouched by the limb-pose layer.
+- Source and archive checks only; the .NET/Dalamud build and in-game IK behavior must be verified on the development PC.
+
+## 0.3.0.134 — Align headless tests with the .NET 10 SDK
+
+- Retargeted `Tests/NativeTentacle/NativeTentacle.Tests.csproj` from `net8.0` to `net10.0`, matching the .NET generation used by the main FPSBooster project. The headless test harness has no Dalamud or third-party package dependencies, so it can use the SDK's locally installed .NET 10 reference pack instead of requiring the missing .NET 8.0.28 targeting packs.
+- Removed the test project's `RollForward` setting; runtime roll-forward does not supply compile-time reference packs and was not a solution to the restore error.
+- No plugin runtime, tentacle, IK, pose-feedback, movement, or rendering behavior changed.
+
+## 0.3.0.133 — Break the visual IK / tentacle feedback loop
+
+- Confirmed and fixed the self-following feedback path: `TentacleGrabLab.SampleLimbTargets` previously read the local player's LivePose after the previous render hook had modified the Havok skeleton. The tentacle then rebuilt its wrap around that moved limb and fed a moving coil point back into IK.
+- `TentacleVisualLimbPose` now restores the transforms it still owns at the start of its post-animation callback, reads the synchronized P0 `ModelPose`, and publishes an immutable world-space snapshot of the four target segments **before applying the current frame's IK**. The framework uses this pre-IK animation snapshot for tentacle acquisition, wrapping, and the IK coil goal whenever the pose hook is available.
+- Snapshot consumption checks the local-player, DrawObject, and skeleton identities and rejects samples older than 0.50 seconds. If a valid pre-IK sample is unavailable while the hook is active, the target is held as unavailable instead of falling back to a potentially IK-modified LivePose sample. The ordinary read-only LivePose path remains the fallback only when the visual IK hook is not installed/available and therefore cannot be writing the skeleton.
+- Visual IK coil goals now use a 0.09-second exponential smoothing filter with a 5-yalm/second target-velocity cap, to reduce animation jitter without feeding IK output into the next wrap calculation.
+- Added headless tests for the canonical four-target snapshot order, snapshot freshness rejection, per-update target-speed limiting, and convergence to a stationary goal. These tests cover the pure helper only; the unsafe render/Havok snapshot integration still needs a Windows build and in-game validation.
+- No changes to tentacle geometry, movement restraint, visual lift, world anchoring, scene-depth rendering, collision, player root position, or physics.
+
+## 0.3.0.132 — Havok pose read/write and slot-journal hardening
+
+- Corrected the visual limb IK pose access pattern: synchronized model-space transforms are read directly from `hkaPose.ModelPose`; `AccessBoneModelSpace` is now reserved for actual writes, with the accessor used as a read fallback only while the pose is unsynchronized. This follows the read/write distinction SlappyGrabby documents in its own hand-pose code.
+- The pose journal now stays bound to one Havok pose slot while active. If the character exposes a different slot, the old journal is discarded rather than restoring bone indices into another pose buffer.
+- Previous owned transforms are restored before skipping an unsynchronized frame when the original pose slot is still available. Character/skeleton changes invalidate the journal.
+- Added checks for the model-pose backing array and its length before any bone access. This is an audit hardening change; it does not increase pull strength or alter the IK target, coil selection, restraint, draw offset, tentacle mesh, or scene-depth path.
+
+## 0.3.0.131 — Tentacle coil-directed visual limb pull
+
+- Refined the optional post-animation two-bone IK so each held hand/foot is pulled toward the nearest point on the actual tentacle coil, rather than toward the tentacle's distant fixed world root.
+- Added `TentacleVisualPullTargetSolver`, which searches only the wrap portion of the strand, projects onto strand segments for a stable contact point, and rejects stale/non-finite/far-away coils instead of falling back to the root.
+- The exact wrap-start index is now carried from `TentacleGrabWrapSolver` into the pose target selector. If the wrap guide cannot be built, visual IK is skipped for that limb.
+- Added headless cases for coil-point selection, excluding the approach strand, rejecting distant/stale strands, and ignoring invalid points.
+- Movement, draw-offset suspension, world-space tentacle roots, depth composition, bone chains, and all collision/physics safety boundaries are unchanged.
+
 # FPSBooster
 
+## 0.3.0.130 — Visual limb pull for Tentacle Grab
+
+- Added `TentacleVisualLimbPose`, an optional local-player post-animation render hook that pulls held forearms and shins toward their assigned tentacle roots using bounded two-bone IK in the P0 Havok model-space pose.
+- Arm chains use `j_ude_a` → `j_ude_b` → `j_te`; leg chains prefer `j_asi_a` → `j_asi_c` → `j_asi_d`, using `j_asi_b` only as a compatibility fallback when the confirmed calf chain is unavailable or not hierarchical.
+- The initial solver used the fixed world-space tentacle root as its pull goal; version 0.3.0.131 changes that to the actual coil contact point. It preserves the current elbow/knee bend plane, caps joint rotation and total pull distance, eases in/out, and journals base/result transforms so unchanged/frozen poses are not incrementally rotated every render frame.
+- The pose layer changes only the local rendered skeleton. It does not write `GameObject.Position`, movement, hitbox, collision, velocity, or physics. It is optional, and other plugins editing the same Havok pose can conflict.
+- Based on the technique visible in SlappyGrabby's `Hands.cs`/`Plugin.cs`, but implemented independently. Native render signatures and Havok layouts are game-version-sensitive and remain unverified in-game.
+
+## 0.3.0.129 — Fix Tentacle Grab player-character namespace
+
+- Added the missing `Dalamud.Game.ClientState.Objects.SubKinds` import used by the all-four visual-lift methods. This resolves `CS0246` for `IPlayerCharacter` without changing restraint, movement-hook, or draw-offset behavior.
+
 Dalamud plugin for FFXIV. The production feature is housing-furniture visibility culling. The remaining tabs are opt-in tools for investigating native rendering, collision, textures, VFX, and GPU effects; treat them as research tools unless noted below.
+
+## 0.3.0.128 — All-four restraint and render-only suspension
+
+- When all four distinct forearm/shin targets are held, the test enables a local movement-input filter by default. The ground path zeros normal directional/turn axes only when both ordinary-input gates pass; the flight path zeros its directional/vertical/turn axes. The checkbox can disable this behavior.
+- This is deliberately not a server-side or absolute position freeze: knockbacks, server corrections, scripted/additive movement, teleports, and separate action inputs are not blocked. Stop the test to release the input filter.
+- When all four targets are held and the movement hooks are active (when that option is enabled), the visible character eases upward by the adjustable visual-lift amount. It uses `GameObject.SetDrawOffset`, snapshots the existing offset, and restores that exact offset on release, stop, player change where possible, or plugin unload. It never writes `GameObject.Position`, calls `SetPosition`, or changes hitbox/collision/velocity/physics.
+- The walk override remains active during partial restraint, then restores the prior walking state once all four limbs are held. This avoids forcing a walking state during the full restraint/lift.
+- Movement hook resolution relies on Dalamud `ISigScanner.ScanText` call-target resolution instead of decoding an E8 displacement a second time. Hook creation is deferred until all-four restraint is enabled; failure leaves movement input untouched and prevents the lift while movement restraint is selected.
+- The rendered lift, input hook signatures, character attachments, and local movement behavior still require in-game validation.
+
+## 0.3.0.126 — Forearm/shin wrap and LivePose pair correction
+
+- Shin discovery now uses the character-confirmed foot-to-calf pair (`j_asi_d_l/r` → `j_asi_c_l/r`), replacing the previous `j_asi_b` → `j_asi_c` guess that was detected but did not resolve on this character.
+- Forearm wrapping now uses a root-facing helical approach with a centerline orbit derived from estimated limb surface radius plus tentacle tube radius. The coil leaves the elbow/wrist joints mostly clear.
+- Grab strands use 24 centerline nodes and per-link rest lengths. This prevents the long approach from imposing the same link length on the short wrap section, which previously stretched the coil open.
+- Bend resistance is lowered while holding, and the mesh keeps a more consistent tube thickness around the coil rather than tapering it nearly to a hairline.
+- The default tube radius is reduced to 0.065 yalms. Forearm surface radius defaults to 0.040 yalms; shins use an 18% larger estimate. Both remain adjustable in Tentacle Grab.
+- Target diagnostics now report segment length and the LivePose failure reason when a pair is detected by name but cannot be sampled.
+- Headless tests cover the new `j_asi_d` → `j_asi_c` mapping, root-facing wrap geometry, orbit radius, and custom per-link solver constraints.
 
 ## Build
 
@@ -13,39 +94,37 @@ dotnet build -c Release
 
 In game: `/fpsbooster` opens the window; `/fpsbooster on` and `/fpsbooster off` toggle housing culling; `/fpsbooster test` opens the Housing test controls.
 
+## Headless tentacle tests
+
+Requires the .NET 10 SDK (10.0.101 or newer), matching the main plugin target. The test project targets plain `net10.0` (not `net10.0-windows`) because it uses stubs and pure math helpers only. It has no third-party package references and does not require Dalamud. Run from the FPSBooster project folder:
+
+```powershell
+dotnet run --project Tests\NativeTentacle\NativeTentacle.Tests.csproj -c Release -- posefeedback
+```
+
+Run all headless groups with:
+
+```powershell
+dotnet run --project Tests\NativeTentacle\NativeTentacle.Tests.csproj -c Release -- all
+```
+
+The project-local `nuget.config` intentionally clears external package sources; all framework reference packs should come from the installed .NET 10 SDK. If restore still requests a different framework version, inspect inherited `Directory.Build.props`/`Directory.Build.targets` outside this project for global framework-reference settings.
+
 ## Features
 
 - **Performance** — framework-update interval and FPSBooster culling-cost measurements. It is not a GPU or presentation-latency profiler.
 - **Housing** — camera-aware furniture visibility culling with distance/height limits and safety exclusions. Temporary hide-all controls act only while held.
-- **Housing Grass** — experimental GPU grass placement on outdoor plots. Plot identity/frontage inference is still being investigated; do not treat its auto-fit as reliable yet.
+- **Housing Grass** — experimental GPU grass placement in outdoor housing wards. It samples BGCollision around the player, flood-fills the connected surface matching the player-foot material, fits a bounded square containing that seed, and conforms grass roots to the sampled ground-height grid. Scan diagnostics include material counts, collider types, mesh resource paths, and layout-object IDs. Collision-material behavior still needs in-game validation.
 - **Native Textures** — SqPack `.tex` inspection, selective mip reads, plugin-owned progressive-upload preview, and opt-in native lifecycle diagnostics. The preview does not replace or progressively upload FFXIV-owned textures.
 - **VFX** — native AVFX inspection/spawning, searchable game-asset catalogue, and experimental native Camera-binder support. Camera-binder injection can create temporary Penumbra replacements; see `RESEARCH_BUILD.md` before testing or cleaning them up.
+- **Native Models** — experimental native BattleCharacter model clone with a temporary Penumbra model/material/skeleton replacement and a 16-bone Havok deformation test. This is a one-object research harness, not a production renderer; see `DLL_REFERENCE_NOTES.md` before testing.
 - **Liquid Lab** — one tab containing the 2D surface solver, BGCollision-grounded patch, 3D particle fluid, and Character Drips. Character Drips supports free Water beads, cohesive Drool/Slime strands, custom bone anchors, and persistent ground pools.
 - **Collision Lab** — BGCollision ray/sweep sampling and ground-frame visualization.
 - **RD Research** — isolated rendering and attachment-anchor experiments for RealDebuffs.
+- **Tentacle Grab** — experimental four-strand procedural 3D mesh test. Fixed world-space roots drive green tubes with two raised sucker rows and dorsal ribbing; the mesh is projected with the DSV-bound camera and composited against FFXIV scene depth. It automatically discovers left/right forearms and shins, assigns nearby strands to distinct targets, wraps around the segment with a root-facing helical guide, and optionally forces local walking during partial restraint. An experimental post-animation Havok pose layer can pull held forearms/shins toward the nearest point on their tentacle coils with a bounded clavicle assist, reference-pose-aligned elbow/knee hinge, stable bend-pole tracking, and bounded joint-angle two-bone IK with smooth release. When all four are held, it filters normal ground input (subject to ordinary-input gates) and flight controller axes, then uses the dedicated character draw offset for a visual-only lift once the movement hook is active. It does not freeze server/forced movement or change player world position, hitbox, collision, velocity, or physics. Shins use `j_asi_d` → `j_asi_c` for wrap detection on the tested character; the visual IK prefers `j_asi_a` → `j_asi_c` → `j_asi_d`. The IK writes only the local rendered skeleton pose and can conflict with other bone-editing plugins; see `MANIFEST.md` and `RESEARCH_BUILD.md` for limitations.
 
 ## Safety and scope
 
 Native structures, signatures, hooks, and resource layouts are game-version-sensitive. Enable native capture only for a specific test and stop it when finished. Texture lifecycle hooks are observational and call the original functions. GPU texture/fluid previews use plugin-owned D3D11 resources; they are not evidence that FFXIV's own resources can be modified safely.
 
 See **[RESEARCH_BUILD.md](RESEARCH_BUILD.md)** for the concise developer handoff: source map, verified implementation patterns, retired approaches, and current unfinished work. Historical release-by-release test logs were intentionally removed; Git/source history is the place for that detail.
-
-
-## Character Drips mouth anchor
-
-- Uses the tested lower-lip pair `j_f_dlip_02_1` + `j_f_dlip_02_r` on face partial P1 (B64/B65 on the user's YAS/Rue+ skeleton). Selects the first available Havok pose per partial from slots 0–3, matching SimpleHeels LivePose.
-- Mirrors LivePose's partial-skeleton mapping: single-root connections use `ConnectedBoneIndex` → `ConnectedParentBoneIndex`; multi-root connections match root names against P0. The read-only mouth transform applies the mapped P0 parent transform without writing to the game-owned Havok pose.
-- World positioning uses the DrawObject position, rotation, and scale multiplied by `ScaleFactor1 * ScaleFactor2` (BrioCharacterBase offsets `0x2A0`/`0x2A4`). Lip markers use the active SceneCamera `WorldToScreen` projection plus the main viewport origin, matching LivePose's overlay.
-- Native `CharacterBase.HasAttachBone` / `GetAttachBoneWorldTransform` calls remain disabled because the latter crashed in-game. If the lower-lip pair or partial connection cannot be resolved safely, only the mouth uses a body-root height fallback; custom bone anchors show unavailable rather than substituting another bone.
-- The LivePose-equivalent read-only path is not visually verified until the cyan/purple markers overlap the user's LivePose lip markers and remain attached while moving.
-
-
-Character Drips supports the tested lower-lip mouth anchor plus user-selected skeleton bones through the Add bone picker.
-
-
-## Character Drips materials
-
-- Manual material dropdown offers Blood, Water, Drool (tongue out), and Slime. Auto-status mode continues to map Dropsy-type statuses to Water; Drool is deliberately manual so it can be used only when the tongue is visibly out.
-- Water uses a drag-aware free-droplet trajectory, layered velocity-aligned beads, five satellite splash droplets, and expanding impact ripples. Drool grows an anchored, tapered strand, then releases a viscous bead that lands through the same BGCollision/pool path.
-- `LiquidStrandSolver.cs` is material-agnostic and bounded (24 active strands, 12 nodes per strand). Drool and Slime already share it with different length, lifetime, thickness, gravity and damping profiles.
-- The overlay is a stylized screen-space/D3D11-depth composite, not a ray-traced or physically refractive renderer. Visual realism is improved through shape, motion, translucency, highlights and cohesive behavior; final appearance still requires in-game tuning.

@@ -20,6 +20,12 @@ using HavokPose = FFXIVClientStructs.Havok.Animation.Rig.hkaPose;
 
 namespace FPSBooster;
 
+/// <summary>A LivePose-mapped bone identity from the current local-player skeleton.</summary>
+public readonly record struct LivePoseBoneChoice(int PartialIndex, int BoneIndex, int PoseSlot, string Name)
+{
+    public string Label => $"P{PartialIndex}: {Name} (B{BoneIndex})";
+}
+
 /// <summary>
 /// W0 prototype for the RealDebuffs plan (Part III, phase W0): liquid shed by the character falls on analytic
 /// ballistic paths, lands on the BGCollision ground and feeds persistent, world-anchored ground pools.
@@ -1136,6 +1142,73 @@ public sealed unsafe class LiquidLab : IDisposable
             TransformInfo = $"P{choice.PartialIndex}/B{choice.BoneIndex}, pose slot {choice.PoseSlot}",
         });
         _copyStatus = $"Added {choice.Name} from P{choice.PartialIndex}/B{choice.BoneIndex}.";
+    }
+
+    /// <summary>Returns the available current-character bone choices using the existing LivePose-compatible map.</summary>
+    public LivePoseBoneChoice[] GetAvailablePlayerBoneChoices()
+    {
+        var player = _objects.LocalPlayer;
+        if (player == null || player.Address == 0) return Array.Empty<LivePoseBoneChoice>();
+
+        GameObject* obj = (GameObject*)player.Address;
+        if (obj == null || obj->DrawObject == null) return Array.Empty<LivePoseBoneChoice>();
+
+        CharacterBase* characterBase = (CharacterBase*)obj->DrawObject;
+        EnsureAnchorBoneMap(characterBase);
+
+        var result = new List<LivePoseBoneChoice>(_availableBoneChoices.Count);
+        foreach (var choice in _availableBoneChoices)
+            result.Add(new LivePoseBoneChoice(choice.PartialIndex, choice.BoneIndex, choice.PoseSlot, choice.Name));
+        return result.ToArray();
+    }
+
+    /// <summary>Reads a selected local-player bone through the already-tested LivePose partial-skeleton bridge.
+    /// This is read-only and deliberately does not call CharacterBase attachment virtuals.</summary>
+    public bool TryGetPlayerBoneWorldPosition(LivePoseBoneChoice choice, out Vector3 worldPosition, out string status)
+    {
+        worldPosition = default;
+        status = "Local player or character skeleton is unavailable.";
+        var player = _objects.LocalPlayer;
+        if (player == null || player.Address == 0) return false;
+
+        GameObject* obj = (GameObject*)player.Address;
+        if (obj == null || obj->DrawObject == null) return false;
+
+        CharacterBase* characterBase = (CharacterBase*)obj->DrawObject;
+        EnsureAnchorBoneMap(characterBase);
+        Skeleton* skeleton = characterBase->Skeleton;
+        if (skeleton == null || (nint)skeleton != _anchorSkeleton)
+        {
+            status = "The current character skeleton is still being mapped.";
+            return false;
+        }
+
+        // Re-resolve by exact partial/name if the skeleton changed or its bone ordering differs.
+        BoneChoice? match = null;
+        foreach (var candidate in _availableBoneChoices)
+        {
+            if (candidate.PartialIndex == choice.PartialIndex && candidate.BoneIndex == choice.BoneIndex
+                && string.Equals(candidate.Name, choice.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                match = candidate;
+                break;
+            }
+        }
+        if (match == null)
+        {
+            status = $"Bone {choice.Label} is not present on the current skeleton.";
+            return false;
+        }
+
+        if (!TryGetLivePoseBoneWorldPosition(characterBase, skeleton, match.PartialIndex, match.BoneIndex,
+            out worldPosition, out int poseSlot, out string hierarchyInfo))
+        {
+            status = $"LivePose could not resolve {choice.Label}.";
+            return false;
+        }
+
+        status = $"{choice.Label}, pose slot {poseSlot}; {hierarchyInfo}";
+        return true;
     }
 
     private void TryPopulateSkeletonAnchors(GameObject* obj, ref PlayerState state)
@@ -2705,7 +2778,7 @@ public sealed unsafe class LiquidLab : IDisposable
     private string BuildReport(double present, double error)
     {
         var sb = new StringBuilder(1024);
-        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.116");
+        sb.AppendLine("Character Drips report, FPSBooster 0.3.0.119");
         sb.AppendLine($"mode={_mode} kind={_manualKind} activeKind={_activeKind} dripping={_activeDripping} status='{_status}'");
         sb.AppendLine($"mouthAnchor={(_mouthAnchorOn ? "on" : "off")} rate={_mouthAnchorRate.ToString("F1", CultureInfo.InvariantCulture)}/s");
         sb.Append("customAnchors=");

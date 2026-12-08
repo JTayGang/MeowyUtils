@@ -2,7 +2,7 @@
   "Author": "Meowmeowmeow Cat",
   "Name": "FPSBooster",
   "Punchline": "Reduce unnecessary rendering work for smoother gameplay.",
-  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, an experimental 3D PBF particle-fluid surface renderer, character-anchored water, drool and slime strands, and procedural GPU world-space housing grass research.",
+  "Description": "Housing furniture culling, performance profiling, native texture diagnostics, AVFX/VFX research, GPU fluid simulation, native world-collision experiments, grounded world-fluid projection, D3D11 scene-depth occlusion, an experimental 3D PBF particle-fluid surface renderer, character-anchored water, drool and slime strands, and procedural GPU world-space housing grass research, plus native skeletal model rendering experiments, a RealDebuffs tentacle lab, and a procedural world-anchored, scene-depth-aware tentacle grab prototype with automatic forearm/shin discovery, root-facing wraps, all-four movement-input restraint, render-only visual suspension, and optional post-animation visual limb IK that pulls toward the actual wrap coil contact point.",
   "Tags": [
     "performance",
     "fps",
@@ -25,10 +25,14 @@
     "world-objects",
     "water",
     "gpu-rendering",
-    "shaders"
+    "shaders",
+    "skeletal-models",
+    "3d-models",
+    "character-physics",
+    "world-anchored"
   ],
   "InternalName": "FPSBooster",
-  "AssemblyVersion": "0.3.0.116",
+  "AssemblyVersion": "0.3.0.137",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "RepoUrl": "https://github.com/JTayGang/MeowyUtils",

@@ -143,6 +143,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     public int LastBindManagedThreadId => Volatile.Read(ref _lastBindManagedThread);
     public int LastBindNativeThreadId => Volatile.Read(ref _lastBindNativeThread);
     public string Status => _captureStatus;
+    public string HookStatus => _hookStatus;
 
     /// <summary>
     /// Acquires an independent COM reference to the currently selected single-sample scene-depth SRV.
@@ -270,6 +271,14 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             if (ImGui.Button("Copy depth report"))
                 ImGui.SetClipboardText(new ImU8String(BuildReport()).Span);
         }
+    }
+
+    /// <summary>Starts the opt-in read-only DSV hook for another depth-aware overlay, if it is not already active.</summary>
+    public bool EnsureCaptureStarted()
+    {
+        if (!IsCapturing)
+            StartCapture();
+        return IsCapturing;
     }
 
     private void StartCapture()

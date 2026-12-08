@@ -272,6 +272,24 @@ public sealed class ConfigWindow : Window
                 ImGui.EndTabItem();
             }
 
+            if (ImGui.BeginTabItem("Native Models"))
+            {
+                _plugin.NativeSkeletalModel.Draw();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Tentacle Lab"))
+            {
+                _plugin.TentacleLab.Draw();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Tentacle Grab"))
+            {
+                _plugin.TentacleGrabLab.Draw();
+                ImGui.EndTabItem();
+            }
+
             ImGui.EndTabBar();
         }
 

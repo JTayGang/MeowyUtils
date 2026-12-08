@@ -27,6 +27,9 @@ public sealed class Plugin : IDalamudPlugin
     public PenumbraAvfxReplacementProbe PenumbraAvfxReplacement { get; }
     public PerformanceProfiler PerformanceProfiler { get; }
     public NativeVfxProbe NativeVfx { get; }
+    public NativeSkeletalModelProbe NativeSkeletalModel { get; }
+    public TentacleLab TentacleLab { get; }
+    public TentacleGrabLab TentacleGrabLab { get; }
     public VfxAssetCatalog VfxAssetCatalog { get; }
     public RealDebuffsResearch Research { get; }
     public LiquidLab Liquid { get; }
@@ -66,6 +69,12 @@ public sealed class Plugin : IDalamudPlugin
         PerformanceProfiler = new PerformanceProfiler(fw, Culling, NativeTextureLifecycle);
         VfxAssetCatalog = new VfxAssetCatalog(data, log);
         NativeVfx = new NativeVfxProbe(data, ot, fw, interop, sigScanner, log, PenumbraAvfxReplacement);
+        // Before the native probe on purpose: framework updates run in subscription order, so the tentacle rig steps first
+        // and the probe then writes bones from this same frame's rig.
+        TentacleLab = new TentacleLab(ot, fw, log);
+        NativeSkeletalModel = new NativeSkeletalModelProbe(pi, ot, data, fw, log);
+        TentacleLab.AttachProbe(NativeSkeletalModel);
+        TentacleGrabLab = new TentacleGrabLab(ot, fw, log, Liquid, GroundedFluid.SceneDepth, FluidSimulation, interop, sigScanner);
         _cfgWin = new ConfigWindow(this);
         _ws.AddWindow(_cfgWin);
 
@@ -82,6 +91,8 @@ public sealed class Plugin : IDalamudPlugin
         pi.UiBuilder.Draw += GroundedFluid.DrawOverlay;
         pi.UiBuilder.Draw += Fluid3D.DrawOverlay;
         pi.UiBuilder.Draw += Liquid.DrawOverlay;
+        pi.UiBuilder.Draw += TentacleGrabLab.DrawOverlay;
+        pi.UiBuilder.Draw += TentacleLab.DrawOverlay;
         pi.UiBuilder.OpenConfigUi += OpenConfig;
         pi.UiBuilder.OpenMainUi += OpenConfig;
     }
@@ -94,11 +105,16 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw -= GroundedFluid.DrawOverlay;
         PluginInterface.UiBuilder.Draw -= Fluid3D.DrawOverlay;
         PluginInterface.UiBuilder.Draw -= Liquid.DrawOverlay;
+        PluginInterface.UiBuilder.Draw -= TentacleGrabLab.DrawOverlay;
+        PluginInterface.UiBuilder.Draw -= TentacleLab.DrawOverlay;
         PluginInterface.UiBuilder.OpenConfigUi -= OpenConfig;
         PluginInterface.UiBuilder.OpenMainUi -= OpenConfig;
         _cmd.RemoveHandler(CommandName);
         _cfgWin.Shutdown();
         _ws.RemoveAllWindows();
+        TentacleGrabLab.Dispose();
+        TentacleLab.Dispose();
+        NativeSkeletalModel.Dispose();
         HousingGrass.Dispose();
         Liquid.Dispose();
         Research.Dispose();

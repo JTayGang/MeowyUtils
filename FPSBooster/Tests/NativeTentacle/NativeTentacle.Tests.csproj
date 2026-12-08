@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Headless tests for the Dalamud-free tentacle code. Not part of the plugin build (FPSBooster.csproj removes Tests/**).
+       Mirrors the plugin's conditions on purpose: no implicit usings, no project-wide usings.
+       Run from the plugin folder: dotnet run -c Release (with the project path Tests/NativeTentacle; requires the .NET 10 SDK used by FPSBooster: no Dalamud or third-party NuGet packages). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <UseAppHost>false</UseAppHost>
+    <TieredCompilation>false</TieredCompilation>
+    <!-- The vendored RealDebuffs files swap EnvironmentLighting for a stub here (the real one reads game memory). -->
+    <DefineConstants>$(DefineConstants);REALDEBUFFS_PROFILE</DefineConstants>
+    <NoWarn>CS1591;CS8981;CS0105;CS0162;CS0168;CS0219;CS0414;CS0649;CS0169;CS8618;CS8625;CS8600;CS8601;CS8602;CS8603;CS8604;CS8605;CS8619;CS8620;CS8714</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../TentacleRig3D.cs" />
+    <Compile Include="../../TentacleBoneSolver.cs" />
+    <Compile Include="../../TentacleLimbTargetResolver.cs" />
+    <Compile Include="../../TentacleGrabWrapSolver.cs" />
+    <Compile Include="../../TentacleVisualPullTargetSolver.cs" />
+    <Compile Include="../../TentaclePoseFeedbackMath.cs" />
+    <Compile Include="../../TentacleLimbIkMath.cs" />
+    <Compile Include="../../TentacleOverlay.cs" />
+    <Compile Include="../../TentacleLab.cs" />
+    <Compile Include="../../INativeBoneDriver.cs" />
+    <Compile Include="../../RealDebuffsTentacle/**/*.cs" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+</Project>

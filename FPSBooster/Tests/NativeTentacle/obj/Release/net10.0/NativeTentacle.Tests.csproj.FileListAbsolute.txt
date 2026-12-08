@@ -1,0 +1,13 @@
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.AssemblyInfoInputs.cache
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.AssemblyInfo.cs
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.csproj.CoreCompileInputs.cache
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\bin\Release\net10.0\NativeTentacle.Tests.deps.json
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\bin\Release\net10.0\NativeTentacle.Tests.runtimeconfig.json
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\bin\Release\net10.0\NativeTentacle.Tests.dll
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\bin\Release\net10.0\NativeTentacle.Tests.pdb
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.dll
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\refint\NativeTentacle.Tests.dll
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.pdb
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\NativeTentacle.Tests.genruntimeconfig.cache
+C:\Users\Justi\Downloads\FPSBooster\Tests\NativeTentacle\obj\Release\net10.0\ref\NativeTentacle.Tests.dll

@@ -1060,6 +1060,150 @@ float4 EyePixel(V2P i, float2 dl)
     return float4(rgb * a, a);
 }
 
+// ---- drops: a surface of revolution about an axis, its radius at each distance along it in closed form (a teardrop, a pendant hanging from its neck, the stub of a thread) ----
+// A drop is a record in the solids texture after the solids (GpuBatch.AddDrop) and has its own small grid (VSDrop); its pixels are LiquidMatcap.Shade done per pixel, with the glints.
+
+static const uint DropRows = 16u, DropCols = 9u, DropBaseU = 12288u;   // DropBaseU = MaxSolids * 8
+static const float DropMinR = 0.45;                                    // a thread thinner than this still draws as a hairline
+
+float SmoothMax(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return max(a, b) + h * h * k * 0.25; }
+
+float DropLength(uint mode, float4 sh) { return mode == 0u ? sh.x + sh.y : mode == 1u ? sh.x + sh.y : sh.x; }
+
+float DropRadius(uint mode, float s, float4 sh, float rb)
+{
+    if (mode == 0u)   // teardrop: a bead of half-length a at distance sc from the tip, a pointed tail drawing out of its back
+    {
+        float sc = sh.x, a = sh.y, u = (s - sc) / a, sphere = u * u < 1.0 ? rb * sqrt(1.0 - u * u) : 0.0;
+        if (s >= sc) return sphere;
+        float t = saturate(s / max(sc - a * 0.35, 1e-3)), tailR = rb * 0.92 * pow(t, 1.9) * sh.z;
+        return SmoothMax(tailR, sphere, rb * 0.5);
+    }
+    if (mode == 1u)   // pendant: anchor -> flare -> neck -> bead, blended into one fillet
+    {
+        float len = sh.x, hb = sh.y, rn = sh.z, rTop = sh.w, fillet = rb * 1.1;
+        float flare = lerp(rn, rTop, exp(-4.4 * s / max(len, rb * 2.0)));
+        float into = saturate((s - (len - hb * 4.6)) / (hb * 4.6));
+        float shoulder = rb * 0.46 * into * into * into * (1.0 - rn / rb);
+        float window = saturate((len + 0.35 * hb - s) / (0.7 * hb));
+        float neck = (flare + shoulder) * window;
+        float u = (s - len) / hb, bead = u * u < 1.0 ? rb * sqrt(1.0 - u * u) : 0.0;
+        return SmoothMax(neck, bead, fillet);
+    }
+    float len = sh.x, rs = sh.y, rTop = sh.z;   // stub: flares from the anchor, rounded off at the free end
+    float flare = lerp(rs, rTop, exp(-4.0 * s / len)), cap = sqrt(saturate((len - s) / max(len * 0.3, 0.5)));
+    return max(DropMinR * 0.5, flare * cap);
+}
+
+float DropS(uint mode, uint row, float4 sh, float rb)   // where along the axis a row of the grid sits: uniform in a tail or neck, clustered by angle over the bead
+{
+    if (row == DropRows - 1u) return DropLength(mode, sh);
+    if (mode == 2u) return sh.x * (float)row / (float)(DropRows - 1u);
+    float cosk = cos(PI * ((float)(row - 5u) + 0.5) / 10.0);
+    if (mode == 0u) return row < 5u ? (sh.x - sh.y) * (float)row / 5.0 : sh.x - sh.y * cosk;
+    float neckEnd = sh.x - sh.y;
+    return row < 5u ? (neckEnd > rb * 0.4 ? neckEnd * (0.5 - 0.5 * cos(PI * (float)row / 5.0)) : 0.0) : max(sh.x - sh.y * cosk, 0.0);   // the neck's rows cluster at both ends: the flare and the fillet are where it curves
+}
+
+V2P VSDrop(uint vid : SV_VertexID, uint inst : SV_InstanceID)
+{
+    V2P o = (V2P)0; o.pos = Cull();
+    if (Shadow.w > 0.5) return o;   // drops cast no shadow
+    uint cell = vid / 6u, cols = DropCols - 1u;
+    if (cell >= (DropRows - 1u) * cols) return o;
+    uint2 g = Corner(vid % 6u, cell / cols, cell % cols);
+    uint b = DropBaseU + inst * 8u;
+    float4 d0 = Fetch(Solids, b), d1 = Fetch(Solids, b + 1), sh = Fetch(Solids, b + 2), d6 = Fetch(Solids, b + 6), d7 = Fetch(Solids, b + 7);
+    uint mode = (uint)(d1.z + 0.5);
+    float rb = d0.w, len = DropLength(mode, sh);
+    float2 dir = d1.xy, perp = float2(-dir.y, dir.x);
+
+    float s = DropS(mode, g.x, sh, rb);
+    float h = max(len * 0.004, 0.02);
+    float r0 = g.x == DropRows - 1u ? 0.0 : DropRadius(mode, s, sh, rb);
+    float slope = clamp((DropRadius(mode, min(s + h, len), sh, rb) - DropRadius(mode, max(s - h, 0.0), sh, rb)) / (2.0 * h), -8.0, 8.0);
+    float rad = max(r0, DropMinR);
+    float th = PI * ((float)g.y / (float)(DropCols - 1u) - 0.5), sn = sin(th), cs = cos(th);   // -90 .. +90 degrees across the visible half
+    float2 xy = d0.xy + dir * s + perp * (sn * rad);
+    float2 nxy = perp * sn - dir * slope;
+
+    o.pos = ToClip(float3(xy, d0.z));
+    o.n = normalize(float3(nxy, cs));
+    o.a = float4(7, 0, 0, 0);
+    o.b = float4(inst, 0, 0, 0);
+    o.c = float4(d6.z > 0.0 ? Smooth(s / d6.z) : 1.0, 0, 0, 0);   // fades in from its anchor
+    o.d = float4(s - d7.x, sn * rad, 0, 0);                        // along and across, in px, from the bead's centre: where the glints go
+    return o;
+}
+
+// LiquidMatcap.Shade, per pixel: the body tinted by how much liquid the view ray crosses, the key's hard highlight and a broad sheen, the fill's window, the surround at grazing angles, the caustic crescent
+float4 LiquidShade(float3 n, float4 thin, float4 deep, float4 lk, float sheen, float window)
+{
+    float nz = max(n.z, 0.0), rimness = 1.0 - nz, thick = pow(nz, 0.75);
+    float3 body = lerp(thin.rgb, deep.rgb, thick);
+    float keyWrap = max(0.0, (dot(n, Key.xyz) + 0.55) / 1.55);
+    body *= KeyCol.rgb * (0.28 + 0.85 * keyWrap) + FillCol.rgb * 0.42;
+    body *= 1.0 - 0.34 * smoothstep(0.80, 1.0, rimness);
+    float opacity = lerp(deep.w, thin.w, thick);
+
+    float3 add = 0;
+    float nh = max(0.0, dot(n, normalize(Key.xyz + float3(0, 0, 1))));
+    float sharp = 30.0 + 240.0 * lk.x * lk.x;
+    add += KeyCol.rgb * (pow(nh, sharp) * 1.5 + pow(nh, 14.0) * sheen);
+    float nhf = max(0.0, dot(n, normalize(Fill.xyz + float3(0, 0, 1))));
+    add += float3(0.80, 0.92, 1.0) * (pow(nhf, sharp * 0.5) * window);
+    float fres = 0.04 + 0.96 * pow(rimness, 4.5);
+    add += Environment(n * (2.0 * nz) - float3(0, 0, 1)) * (lk.z * fres * 1.7);
+    float rl = sqrt(n.x * n.x + n.y * n.y);
+    if (rl > 1e-4)
+    {
+        float2 away = normalize(-Key.xy + 1e-6);
+        float facing = max(0.0, dot(n.xy, away) / rl);
+        float crescent = pow(facing, 2.6) * smoothstep(0.28, 0.92, rimness) * (1.0 - 0.35 * smoothstep(0.92, 1.0, rimness));
+        add += (thin.rgb * 1.9 + 0.10) * (crescent * lk.y);
+    }
+    float lum = dot(add, float3(0.30, 0.59, 0.11));
+    float alpha = lerp(opacity, 1.0, saturate(lum * 1.5));
+    return float4(ToDisplay((body * opacity + add) / max(alpha, 1e-3)), saturate(alpha));
+}
+
+float GlintFall(float d, float r0, float r1, float r2, float a0, float a1)   // the radial the glints were: flat to r0, a1 at r1, nothing at r2
+{
+    return d < r0 ? a0 : d < r1 ? lerp(a0, a1, (d - r0) / (r1 - r0)) : lerp(a1, 0.0, saturate((d - r1) / (r2 - r1)));
+}
+
+float4 DropPixel(V2P i)
+{
+    uint b = DropBaseU + (uint)i.b.x * 8u;
+    float4 d0 = Fetch(Solids, b), d1 = Fetch(Solids, b + 1), d3 = Fetch(Solids, b + 3), d4 = Fetch(Solids, b + 4), d5 = Fetch(Solids, b + 5), d6 = Fetch(Solids, b + 6), d7 = Fetch(Solids, b + 7);
+    float rb = d0.w, A = d1.w, halfLen = d7.y;
+    float4 lit = LiquidShade(normalize(i.n), d3, d4, d5, d5.w, d6.x);
+    float4 acc = float4(lit.rgb * lit.a * i.c.x * A, lit.a * i.c.x * A);   // premultiplied
+
+    if (rb >= 1.1)   // the hard glint a pixel cannot hold on a small drop: a bright core in a soft halo for the key, a smaller cool one for the fill
+    {
+        float2 dir = d1.xy, perp = float2(-dir.y, dir.x), loc = i.d.xy;
+        float2 hk = normalize(Key.xyz + float3(0, 0, 1)).xy, hf = normalize(Fill.xyz + float3(0, 0, 1)).xy;
+        float g = max(0.75, rb * 0.30);
+        float2 kc = float2(dot(hk, dir) * halfLen * 0.93, dot(hk, perp) * rb * 0.93);
+        float dk = length(loc - kc);
+        float ka = rb < 4.0 ? 0.98 * saturate(1.0 - dk / (g * 1.25)) : GlintFall(dk, g * 0.55, g * 0.95, g * 1.7, 0.98, 0.55);
+        Over(acc, float3(1.00, 0.97, 0.88), ka * A);
+        if (rb >= 4.0)
+        {
+            float f = max(0.6, rb * 0.16);
+            float2 fc = float2(dot(hf, dir) * halfLen * 0.86, dot(hf, perp) * rb * 0.86);
+            Over(acc, float3(0.82, 0.93, 1.00), GlintFall(length(loc - fc), f * 0.6, f * 1.1, f * 1.9, 0.62, 0.30) * A);
+        }
+    }
+
+    float4 ov = d6.y >= 0.0 ? Fetch(Tubes, (uint)d6.y * 8u + 4u) : float4(0, 0, 0, 0);
+    float a = saturate(acc.a);
+    clip(a - 0.004);
+    float3 rgb = Recolour(acc.rgb / a, ov, true);
+    return float4(rgb * a, a);
+}
+
 float4 PSMain(V2P i) : SV_Target
 {
     float alpha = i.c.z;
@@ -1068,6 +1212,7 @@ float4 PSMain(V2P i) : SV_Target
 
     float2 dsp = fwidth(float2(i.d.w, i.b.w * max(i.d.z, 1.0)));  // skin footprint, taken outside the branches below (gradients need uniform flow)
     float2 dloc = fwidth(i.d.xy);                                 // an eye's footprint, in w
+    if (i.a.x > 6.5) return DropPixel(i);
     if (i.a.x > 5.5) return EyePixel(i, dloc);
     float3 n = normalize(i.n), smoothN = n;
     float kind = i.a.x, wet = i.a.z, tone = i.a.w;

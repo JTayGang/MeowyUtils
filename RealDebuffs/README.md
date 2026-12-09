@@ -31,7 +31,7 @@ Effects derive from `SceneEffect` and don't draw: they push primitives into an `
 | `Particles/ParticleSystem.cs` | `ParticleSystem`, `StrokeShed`, `Flames`/`FireDrift`, `MoteField` |
 | `Strokes/` | `Mesh.cs` (`MeshDraw`, `PathRows`), `Shading.cs` (`Matcap`, `StudioLighting`, `SurfacePresets`), `Strand.cs` (`StrandPath`, `VerletStrand`, `StrandRig`, `SceneStrokes`) |
 | `Materials/` | `Particles.cs` and `Regions.cs`: materials any effect can use |
-| `Systems/` | Simulations shared by a family of effects: `Liquid/` (`Liquid.cs` physics + shading + `PoolSurface`, `LiquidField`, `LiquidDraw`, `Goop`), `Coat/` (`Coat`, `CoatMatter`, `CoatSurface` + `CoatDraw` + `CoatAdhesion`), `Tunnel.cs`, `Sigil.cs`, `Whispers.cs` |
+| `Systems/` | Simulations shared by a family of effects: `Liquid/` (`Liquid.cs` physics + shading + `PoolSurface`, `LiquidField`, `LiquidDraw`, `Goop`: packs drops for the GPU, plus the pendant keyframes), `Coat/` (`Coat`, `CoatMatter`, `CoatSurface` + `CoatDraw` + `CoatAdhesion`), `Tunnel.cs`, `Sigil.cs`, `Whispers.cs` |
 | `EnvironmentLighting.cs`, `Gpu/GpuBatch.cs` | Shared game-light snapshot; the packed GPU frame and its material table |
 
 ### Primitives

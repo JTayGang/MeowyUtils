@@ -8,6 +8,7 @@ public sealed class GpuBatch
     public const int LinkFilmRows = 6, LinkFilmCols = 5, LinkFilmCells = 2 * LinkFilmRows * LinkFilmCols;  // a link's film: per half, rows along it by columns across the bar
     public const int ProfileSphere = 0, ProfileRing = 1, ProfileOval = 2, ProfileLink = 3, ProfileFist = 4, ProfileCandle = 5, ProfileEye = 6;
     public const int SolidFloats = 8;  // float4 per solid
+    public const int MaxDrops = 2048, DropFloats = 8, DropBase = MaxSolids * SolidFloats, DropVerts = 15 * 8 * 6;  // drops live in the solids texture after the solids, and have a grid of their own
     public const int KindSkin = 0, KindRope = 1, KindHorn = 2, KindPaint = 3;  // what a tube's rows are the cross-sections of
     public const int CupSegs = 32, CupRings = 23;           // cup tessellation: segments round, rings out from the skirt (small cups use fewer segments)
     public const float DepthRange = 20000f, LayerPx = 600f;  // depth of the pass in px; tube i sits i * LayerPx in front of the first
@@ -21,11 +22,11 @@ public sealed class GpuBatch
     // Cup, 6 x float4: (arc px, belt side +-1, radius px, tube index) then 18 film thicknesses in px (3 rows x 6 sectors, padded to 20)
     public readonly Vector4[] Cups = new Vector4[MaxCups * 6];
     // Solid, 8 x float4: (centre xyz, radius) (axis xyz, profile) (tangent xyz, material) (stretch, wet, tone, alpha) (group, rust, index, filmBase; -1 = none) then three float4 only some profiles read (an eye: gaze, light, size)
-    public readonly Vector4[] Solids = new Vector4[MaxSolids * SolidFloats];
+    public readonly Vector4[] Solids = new Vector4[MaxSolids * SolidFloats + MaxDrops * DropFloats];
     // Liquids the films are made of, 3 x float4 each: (thin rgb, opacity) (deep rgb, edge opacity) (gloss, caustic, env, absorb)
     public readonly Vector4[] Liquids = new Vector4[MaxFilms * 3];
 
-    public int RowCount, TubeCount, CupCount, SolidCount, LiquidCount, LinkFilmCount;
+    public int RowCount, TubeCount, CupCount, SolidCount, DropCount, LiquidCount, LinkFilmCount;
 
     /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
     public bool Ready;
@@ -34,7 +35,7 @@ public sealed class GpuBatch
     public Action<ImDrawListPtr>? Place;
     bool _placed;
 
-    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = LiquidCount = LinkFilmCount = 0; _placed = false; _shared.Clear(); }
+    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = 0; _placed = false; _shared.Clear(); }
 
     readonly List<(Vector4 Recolour, int Group)> _shared = new();
 
@@ -216,6 +217,35 @@ public sealed class GpuBatch
         Solids[s + 5] = new(gaze.X, gaze.Y, forward, time);
         Solids[s + 6] = new(light, 0f);
         Solids[s + 7] = new(size, px, toward.X, toward.Y);
+    }
+    public const int DropTeardrop = 0, DropPendant = 1, DropStub = 2;
+
+    /// One drop of liquid: a surface of revolution about an axis, its radius at each distance along it given by closed forms in the shader (VSDrop; see DropRadius).
+    /// Teardrop: Shape = (tip to bead centre, bead half-length, tail width, 0). Pendant: (anchor to bead centre, bead half-length, neck radius, flare radius). Stub: (length, radius, flare radius, 0).
+    public struct DropSpec
+    {
+        public Vector2 Start, Dir;        // where the axis begins (a tail tip, or the anchor) and its unit direction
+        public float Z, Radius, Alpha;    // layer, the bead's radius, overall opacity
+        public int Mode, Group;           // DropTeardrop/Pendant/Stub; the recolour group
+        public Vector4 Shape;
+        public float AttachFade;          // px over which a hanging drop fades in from its anchor (0: none)
+        public float BeadAt, HalfLen;     // where the bead's centre sits along the axis, and its half-length: where the glints go
+        public LiquidSpec Liquid;
+    }
+
+    public void AddDrop(in DropSpec d)
+    {
+        if (DropCount >= MaxDrops) return;
+        int s = DropBase + DropCount++ * DropFloats;
+        var l = d.Liquid;
+        Solids[s] = new(d.Start, d.Z, d.Radius);
+        Solids[s + 1] = new(d.Dir, d.Mode, d.Alpha);
+        Solids[s + 2] = d.Shape;
+        Solids[s + 3] = new(l.Thin, l.Opacity);
+        Solids[s + 4] = new(l.Deep, l.EdgeOpacity);
+        Solids[s + 5] = new(l.Gloss, l.Caustic, l.Env, l.Sheen);
+        Solids[s + 6] = new(l.Window, d.Group, d.AttachFade, 0f);
+        Solids[s + 7] = new(d.BeadAt, d.HalfLen, 0f, 0f);
     }
 }
 

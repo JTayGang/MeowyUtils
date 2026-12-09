@@ -204,7 +204,7 @@ public sealed class EffectManager
         _scene.Gpu.Ready = _gpu.Prepare((int)screenSize.X, (int)screenSize.Y);
         _scene.Gpu.Place = PlaceGpu; _gpuSize = screenSize;
         _renderer.Render(dl, _scene, screenSize, time, _config.GlobalIntensity);
-        if (_scene.Gpu.Ready && _scene.Gpu.TubeCount + _scene.Gpu.SolidCount > 0) _gpu.Render(_scene.Gpu, StudioLighting.Current, time);
+        if (_scene.Gpu.Ready && _scene.Gpu.TubeCount + _scene.Gpu.SolidCount + _scene.Gpu.DropCount > 0) _gpu.Render(_scene.Gpu, StudioLighting.Current, time);
     }
 
     void PlaceGpu(ImDrawListPtr dl) => dl.AddImage(_gpu.Texture, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);

@@ -27,11 +27,11 @@ internal sealed unsafe class GpuRenderer : IDisposable
     readonly IDalamudPluginInterface _pi;
     ID3D11Device? _device;
     ID3D11DeviceContext? _immediate, _deferred;
-    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsFull;
+    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull;
     ID3D11PixelShader? _ps, _psResolve;
     readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[5];            // rows, tubes, cups, solids, film
     readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[5];
-    static readonly uint[] DataHeight = { 16, 1, 6, 12, 16 };
+    static readonly uint[] DataHeight = { 16, 1, 6, 28, 16 };   // the solids' 12 rows, then the drops' 16
     ID3D11Buffer? _frameBody, _frameShadow, _materials, _liquids;
     ID3D11Texture2D? _msaa, _depth, _out;
     ID3D11RenderTargetView? _msaaRtv, _outRtv;
@@ -124,6 +124,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }
         if (b.CupCount > 0) { ctx.VSSetShader(_vsCup); ctx.DrawInstanced(CupVerts, (uint)b.CupCount, 0, 0); }
         if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
+        if (b.DropCount > 0) { ctx.VSSetShader(_vsDrop); ctx.DrawInstanced(GpuBatch.DropVerts, (uint)b.DropCount, 0, 0); }   // drops have a small grid of their own, and no shadow
 
         ctx.OMSetRenderTargets(_outRtv!, null);  // resolve: average the samples, hand ImGui straight alpha
         ctx.OMSetBlendState(_opaque); ctx.OMSetDepthStencilState(_depthOff);
@@ -179,6 +180,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _vsTube = _device.CreateVertexShader(Compile(source, "VSTube", "vs_5_0"));
         _vsCup = _device.CreateVertexShader(Compile(source, "VSCup", "vs_5_0"));
         _vsSolid = _device.CreateVertexShader(Compile(source, "VSSolid", "vs_5_0"));
+        _vsDrop = _device.CreateVertexShader(Compile(source, "VSDrop", "vs_5_0"));
         _vsFull = _device.CreateVertexShader(Compile(source, "VSFull", "vs_5_0"));
         _ps = _device.CreatePixelShader(Compile(source, "PSMain", "ps_5_0"));
         _psResolve = _device.CreatePixelShader(Compile(source, "PSResolve", "ps_5_0"));
@@ -315,7 +317,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out);
         Drop(ref _alphaBlend); Drop(ref _opaque); Drop(ref _depthOn); Drop(ref _depthOff); Drop(ref _raster);
         Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _materials); Drop(ref _liquids);
-        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve);
+        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve);
         for (int i = 0; i < 5; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
         Drop(ref _deferred); Drop(ref _device); _immediate = null; _w = _h = 0;
     }

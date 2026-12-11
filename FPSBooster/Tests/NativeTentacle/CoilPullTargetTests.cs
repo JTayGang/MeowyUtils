@@ -34,7 +34,8 @@ static class CoilPullTargetTests
             line, 3, new Vector3(5.0f, 5.0f, 5.0f), out _);
         T.Check("coil targeting rejects a stale or distant strand", rejectsDistant);
 
-        line[4] = new Vector3(float.NaN);
+        // NaN on the last node leaves segment 3-4 valid. (NaN on node 4 would poison both remaining segments.)
+        line[5] = new Vector3(float.NaN);
         bool skipsNonFinitePoint = TentacleVisualPullTargetSolver.TryFindNearestCoilPoint(
             line, 3, new Vector3(0.30f, 0.25f, 0.00f), out Vector3 finitePoint);
         T.Check("coil targeting ignores non-finite strand segments", skipsNonFinitePoint

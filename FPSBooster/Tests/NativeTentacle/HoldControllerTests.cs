@@ -1,0 +1,306 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using FPSBooster;
+
+namespace NativeTentacleTests;
+
+/// <summary>The render-hook pipeline in pure form: controller → solver → blend → retarget, in world space with a rotated, offset player.</summary>
+sealed class PipelineSim
+{
+    public const float Dt = 1f / 60f;
+    public readonly SyntheticHumanoid Body;
+    public readonly TentacleHoldController Controller = new();
+    public readonly TentacleSuspensionSolver Solver = new();
+    public readonly TentacleSuspensionSettings Settings = new();
+    public readonly TentacleBodyRetargeter Retargeter = new();
+    public readonly Vector3[] BaselineWorld = new Vector3[TentacleJoints.Count];
+    public readonly BodyMetrics Metrics;
+    public PlayerFrame Player;
+    public TentacleModelPose Work;
+    public Vector3[] PostedWorld = new Vector3[TentacleJoints.Count];
+    public float Time;
+    public float MaxBoneError;
+    public float MaxAnchorStep;
+    public readonly bool[] Holding = new bool[4];
+    private readonly Vector3[] _prevAnchors = new Vector3[4];
+    private readonly bool[] _hadAnchor = new bool[4];
+
+    public PipelineSim(float yaw, Vector3 position, float scale = 1f, LegLayout layout = LegLayout.KneeCalfPair, SpineParent spine = SpineParent.NHara)
+    {
+        Body = SyntheticHumanoid.Create(scale, layout: layout, spine: spine);
+        Body.Resolve(LegConvention.Auto, out _);
+        Player = new PlayerFrame { Position = position, Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw) };
+        Vector3[] model = Body.Joints(Body.Pose);
+        for (int i = 0; i < model.Length; i++) BaselineWorld[i] = ToWorld(model[i]);
+        Metrics = BodyMetrics.FromJoints(model);
+        Work = Body.Pose.Clone();
+        Array.Copy(BaselineWorld, PostedWorld, model.Length);
+        Solver.Reset(BaselineWorld);
+    }
+
+    public Vector3 ToWorld(Vector3 model) => Player.Position + Vector3.Transform(model, Player.Rotation);
+    public Vector3 ToModel(Vector3 world) => Vector3.Transform(world - Player.Position, Quaternion.Inverse(Player.Rotation));
+    public Vector3 Forward => Vector3.Transform(Vector3.UnitZ, Player.Rotation);
+    public Vector3 RootFor(int limb)
+    {
+        float angle = MathF.PI * 0.25f + limb * MathF.PI * 0.5f;
+        return Player.Position + new Vector3(MathF.Cos(angle), 0f, MathF.Sin(angle)) * 2.0f;
+    }
+
+    public Vector3 WorldOf(BodyJoint j) => ToWorld(Work.Position[Body.Rig[j]]);
+
+    public void Step()
+    {
+        Time += Dt;
+        Span<LimbHoldInput> input = stackalloc LimbHoldInput[4];
+        Span<Vector3> ends = stackalloc Vector3[4];
+        for (int i = 0; i < 4; i++)
+        {
+            input[i] = new LimbHoldInput { Holding = Holding[i], RootWorld = RootFor(i) };
+            ends[i] = WorldOf(TentacleHoldController.JointOf(i));
+        }
+        Controller.Update(Dt, Player, Metrics, input, ends);
+
+        for (int i = 0; i < 4; i++)
+        {
+            var h = Controller.Holds[i];
+            if (h.Active)
+            {
+                if (_hadAnchor[i]) MaxAnchorStep = MathF.Max(MaxAnchorStep, Vector3.Distance(h.Anchor, _prevAnchors[i]));
+                _prevAnchors[i] = h.Anchor; _hadAnchor[i] = true;
+            }
+            else _hadAnchor[i] = false;
+        }
+
+        if (!Controller.Active) { Solver.Invalidate(); Retargeter.Reset(); Work.CopyTransformsFrom(Body.Pose); Array.Copy(BaselineWorld, PostedWorld, BaselineWorld.Length); return; }
+
+        float floor = Player.Position.Y;
+        Solver.Step(Dt, BaselineWorld, Forward, Controller.Holds, floor, Controller.LimpScale, Settings);
+        MaxBoneError = MathF.Max(MaxBoneError, Solver.MaxBoneError());
+        Span<Vector3> blended = stackalloc Vector3[TentacleJoints.Count];
+        TentacleSuspensionSolver.Blend(BaselineWorld, Solver.Solved, Controller.BlendWeight, blended);
+        var model = new Vector3[TentacleJoints.Count];
+        for (int i = 0; i < model.Length; i++) model[i] = ToModel(blended[i]);
+        Work.CopyTransformsFrom(Body.Pose);
+        Retargeter.Apply(Work, Body.Pose, Body.Rig, model, Dt);
+        for (int i = 0; i < model.Length; i++) PostedWorld[i] = ToWorld(Work.Position[Body.Rig.Bone[i]]);
+    }
+
+    public void Run(float seconds) { int n = (int)MathF.Round(seconds / Dt); for (int i = 0; i < n; i++) Step(); }
+
+    public float LowestJointY()
+    {
+        float y = float.MaxValue;
+        for (int i = 0; i < PostedWorld.Length; i++) y = MathF.Min(y, PostedWorld[i].Y);
+        return y;
+    }
+
+    public Vector3 PostedOf(BodyJoint j) => PostedWorld[(int)j];
+}
+
+static class HoldControllerTests
+{
+    static PipelineSim New(float yaw = 0.8f) => new(yaw, new Vector3(100f, 12f, -40f));
+
+    static void Hold(PipelineSim sim, params int[] limbs) { foreach (int l in limbs) sim.Holding[l] = true; }
+
+    public static void Run()
+    {
+        T.Section("R. Hold controller + solver + retarget, end to end (player rotated and offset in the world)");
+        TwoWrists();
+        TwoAnkles();
+        WristAndAnkle();
+        FourPoint();
+        SingleWrist();
+        AddedMidLift();
+        ReleaseFall();
+        LoseOneWhileSuspended();
+        YawInvariance();
+        CalfHelperLayout();
+        EverySkeletonVariant();
+    }
+
+    static void TwoWrists()
+    {
+        var sim = New();
+        sim.Run(0.5f);
+        Hold(sim, 0, 1);
+        sim.Run(9f);
+        var c = sim.Controller;
+        T.Check("two wrists: suspended and locked", c.Phase == HoldPhase.Suspended && c.MovementLocked && c.SpeedScale == 0f, $"phase={c.Phase} lift={c.Lift:F2}");
+        float floor = sim.Player.Position.Y;
+        float lowest = sim.LowestJointY() - floor;
+        T.Check("two wrists: the body ends up about LiftHeight off the ground", lowest > 0.3f && lowest < 0.9f, $"lowest joint {lowest:F2} above the floor (target {c.Config.LiftHeight:F2} + foot)");
+        float anchorErr = MathF.Max(Vector3.Distance(sim.PostedOf(BodyJoint.WristL), c.Holds[0].Anchor), Vector3.Distance(sim.PostedOf(BodyJoint.WristR), c.Holds[1].Anchor));
+        T.Check("two wrists: the posed wrists sit on the tentacle anchors (so the coil follows the real limb)", anchorErr < 0.03f, $"worst={anchorErr * 100:F1} cm");
+        float chestY = sim.PostedOf(BodyJoint.Chest).Y, pelvisY = sim.PostedOf(BodyJoint.Pelvis).Y, wristY = sim.PostedOf(BodyJoint.WristL).Y;
+        T.Check("two wrists: hangs below the wrists, upright", wristY > chestY && chestY > pelvisY, $"wrist={wristY - floor:F2} chest={chestY - floor:F2} pelvis={pelvisY - floor:F2}");
+        T.Check("two wrists: bones intact", sim.MaxBoneError < 0.015f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void TwoAnkles()
+    {
+        var sim = New(-1.2f);
+        sim.Run(0.5f);
+        Hold(sim, 2, 3);
+        sim.Run(10f);
+        var c = sim.Controller;
+        float floor = sim.Player.Position.Y;
+        float headY = sim.PostedOf(BodyJoint.Head).Y, pelvisY = sim.PostedOf(BodyJoint.Pelvis).Y, ankleY = sim.PostedOf(BodyJoint.AnkleL).Y;
+        T.Check("two ankles: hung upside down (head lowest, ankles highest)", c.Phase == HoldPhase.Suspended && headY < pelvisY && pelvisY < ankleY,
+            $"phase={c.Phase} head={headY - floor:F2} pelvis={pelvisY - floor:F2} ankle={ankleY - floor:F2}");
+        T.Check("two ankles: head clears the ground", headY - floor > 0.25f, $"head {headY - floor:F2} above the floor");
+        float wristY = 0.5f * (sim.PostedOf(BodyJoint.WristL).Y + sim.PostedOf(BodyJoint.WristR).Y);
+        float shoulderY = 0.5f * (sim.PostedOf(BodyJoint.ShoulderL).Y + sim.PostedOf(BodyJoint.ShoulderR).Y);
+        T.Check("two ankles: arms hang down toward the ground", wristY < shoulderY - 0.25f, $"wrist={wristY - floor:F2} shoulder={shoulderY - floor:F2}");
+        T.Check("two ankles: bones intact", sim.MaxBoneError < 0.02f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void WristAndAnkle()
+    {
+        var sim = New(2.1f);
+        sim.Run(0.5f);
+        Hold(sim, 0, 3);
+        sim.Run(10f);
+        var c = sim.Controller;
+        float err = MathF.Max(Vector3.Distance(sim.PostedOf(BodyJoint.WristL), c.Holds[0].Anchor), Vector3.Distance(sim.PostedOf(BodyJoint.AnkleR), c.Holds[3].Anchor));
+        T.Check("wrist + opposite ankle: suspended with both limbs on their anchors", c.Phase == HoldPhase.Suspended && err < 0.04f, $"phase={c.Phase} err={err * 100:F1} cm");
+        T.Check("wrist + opposite ankle: the free limbs hang (free wrist and free ankle below their shoulder/hip)",
+            sim.PostedOf(BodyJoint.WristR).Y < sim.PostedOf(BodyJoint.ShoulderR).Y + 0.05f && sim.PostedOf(BodyJoint.AnkleL).Y < sim.PostedOf(BodyJoint.HipL).Y + 0.05f);
+        T.Check("wrist + opposite ankle: bones intact", sim.MaxBoneError < 0.02f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void FourPoint()
+    {
+        var sim = New(0.3f);
+        sim.Run(0.5f);
+        Hold(sim, 0, 1, 2, 3);
+        sim.Run(10f);
+        var c = sim.Controller;
+        float err = 0f;
+        for (int i = 0; i < 4; i++) err = MathF.Max(err, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), c.Holds[i].Anchor));
+        T.Check("four limbs: spread and suspended, every limb on its anchor", c.Phase == HoldPhase.Suspended && err < 0.05f, $"phase={c.Phase} worst={err * 100:F1} cm");
+        float span = Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.PostedOf(BodyJoint.WristR));
+        T.Check("four limbs: the arms are splayed wider than the shoulders", span > 0.8f, $"wrist span={span:F2}");
+        T.Check("four limbs: bones intact", sim.MaxBoneError < 0.03f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void SingleWrist()
+    {
+        var sim = New();
+        sim.Run(0.5f);
+        Hold(sim, 0);
+        sim.Run(4f);
+        var c = sim.Controller;
+        T.Check("one wrist: tugged, slowed, not lifted", (c.Phase == HoldPhase.Tugging) && c.Lift == 0f && !c.MovementLocked && MathF.Abs(c.SpeedScale - 0.72f) < 0.02f,
+            $"phase={c.Phase} lift={c.Lift:F2} speed={c.SpeedScale:F2} locked={c.MovementLocked}");
+        float tug = Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.BaselineWorld[(int)BodyJoint.WristL]);
+        T.Check("one wrist: the arm is pulled toward its tentacle", tug > 0.1f, $"wrist moved {tug * 100:F0} cm");
+        float slide = MathF.Max(Vector3.Distance(sim.PostedOf(BodyJoint.AnkleL), sim.BaselineWorld[(int)BodyJoint.AnkleL]), Vector3.Distance(sim.PostedOf(BodyJoint.AnkleR), sim.BaselineWorld[(int)BodyJoint.AnkleR]));
+        T.Check("one wrist: feet stay planted", slide < 0.15f, $"ankle moved {slide * 100:F0} cm");
+        T.Check("one wrist: bones intact", sim.MaxBoneError < 0.02f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void AddedMidLift()
+    {
+        var sim = New();
+        sim.Run(0.5f);
+        Hold(sim, 0, 1);
+        sim.Run(3.0f);
+        Hold(sim, 2);               // a third tentacle grabs an ankle while the player is rising
+        sim.Run(1.0f);
+        Hold(sim, 3);               // and a fourth
+        sim.Run(8f);
+        float maxStep = sim.Controller.Config.MaxAnchorSpeed * sim.Metrics.Scale * PipelineSim.Dt;
+        T.Check("tentacles joining mid-lift never teleport a limb (anchor step <= speed limit)", sim.MaxAnchorStep <= maxStep * 1.02f + 1e-4f,
+            $"max anchor step={sim.MaxAnchorStep * 100:F2} cm, limit={maxStep * 100:F2} cm");
+        T.Check("joining mid-lift: ends suspended with intact bones", sim.Controller.Phase == HoldPhase.Suspended && sim.MaxBoneError < 0.03f, $"phase={sim.Controller.Phase} bones={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void ReleaseFall()
+    {
+        var sim = New();
+        sim.Run(0.5f);
+        Hold(sim, 0, 1);
+        sim.Run(8f);
+        float high = sim.PostedOf(BodyJoint.Pelvis).Y;
+        sim.Holding[0] = sim.Holding[1] = false;
+        sim.Run(0.5f);
+        float falling = sim.PostedOf(BodyJoint.Pelvis).Y;
+        T.Check("releasing a suspended player: the body falls first", sim.Controller.Phase == HoldPhase.Releasing && falling < high - 0.2f, $"pelvis {high - sim.Player.Position.Y:F2}→{falling - sim.Player.Position.Y:F2}");
+        sim.Run(3f);
+        T.Check("then eases back to the animation and stops simulating", !sim.Controller.Active && sim.Controller.Phase == HoldPhase.Idle && !sim.Controller.MovementLocked,
+            $"phase={sim.Controller.Phase} blend={sim.Controller.BlendWeight:F2}");
+        float drift = 0f;
+        for (int i = 0; i < sim.Work.Count; i++) drift = MathF.Max(drift, Vector3.Distance(sim.Work.Position[i], sim.Body.Pose.Position[i]));
+        T.Check("after release the pose is exactly the animation again", drift < 1e-4f, $"drift={drift:E1}");
+        T.Check("the fall stays finite and skeleton-valid", sim.MaxBoneError < 0.03f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    static void LoseOneWhileSuspended()
+    {
+        var sim = New();
+        sim.Run(0.5f);
+        Hold(sim, 0, 1);
+        sim.Run(8f);
+        sim.Holding[1] = false;
+        sim.Run(4f);
+        var c = sim.Controller;
+        T.Check("losing one of two holds: the player is lowered, not dropped, and ends tugged by the remaining tentacle", c.Lift == 0f && c.Phase == HoldPhase.Tugging && !c.MovementLocked,
+            $"phase={c.Phase} lift={c.Lift:F2}");
+        float floor = sim.Player.Position.Y;
+        T.Check("losing one hold: the body returns near the ground without clipping through it", sim.LowestJointY() >= floor - 0.002f && sim.LowestJointY() - floor < 0.2f,
+            $"lowest={sim.LowestJointY() - floor:F2}");
+        T.Check("losing one hold: bones intact", sim.MaxBoneError < 0.03f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    /// <summary>If j_asi_c is a mid-calf helper (and d is the ankle), the whole pipeline must work unchanged.</summary>
+    static void CalfHelperLayout()
+    {
+        var sim = new PipelineSim(1.1f, new Vector3(-30f, 4f, 55f), 1f, LegLayout.CalfHelper);
+        T.Check("calf-helper skeleton resolves to the b/d chain", sim.Body.Rig.Convention == LegConvention.KneeIsBAnkleIsD, sim.Body.Rig.Report);
+        sim.Run(0.5f);
+        Hold(sim, 2, 3);
+        sim.Run(10f);
+        float floor = sim.Player.Position.Y;
+        float headY = sim.PostedOf(BodyJoint.Head).Y, pelvisY = sim.PostedOf(BodyJoint.Pelvis).Y, ankleY = sim.PostedOf(BodyJoint.AnkleL).Y;
+        T.Check("calf-helper skeleton: hung by the ankles, head down, clear of the floor", sim.Controller.Phase == HoldPhase.Suspended && headY < pelvisY && pelvisY < ankleY && headY - floor > 0.2f,
+            $"head={headY - floor:F2} pelvis={pelvisY - floor:F2} ankle={ankleY - floor:F2}");
+        T.Check("calf-helper skeleton: bones intact and the helper bone rides rigidly with the shin", sim.MaxBoneError < 0.02f, $"worst={sim.MaxBoneError * 100:F2}%");
+    }
+
+    /// <summary>The same two-wrist and two-ankle hangs must work on every plausible hierarchy and leg layout.</summary>
+    static void EverySkeletonVariant()
+    {
+        int failures = 0; string first = string.Empty; int runs = 0;
+        foreach (SpineParent spine in new[] { SpineParent.NHara, SpineParent.Pelvis })
+        foreach (LegLayout layout in new[] { LegLayout.KneeCalfPair, LegLayout.Standard, LegLayout.CalfHelper, LegLayout.ThighHelper })
+        foreach (float scale in new[] { 0.6f, 1f, 1.3f })
+        foreach (bool ankles in new[] { false, true })
+        {
+            runs++;
+            var sim = new PipelineSim(0.7f, new Vector3(5f, 2f, -3f), scale, layout, spine);
+            sim.Run(0.5f);
+            if (ankles) Hold(sim, 2, 3); else Hold(sim, 0, 1);
+            sim.Run(9f);
+            float floor = sim.Player.Position.Y;
+            bool good = sim.Controller.Phase == HoldPhase.Suspended && sim.MaxBoneError < 0.02f
+                && sim.LowestJointY() - floor > 0.2f * scale
+                && (ankles ? sim.PostedOf(BodyJoint.Head).Y < sim.PostedOf(BodyJoint.Pelvis).Y : sim.PostedOf(BodyJoint.Chest).Y > sim.PostedOf(BodyJoint.Pelvis).Y);
+            if (!good && failures++ == 0) first = $"{spine}/{layout}/x{scale}/{(ankles ? "ankles" : "wrists")}: phase={sim.Controller.Phase} bones={sim.MaxBoneError * 100:F1}% lowest={sim.LowestJointY() - floor:F2}";
+        }
+        T.Check($"all {runs} hierarchy × leg layout × size × hold combinations lift and hang correctly", failures == 0, failures == 0 ? "" : $"{failures} failed; first: {first}");
+    }
+
+    static void YawInvariance()
+    {
+        var a = New(0f);
+        var b = New(2.4f);
+        foreach (var sim in new[] { a, b }) { sim.Run(0.5f); Hold(sim, 0, 1); sim.Run(9f); }
+        Vector3 la = a.ToModel(a.PostedOf(BodyJoint.Pelvis)), lb = b.ToModel(b.PostedOf(BodyJoint.Pelvis));
+        Vector3 ha = a.ToModel(a.PostedOf(BodyJoint.Head)), hb = b.ToModel(b.PostedOf(BodyJoint.Head));
+        T.Check("the result in the player's own frame does not depend on which way the player faces", Vector3.Distance(la, lb) < 0.05f && Vector3.Distance(ha, hb) < 0.06f,
+            $"pelvis Δ={Vector3.Distance(la, lb) * 100:F1} cm head Δ={Vector3.Distance(ha, hb) * 100:F1} cm");
+    }
+}

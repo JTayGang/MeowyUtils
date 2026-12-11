@@ -1,3 +1,26 @@
+## 0.3.0.138 — Whole-body suspension pipeline
+
+**Architecture [Measured: unit-tested].** Render hook → read all model-space bones into `TentacleModelPose` → `TentacleHoldController` (anchors) → `TentacleSuspensionSolver` (world-space PBD, 20 joints) → `Blend` (grip/release ease) → `TentacleBodyRetargeter` (rigid subtree rotations) → write only dirty bones through the existing journaled `AccessBone`. A posed-limb snapshot is published after the write; the lab wraps tentacles around it. Anchors depend only on player frame, body proportions, tentacle roots and time, so the old coil → pull → limb → coil loop cannot form.
+
+**Pitfalls found while building it (each has a test).**
+1. Re-reading a *positional spring* as velocity (`v = dx/h`) makes it ~1/h too strong. Muscle tone, fold-side correction, hip cone and foot plant are drifts: they shift position and previous position together.
+2. Joint limits and contacts must be inelastic. Elastic PBD limits made a foot flick 48° in a frame at its ankle limit. Bone links stay elastic so pendulums keep their energy.
+3. A particle model has no axial DOF: legs wound around each other and unwound violently. Added hip-line↔ankle-line (65°), shoulder↔wrist (110°) and hip↔shoulder (50°) twist limits, applied gradually.
+4. A shortest-arc swing measured from the *baseline* direction is discontinuous near 180°, so the limb's roll flips. Upper limbs aim incrementally from last frame's rotation; lower segments and feet follow their parent with last frame's relative rotation and swing only the change.
+5. Aim short bones (neck ≈9 cm, foot ≈18 cm) by the solver's direction, never at an absolute point: a 2 cm FK offset becomes a 10–20° error.
+6. Twist about a near-straight limb is noise. Elbow/knee twist is weighted by the solved bend, rate-limited, and defaults to an anatomical fold direction (forearm +Z, shin −Z in model space).
+7. Chest→shoulder distance must be near-rigid: a clavicle swings the shoulder tangentially; radial "shrug" is not reproducible by a bone.
+
+**Leg bones.** [Measured] A live 4x report lists `Left shin (j_asi_d_l -> j_asi_c_l); segmentLength=0.410`; `n_hhiji -> n_hte` (forearm) is 0.220. A full-shin c→d puts c at the knee and d at the ankle (a c-ankle would give ~0.18, a mid-calf helper ~0.22). [Reported] SlappyGrabby `Interaction.cs` uses `j_asi_a`→`j_asi_b` as "hip to knee" (0.356), `TouchPresets.cs` has `KneePreset` on b, `FightPose.cs` groups {b,c} and {d,e}. [Inference] b and c are both at the knee, so the true hinge is the deeper one (c) and the original FPSBooster chain `a→c→d` was correct. Earlier notes in 0.3.0.138 claiming the old chain skipped the knee were wrong. The resolver tests `a,b,c,d`, `a,c,d,e`, `a,b,d,e` in that order (first plausible wins) and the report prints the lengths.
+
+**Hierarchy.** [Measured] `j_sebo_a` is not below `j_kosi` on a live Rue+ skeleton (the resolver reported it). [Inference] Both hang from `n_hara`. The rig makes no assumption about it: the root is the lowest common ancestor.
+
+**Retired.** Coil-directed pull (feedback), baseline-direction shortest-arc roll, per-limb endpoint-only IK as the default, DrawOffset lift as the default (kept behind the legacy toggle).
+
+**Not done.** Mesh-measured limb profiles (parse the worn `.mdl`s the way SlappyGrabby's `SkinPoints.cs` does) would capture clothing and body shape exactly; the catch is that race deformation is applied at runtime, so authoring-space vertices need the `human.pbd` deformer or a self-normalising profile. The parametric profile plus scene-depth embedding is the current approximation. Next-best step: expose per-limb girth overrides from a real mdl measurement.
+
+---
+
 ## 0.3.0.135 — Stronger adaptive visual limb pull
 
 - The 0.3.0.134 screenshot showed stable coil contact but minimal visible limb displacement. The direct cause in code was a fixed 0.18-yalm endpoint nudge toward the coil, independent of the actual endpoint-to-coil gap.

@@ -19,7 +19,7 @@ namespace FPSBooster;
 /// to the model-space skeleton for held forearms/shins. It never writes GameObject.Position,
 /// movement state, collision, or physics.
 /// </summary>
-public sealed unsafe class TentacleVisualLimbPose : IDisposable
+public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
 {
     private const string RenderSignature = "E8 ?? ?? ?? ?? 48 81 C3 ?? ?? ?? ?? BF ?? ?? ?? ?? 33 ED";
     private const int LivePoseScaleFactor1Offset = 0x2A0;
@@ -29,7 +29,8 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     private const float CaptureEaseSeconds = 0.22f;
     private const float ShoulderAssistRadians = 22f * MathF.PI / 180f;
 
-    public readonly record struct PoseRequest(bool Active, bool IsForearm, bool IsLeft, Vector3 CoilTargetWorld);
+    /// <summary>One held limb. RootWorld is the tentacle's ground root (drives the pre-lift tug direction); CoilTargetWorld is only used by the legacy limb IK.</summary>
+    public readonly record struct PoseRequest(bool Active, bool IsForearm, bool IsLeft, Vector3 CoilTargetWorld, Vector3 RootWorld = default);
 
     private readonly record struct WrittenTransform(hkQsTransformf Base, hkQsTransformf Result);
 
@@ -329,6 +330,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
             Array.Clear(_hasPullTarget, 0, _hasPullTarget.Length);
             Array.Clear(_hasStablePole, 0, _hasStablePole.Length);
             Array.Clear(_hasTargetKind, 0, _hasTargetKind.Length);
+            ResetSuspension();
             ClearBasePoseSnapshot("Character identity changed; rebuilding the unmodified animation-pose snapshot.");
             _lastPlayerAddress = player.Address;
             _lastDrawObjectAddress = drawObjectAddress;
@@ -381,6 +383,12 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
 
         PoseRequest[] requests = Volatile.Read(ref _requests);
         float dt = GetRenderDeltaTime();
+
+        // Whole-body suspension path (controller -> solver -> retargeter). When it owns the frame the legacy per-limb IK is skipped.
+        if (TryApplySuspension(player.Address, drawObjectAddress, skeleton, pose, boneMap,
+                rootPosition, rootRotation, rootScale, requests, dt))
+            return;
+
         bool hasWeightedTargets = false;
         for (int i = 0; i < TargetCount; i++)
         {
@@ -554,6 +562,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     private void ClearBasePoseSnapshot(string reason)
     {
         Volatile.Write(ref _basePoseSnapshot, null);
+        Volatile.Write(ref _posedSnapshot, null);
         Volatile.Write(ref _baselinePoseValidTargets, 0);
         Volatile.Write(ref _baselinePoseStatus, reason);
     }

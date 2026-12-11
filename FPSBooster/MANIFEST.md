@@ -1,3 +1,67 @@
+# FPSBooster 0.3.0.139 — Rig resolver fix (forked spine/pelvis), self-explaining failures
+
+**Root cause [Measured, from a live 4x report].** `rig: ok=False — Spine1 is not below Pelvis in this skeleton`. In the real skeleton `j_sebo_a` (spine) and `j_kosi` (pelvis) are siblings, not parent and child. 0.3.0.138 demanded a single pelvis ancestry, so the rig never resolved, the hook fell back to the legacy limb-only IK, and you saw legacy behavior: stop at four holds, no lift. My synthetic test skeleton had the same wrong assumption, which is why 287 tests could pass while the live skeleton failed.
+
+**Fix.**
+- The whole-body root is the lowest common ancestor of the rig bones (n_hara on a normal skeleton). Ancestry is required only inside the spine, the arms and the legs; the pelvis is no longer required to carry the spine.
+- Legs are chosen by a search over three layouts (`a,b,c,d`, `a,c,d,e`, `a,b,d,e`) using parent chains and thigh/shin/foot lengths; the deepest bone at the knee wins. The toe and the clavicles are optional, and a missing toe turns the foot into a point instead of failing.
+- Arms get a plausibility check on upper/lower lengths.
+- Every failure now prints the real parent of each rig bone (`j_sebo_a<-n_hara, j_kosi<-n_hara, ...`) plus the leg decision log, and the lab shows `Rig: OK` or `Rig: NOT RESOLVED` in plain words, so one pasted report is enough to diagnose a skeleton.
+- Tests: the synthetic skeleton now forks like the real one (default) and has your observed knee/calf pair; all 48 combinations of spine parent × leg layout × size (0.6×, 1×, 1.3×) × wrists/ankles lift and hang correctly through the full pipeline. **287 checks pass.** [Unverified in game] still applies to everything that touches the live skeleton.
+
+**What to look for after updating.** The report's `rig:` line should read `ok=True legs=KneeIsC ... root=n_hara (spine and pelvis fork at n_hara) ... knee=j_asi_c ankle=j_asi_d`. If it still says `NOT RESOLVED`, the `detail:` line now holds the hierarchy; paste it.
+
+---
+
+# FPSBooster 0.3.0.138 — Whole-body suspension, posed-limb skin wrap
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]** reasoned, **[Unverified in game]** needs the live client.
+
+## What changed
+
+- **Whole-body suspension pipeline** (new, default on): controller → position-based body solver → retargeter, running in the post-animation hook. Held wrists/ankles are pinned to the points their tentacles hold; the rest of the body hangs under gravity, with joint limits, elbow/knee fold sides, floor and torso collisions. One limb tugs; once `Limbs needed to lift` are gripped (default 2) the player is lifted: wrists → upright, ankles → upside down, mixed/four-point → splayed. Works with any subset of limbs.
+- **Stable twist.** The old hinge roll was derived from the lower segment projected off the upper axis, which is noise on a near-straight limb. The retargeter uses incremental, rotation-minimizing aims from last frame's rotation, applies elbow/knee twist only in proportion to how bent the joint is (and rate-limited), and aims short bones (neck, feet) by solver direction. Bone lengths cannot change: only rigid subtree rotations/translations are used.
+- **Skin-aware wrap** (new, default on): tapered elliptical cross-section sized from the live segment length (forearm tapers, calf bulges), oriented by the bone's actual roll, with a start angle and winding direction that persist in the limb's own frame. The tube sits slightly inside the skin (`Press into the skin`), and the existing scene-depth composite hides the buried part. The wrap follows the *posed* limb (snapshot published by the hook after its own writes), not the animation baseline.
+- **No coil → pull feedback.** Anchors come from the controller (player frame, body proportions, tentacle roots, time), never from the coil or the posed limb.
+- **Leg chain** [Measured, from a live 4x report; corrects an earlier draft of these notes]: `Left shin (j_asi_d_l -> j_asi_c_l); segmentLength=0.410` means `c` sits at the knee and `d` is the ankle, so the original `a → c → d` chain was right and the old shin wrap covered the whole shin, not the foot. SlappyGrabby puts the knee at `j_asi_b` (a→b = 0.356), so `b` and `c` are probably both at the knee (b the thigh's end, c the calf's start). The rig searches three layouts by topology and measured lengths, prefers the deeper knee bone, logs thigh/shin/foot, and lets you force one.
+- Optional, off by default, **[Unverified in game]**: scale movement input by the per-limb slowdown (`TentacleMovementInputLock.SetInputScale`).
+- Fixed a real bug in `TentacleVisualPullTargetSolver` (an out-of-range coil index was clamped onto the strand's last segment instead of being rejected) and a bad test beside it.
+- Legacy limb-only IK and DrawOffset lift are kept behind the `Solve the whole body` checkbox.
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleModelPose.cs` | New. Dalamud-free model-space pose with rigid subtree rotate/translate and dirty tracking. |
+| `TentacleBodyRig.cs` | New. 20-joint rig, bone-name map, hierarchy checks, leg-convention auto-detect, elbow/knee fold math. |
+| `TentacleSuspensionSolver.cs` | New. Position-based body solver (gravity scaled by limpness, pins, limits, inelastic contacts, twist limits). |
+| `TentacleBodyRetarget.cs` | New. Solved joints → bone rotations. |
+| `TentacleSkinWrap.cs` | New. Limb profile, wrap solver with persistent phase/winding. |
+| `TentacleHoldController.cs` | New. Grip/tug/lift/release choreography, template anchors, movement slowdown. |
+| `TentacleGrabDriver.cs` | `GrabTentacleDriver` moved out of the lab (so it can be tested); skin-wrap hooks added. |
+| `TentacleVisualLimbPose.Suspension.cs` | New partial. Havok read → pure pipeline → journaled write-back; posed-limb snapshot; hold status. |
+| `TentacleVisualLimbPose.cs` | `partial`; `PoseRequest.RootWorld`; branch into the suspension path; reset on identity change. |
+| `TentacleGrabLab.cs` | Posed-limb sampling, skin inputs per driver, hold-status-driven restraint, new UI, report lines. |
+| `TentacleMovementInputLock.cs` | Optional input scale (fail-open). |
+| `TentacleVisualPullTargetSolver.cs` | Out-of-range coil index is rejected. |
+| `Tests/NativeTentacle/*` | New: `SyntheticHumanoid`, `SuspensionTests`, `RetargetTests`, `SkinWrapTests`, `HoldControllerTests`, `DriverTests`. Fixed `CoilPullTargetTests`. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.138. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Notes. |
+
+## Validation
+
+- **[Measured]** .NET 8 SDK installed in the sandbox; the headless suite builds and **271 checks pass, 0 fail** (groups A–S). The test project was retargeted net10.0 → net8.0 for the run only; your csproj is unchanged. The two pre-existing failures in group K are fixed (one code bug, one bad test).
+- **[Measured]** On the real strand driver, a limb whose axis swings through the direction to the tentacle's root made the old coil jump 11.7 cm and spin 30.9°/frame; the new wrap: 0.7 cm and 2.6°/frame. On the pure wrap the same sweep: 11.9 cm → 0.5 cm.
+- **[Measured]** Synthetic humanoid (random bone orientations, 0.6×–1.3× scale, player rotated and offset): held wrists/ankles land within 2.5 cm of their anchors end to end (≈1 cm in the retargeter alone); solver bone lengths stay within 1%; every bone's distance to its parent is preserved to floating-point precision (≤1e-6 yalms), so skinning cannot stretch; per-frame bone rotation steps peak at 13–19° for wrist hoist and ankle inversion and 29° in the harshest wrist + opposite-ankle transition; release falls, then returns to the exact animation pose.
+- **[Measured]** The Havok/Dalamud glue (`TentacleVisualLimbPose*.cs`, `TentacleMovementInputLock.cs`, `TentacleGrabLab.cs`) type-checks against stubs that mirror the real `FFXIVClientStructs` signatures (read from the cloned repo). Every line I edited in the lab compiles clean (the stubs' own mismatches in untouched code are ignored).
+- **[Unverified in game]** Everything that touches the live skeleton. Please check, in this order: (1) the `rig:` line in the report shows the chosen `legs=` convention and plausible `thigh ≈ shin > foot` lengths (thigh ≈ 0.36–0.40, shin ≈ 0.40–0.45 on a Midlander-sized body); (2) hold one wrist, then two; (3) two ankles; (4) release; (5) culling at screen edges while lifted ~2 yalms (the body is moved in model space, not via DrawOffset); (6) nameplate/target ring stay at the ground position (expected); (7) cloth/hair physics reaction on lift and release.
+
+## Port to RealDebuffs
+
+Dalamud-free, no namespace dependencies beyond `FPSBooster` (rename the namespace): `TentacleModelPose`, `TentacleBodyRig`, `TentacleSuspensionSolver`, `TentacleBodyRetarget`, `TentacleSkinWrap`, `TentacleHoldController`, `TentacleGrabDriver` (+ `TentacleRig3D`, `TentacleGrabWrapSolver`, `TentacleVisualPullTargetSolver`). Host-only: `TentacleVisualLimbPose*.cs`, `TentacleMovementInputLock.cs`, the lab. The suspension/skin sections of `TentacleGrabLab.cs` are the template for settings UI.
+
+---
+
 # FPSBooster 0.3.0.137 — Stronger, anatomically constrained limb IK
 
 - Raises the optional `j_sako_<side>` clavicle assist cap to 22° so the shoulder contributes more visibly to arm pulls. Downward clavicle response remains attenuated to 20%.

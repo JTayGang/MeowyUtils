@@ -21,7 +21,7 @@ namespace FPSBooster;
 public sealed unsafe class TentacleGrabLab : IDisposable
 {
     private const int TentacleCount = 4;
-    private const int CenterlineNodes = 24;
+    private const int CenterlineNodes = GrabTentacleDriver.CenterlineNodes;
 
     private readonly IObjectTable _objects;
     private readonly IFramework _framework;
@@ -50,6 +50,16 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     private float _visualLiftHeight = 0.80f;
     private bool _pullLimbsVisually = true;
     private float _visualLimbPullDistance = 0.48f;
+    // Whole-body suspension (controller -> body solver -> retargeter, running in the render hook).
+    private bool _suspensionMode = true;
+    private readonly HoldConfig _holdConfig = new();
+    private readonly TentacleSuspensionSettings _bodySettings = new();
+    private LegConvention _legConvention = LegConvention.Auto;
+    private bool _useSkinWrap = true;
+    private float _skinGirth = 1f, _skinEmbed = 0.22f, _skinTurns = 1.25f, _skinStart = 0.26f, _skinEnd = 0.90f;
+    private bool _scaleInputByHolds;
+    private readonly LimbSkinProfile _forearmProfile = LimbSkinProfile.Forearm();
+    private readonly LimbSkinProfile _shinProfile = LimbSkinProfile.Shin();
     private bool _allFourHeld;
     private float _visualLiftProgress;
     private bool _visualLiftApplied;
@@ -173,10 +183,64 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.TextWrapped("Baseline sampling: " + _visualLimbPose.BaselinePoseStatus);
 
         ImGui.Separator();
+        ImGui.Text("Whole-body suspension (replaces the limb-only IK above)");
+        ImGui.Checkbox("Solve the whole body: pull, lift and hang the player from the held limbs", ref _suspensionMode);
+        ImGui.TextWrapped("Runs in the post-animation hook: a gravity/limb-limit body solver pins each held wrist or ankle to the point its tentacle is holding, then converts the result to bone rotations without changing bone lengths. Holds on one limb tug it; once enough limbs are gripped the player is lifted and hangs from them (wrists: upright; ankles: upside down; mixed and four-point holds splay). Needs the pose hook above. The old DrawOffset lift is unused in this mode.");
+        if (_suspensionMode)
+        {
+            int minSuspend = _holdConfig.MinLimbsToSuspend, minHalt = _holdConfig.MinLimbsToHalt;
+            ImGui.SliderInt("Limbs needed to lift the player##susp", ref minSuspend, 1, 4);
+            ImGui.SliderInt("Limbs needed to stop movement##susp", ref minHalt, 1, 4);
+            _holdConfig.MinLimbsToSuspend = minSuspend;
+            _holdConfig.MinLimbsToHalt = minHalt;
+            ImGui.Checkbox("Allow lifting##susp", ref _holdConfig.EnableSuspension);
+            ImGui.SliderFloat("Height of the lowest body part above the ground##susp", ref _holdConfig.LiftHeight, 0.0f, 1.6f, "%.2f yalms");
+            ImGui.SliderFloat("Lift duration##susp", ref _holdConfig.LiftSeconds, 0.8f, 8f, "%.1f s");
+            ImGui.SliderFloat("Grip tightening time##susp", ref _holdConfig.GripSeconds, 0.1f, 1.5f, "%.2f s");
+            ImGui.SliderFloat("Pre-lift tug toward the tentacle##susp", ref _holdConfig.TugDistance, 0f, 0.8f, "%.2f yalms");
+            ImGui.SliderFloat("Limb splay when several are held##susp", ref _holdConfig.Splay, 0f, 1.5f, "%.2f");
+            ImGui.SliderFloat("Slowdown per gripped limb##susp", ref _holdConfig.SlowPerLimb, 0f, 0.5f, "%.2f");
+            ImGui.Checkbox("Experimental: also scale movement input by that slowdown##susp", ref _scaleInputByHolds);
+            ImGui.TextDisabled("Walking is already forced while held; scaling input only helps if the game turns reduced stick/key magnitude into reduced speed (unverified).");
+            ImGui.SliderFloat("Gravity##susp", ref _bodySettings.Gravity, 1f, 20f, "%.1f");
+            ImGui.SliderFloat("Torso limpness##susp", ref _bodySettings.LimpTorso, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Head limpness##susp", ref _bodySettings.LimpHead, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Arm limpness##susp", ref _bodySettings.LimpArms, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Leg limpness##susp", ref _bodySettings.LimpLegs, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Swing damping (torso)##susp", ref _bodySettings.DampTorso, 0.2f, 8f, "%.1f /s");
+            ImGui.SliderFloat("Swing damping (limbs)##susp", ref _bodySettings.DampLimbs, 0.2f, 8f, "%.1f /s");
+            ImGui.Checkbox("Collide with the ground plane under the player##susp", ref _bodySettings.Floor);
+            ImGui.TextDisabled("Limpness: 0 = muscles hold the animated pose, 1 = dead weight. Torso and head stay partly tense so the body looks held, not boneless.");
+            int legs = (int)_legConvention;
+            ImGui.Text("Leg bones");
+            ImGui.RadioButton("Auto-detect##legs", ref legs, (int)LegConvention.Auto);
+            ImGui.RadioButton("hip a, knee b, ankle c, toe d##legs", ref legs, (int)LegConvention.KneeIsB);
+            ImGui.RadioButton("hip a, knee b, (c = calf helper) ankle d, toe e##legs", ref legs, (int)LegConvention.KneeIsBAnkleIsD);
+            ImGui.RadioButton("hip a, knee c, ankle d, toe e (the old chain)##legs", ref legs, (int)LegConvention.KneeIsC);
+            _legConvention = (LegConvention)legs;
+            ImGui.TextDisabled("Auto tries each layout in turn and keeps the first whose measured thigh/shin/foot lengths look like a leg and whose bones form a real parent chain. On a Rue+ skeleton c to d measures a full shin (0.41), so c sits at the knee and d is the ankle. The report prints the choice and the lengths.");
+            var hold = _visualLimbPose.GetHoldStatus();
+            if (hold == null) ImGui.TextWrapped("Rig: waiting for the first render frame.");
+            else if (hold.RigOk) ImGui.TextWrapped("Rig: OK · " + hold.Rig);
+            else ImGui.TextWrapped("Rig: NOT RESOLVED, so the legacy limb-only IK is in use. " + hold.Detail);
+            if (hold is { RigOk: true }) ImGui.TextWrapped("Suspension: " + hold.Detail);
+        }
+
+        ImGui.Separator();
+        ImGui.Text("Skin-aware wrap");
+        ImGui.Checkbox("Wrap the limb's real, posed surface (tapered elliptical cross-section)##skin", ref _useSkinWrap);
+        ImGui.SliderFloat("Limb girth##skin", ref _skinGirth, 0.5f, 2.0f, "×%.2f");
+        ImGui.SliderFloat("Press into the skin##skin", ref _skinEmbed, 0f, 0.6f, "%.2f of tube radius");
+        ImGui.SliderFloat("Coil turns##skin", ref _skinTurns, 0.6f, 3f, "%.2f");
+        ImGui.SliderFloat("Coil starts at##skin", ref _skinStart, 0.05f, 0.6f, "%.2f along the segment");
+        ImGui.SliderFloat("Coil ends at##skin", ref _skinEnd, 0.5f, 0.97f, "%.2f along the segment");
+        ImGui.TextDisabled("Radii come from segment length (so any race or height fits) and taper along the forearm / bulge at the calf. The tube sits slightly inside the skin; the scene-depth composite hides the buried part, which reads as pressing into flesh. The coil follows the posed limb's own roll and keeps its start angle and winding, so it no longer spins around the limb or flips when the limb inverts. Mesh-measured profiles (parsing the worn .mdl files) are not implemented.");
+
+        ImGui.Separator();
         ImGui.SliderFloat("World root ring radius", ref _rootRadius, 0.8f, 4.0f, "%.2f yalms");
         ImGui.SliderFloat("Reach activation radius", ref _activationRadius, 1.0f, 5.0f, "%.2f yalms");
         ImGui.SliderFloat("Release distance", ref _releaseDistance, 2.0f, 9.0f, "%.2f yalms");
-        ImGui.SliderFloat("Estimated limb surface radius", ref _coilRadius, 0.02f, 0.10f, "%.3f yalms");
+        ImGui.SliderFloat("Estimated limb surface radius (legacy wrap; × girth baseline for skin wrap)", ref _coilRadius, 0.02f, 0.10f, "%.3f yalms");
         ImGui.SliderFloat("Tentacle base radius", ref _baseRadius, 0.03f, 0.14f, "%.3f yalms");
         ImGui.TextDisabled("Wrap centerline radius = estimated limb surface radius + tentacle tube radius. Shins receive an 18% larger surface estimate.");
         ImGui.Checkbox("Force walk while at least one tentacle is holding", ref _forceWalkWhileHeld);
@@ -184,7 +248,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         ImGui.Separator();
         ImGui.Text("All-four restraint and visual suspension");
-        ImGui.Checkbox("Suppress normal movement input when all four tentacles are holding", ref _lockMovementWhenAllFourHeld);
+        ImGui.Checkbox("Suppress normal movement input at the restraint threshold (all four held in legacy mode; see 'Limbs needed to stop movement')", ref _lockMovementWhenAllFourHeld);
         ImGui.TextDisabled("Enabled by default. Ground input filtering zeros normal movement/turn axes only when the game's ordinary-input gates are active; flight filtering zeros its directional/vertical/turn axes. Knockbacks, server corrections, scripted displacement, teleports, and separate action inputs remain untouched. Stop Tentacle Grab for emergency release.");
         ImGui.Checkbox("Visually lift the character when all four tentacles are holding", ref _visualLiftWhenAllFourHeld);
         ImGui.SliderFloat("Visual-only lift height", ref _visualLiftHeight, 0.10f, 1.60f, "%.2f yalms");
@@ -447,10 +511,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             // DrawOffset is applied through the character's draw API, never through Position.
             // When movement restraint is requested, wait until both input hooks are actually
             // active before raising the rendered character.
-            bool shouldLift = _visualLiftWhenAllFourHeld && _allFourHeld
+            // (The whole-body suspension path moves the body through the pose itself; the old DrawOffset lift is then unused.)
+            bool shouldLift = !_suspensionMode && _visualLiftWhenAllFourHeld && _allFourHeld
                 && (!_lockMovementWhenAllFourHeld || _movementInputLock.IsLocked);
             AdvanceVisualLift(player, shouldLift, dt);
-            if (_allFourHeld && _visualLiftWhenAllFourHeld
+            if (!_suspensionMode && _allFourHeld && _visualLiftWhenAllFourHeld
                 && _lockMovementWhenAllFourHeld && !_movementInputLock.IsLocked)
                 _visualLiftStatus = "Waiting for the movement-input hooks to initialize; the character remains at its normal draw offset.";
             // Install the pose hook before sampling when visual IK is enabled. Its render callback
@@ -458,6 +523,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             // prevents the tentacles from following the limbs that they themselves pulled.
             if (_pullLimbsVisually && !_visualLimbPose.IsAvailable)
                 _visualLimbPose.EnsureInstalled();
+            PublishSuspensionOptions();
             SampleLimbTargets();
             Vector3 playerPosition = player.Position;
             bool anyHolding = false;
@@ -515,6 +581,19 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 if (hasTarget && _limbTargets[targetIndex].Definition.Label.Contains("shin", StringComparison.OrdinalIgnoreCase))
                     limbSurfaceRadius *= 1.18f;
 
+                bool skinWrap = hasTarget && _useSkinWrap && _limbTargets[targetIndex].HasFront;
+                if (skinWrap)
+                {
+                    bool shin = _limbTargets[targetIndex].Definition.Label.Contains("shin", StringComparison.OrdinalIgnoreCase);
+                    var skin = new SkinWrapSettings
+                    {
+                        Embed = _skinEmbed, Turns = _skinTurns, StartT = _skinStart, EndT = _skinEnd, Girth = _skinGirth * (_coilRadius / 0.040f),
+                        PhaseRate = 2.0f,
+                    };
+                    driver.SetSkin(_limbTargets[targetIndex].Front, shin ? _shinProfile : _forearmProfile, skin);
+                }
+                else driver.SetSkin(default, null, default);
+
                 driver.Step(dt, now, playerPosition, hasTarget, proximal, distal,
                     _activationRadius, _releaseDistance, limbSurfaceRadius, _baseRadius);
 
@@ -534,6 +613,22 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
             _allFourHeld = validHeldTargets == TentacleCount;
 
+            TentacleVisualLimbPose.HoldStatus? hold = _suspensionMode ? _visualLimbPose.GetHoldStatus() : null;
+            if (hold is { RigOk: true })
+            {
+                // The controller in the render hook decides the restraint: slow per gripped limb, stopped at the threshold or when lifted.
+                bool locked = hold.MovementLocked;
+                if (_forceWalkWhileHeld && anyHolding && !locked) ForceWalkState();
+                else RestoreWalkState();
+                if (_lockMovementWhenAllFourHeld) _movementInputLock.SetLocked(locked);
+                else _movementInputLock.SetLocked(false);
+                _movementInputLock.SetInputScale(_scaleInputByHolds && !locked ? hold.SpeedScale : 1f);
+                _restraintStatus = $"{hold.Phase}: {hold.Gripped} gripped · lift {hold.Lift:P0} · limp {hold.Limp:P0} · speed ×{hold.SpeedScale:F2}"
+                    + (locked ? " · movement stopped" : string.Empty);
+            }
+            else
+            {
+            _movementInputLock.SetInputScale(1f);
             // Keep the existing walk-while-grabbed behavior during partial restraint, but stop
             // forcing the walking flag once all four limbs are held and the full restraint begins.
             if (_forceWalkWhileHeld && anyHolding && !_allFourHeld)
@@ -561,6 +656,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 _movementInputLock.SetLocked(false);
                 _restraintStatus = $"Waiting for four valid holds ({validHeldTargets}/4 currently holding).";
             }
+            }
 
             PublishVisualLimbRequests();
         }
@@ -569,6 +665,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             StopTest("Tentacle Grab update failed; all strands were released. " + ex.GetBaseException().Message);
             _log.Warning(ex, "FPSBooster: Tentacle Grab Lab update failed; the test was stopped for safety.");
         }
+    }
+
+    private void PublishSuspensionOptions()
+    {
+        // Fresh clones every frame: the render thread keeps the reference it read and never sees a half-edited set.
+        _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
+        {
+            Enabled = _suspensionMode && _pullLimbsVisually,
+            Hold = _holdConfig.Clone(),
+            Solver = _bodySettings.Clone(),
+            Legs = _legConvention,
+        });
     }
 
     private void PublishVisualLimbRequests()
@@ -590,8 +698,10 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 bool isForearm = label.Contains("forearm", StringComparison.OrdinalIgnoreCase);
                 bool isLeft = label.StartsWith("Left", StringComparison.OrdinalIgnoreCase);
                 requests[targetIndex] = new TentacleVisualLimbPose.PoseRequest(
-                    true, isForearm, isLeft, _drivers[tentacle].GetVisualPullTarget(
-                        _limbTargets[targetIndex].ProximalWorld, _limbTargets[targetIndex].DistalWorld));
+                    true, isForearm, isLeft,
+                    _suspensionMode ? new Vector3(float.NaN) : _drivers[tentacle].GetVisualPullTarget(
+                        _limbTargets[targetIndex].ProximalWorld, _limbTargets[targetIndex].DistalWorld),
+                    _drivers[tentacle].RootWorld);
             }
         }
 
@@ -612,7 +722,22 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             string startStatus;
             string endStatus;
 
-            if (_visualLimbPose.IsAvailable)
+            target.HasFront = false;
+            if (_suspensionMode && _visualLimbPose.IsAvailable && _visualLimbPose.GetHoldStatus() is not { RigOk: false })
+            {
+                // Whole-body mode: wrap the limb as it is actually posed this frame (after our own changes), with its true roll.
+                hasStart = _visualLimbPose.TryGetPosedLimb(_playerAddress, isForearm, isLeft, out WrapLimb posed, out string posedStatus);
+                hasEnd = hasStart;
+                startStatus = endStatus = posedStatus;
+                if (hasStart)
+                {
+                    target.ProximalWorld = posed.Start;
+                    target.DistalWorld = posed.End;
+                    target.Front = posed.Front;
+                    target.HasFront = true;
+                }
+            }
+            else if (_visualLimbPose.IsAvailable)
             {
                 // Once the IK hook is active, never sample LivePose's post-IK result. The hook
                 // exposes a fresh snapshot captured after restoring our prior writes and before
@@ -669,6 +794,8 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         public TentacleLimbTarget Definition { get; }
         public Vector3 ProximalWorld;
         public Vector3 DistalWorld;
+        public Vector3 Front;
+        public bool HasFront;
         public bool IsValid;
         public float SegmentLength;
         public string FailureReason = string.Empty;
@@ -841,6 +968,15 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine("FPSBooster Tentacle Grab Lab");
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={TentacleCount}");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
+        sb.AppendLine($"suspensionMode={_suspensionMode}, skinWrap={_useSkinWrap} (girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}), legConvention={_legConvention}, inputScale={_movementInputLock.InputScale:F2}");
+        var holdReport = _visualLimbPose.GetHoldStatus();
+        if (holdReport != null)
+        {
+            sb.AppendLine($"hold: phase={holdReport.Phase}, gripped={holdReport.Gripped}, lift={holdReport.Lift:F2}, limp={holdReport.Limp:F2}, blend={holdReport.Blend:F2}, speedScale={holdReport.SpeedScale:F2}, movementLocked={holdReport.MovementLocked}, frames={holdReport.Frames}");
+            sb.AppendLine($"rig: ok={holdReport.RigOk} {holdReport.Rig}");
+            sb.AppendLine($"detail: {holdReport.Detail}");
+            sb.AppendLine($"pinLoad(forearmL,forearmR,shinL,shinR)={string.Join(", ", Array.ConvertAll(holdReport.PinLoad, v => v.ToString("F2")))}");
+        }
         foreach (var target in _limbTargets)
             sb.AppendLine($"Detected target: {target.Definition.Label} ({target.Definition.Proximal.Name} -> {target.Definition.Distal.Name}); valid={target.IsValid}; segmentLength={target.SegmentLength:F3}; failure={target.FailureReason}");
         if (_limbTargets.Count == 0)
@@ -891,246 +1027,4 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     private static bool IsFinite(Vector3 value)
         => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
-    /// <summary>World-space strand behavior; no native model or player-bone writes are involved.</summary>
-    private sealed class GrabTentacleDriver
-    {
-        private enum GrabState { Idle, Reaching, Holding, Releasing }
-
-        private readonly VerletStrand3 _strand = new(CenterlineNodes);
-        private readonly Vector3[] _guide = new Vector3[CenterlineNodes];
-        private readonly Vector3[] _holdFromGuide = new Vector3[CenterlineNodes];
-        private Vector3 _anchor;
-        private Vector3 _rootWorld;
-        private float _yaw;
-        private float _phase;
-        private float _stateAge;
-        private GrabState _state;
-        private bool _enabled;
-        private bool _blendIntoHold;
-        private int _wrapStartIndex;
-        private bool _hasWrapTarget;
-
-        public bool IsEnabled => _enabled;
-        public bool IsHolding => _state == GrabState.Holding && _enabled;
-        public bool IsReaching => _state == GrabState.Reaching && _enabled;
-        public bool IsEngaged => (_state == GrabState.Reaching || _state == GrabState.Holding) && _enabled;
-        public bool CanAcquire => _state == GrabState.Idle && _enabled;
-        /// <summary>Returns the current strand point nearest the held limb midpoint. Using the
-        /// actual coil contact region makes the visual IK pull toward the wrap, not all the way
-        /// toward the tentacle's distant world-space root.</summary>
-        public Vector3 GetVisualPullTarget(Vector3 limbProximal, Vector3 limbDistal)
-        {
-            if (!_hasWrapTarget) return new Vector3(float.NaN);
-            Vector3 midpoint = (limbProximal + limbDistal) * 0.5f;
-            return TentacleVisualPullTargetSolver.TryFindNearestCoilPoint(
-                _strand.Pos, _wrapStartIndex, midpoint, out Vector3 coilPoint)
-                ? coilPoint
-                : new Vector3(float.NaN);
-        }
-
-        public float DistanceToAnchor(Vector3 worldPosition) => Vector3.Distance(_anchor, worldPosition);
-        public float Phase => _phase;
-        public ReadOnlySpan<Vector3> Centerline => _strand.Pos;
-        public string Status => _enabled
-            ? $"{_state}; root=({_anchor.X:F1},{_anchor.Y:F1},{_anchor.Z:F1}); centerline={_strand.Count} nodes"
-            : "stopped";
-
-        public GrabTentacleDriver()
-        {
-            _strand.PinStart = true;
-            _strand.PinEnd = false;
-            _strand.Gravity = new Vector3(0f, -1.8f, 0f);
-            _strand.Drag = 5.5f;
-            _strand.Iterations = 14;
-            _strand.BendStiffness = 0.30f;
-        }
-
-        public void Start(Vector3 anchor, float yaw, float phase, float now)
-        {
-            _anchor = anchor;
-            _yaw = yaw;
-            _phase = phase;
-            _stateAge = 0f;
-            _state = GrabState.Idle;
-            _blendIntoHold = false;
-            _hasWrapTarget = false;
-            _enabled = true;
-            _rootWorld = anchor + Vector3.UnitY * 0.055f;
-            _strand.FloorY = anchor.Y;
-            BuildIdleGuide(now);
-            _strand.Place(_guide);
-            _strand.PinEnd = false;
-        }
-
-        public void Stop()
-        {
-            _enabled = false;
-            _state = GrabState.Idle;
-            _strand.PinEnd = false;
-        }
-
-        public void Step(float dt, float now, Vector3 playerPosition, bool hasLimb, Vector3 limbProximal,
-            Vector3 limbDistal, float activationRadius, float releaseDistance, float limbSurfaceRadius,
-            float tentacleBaseRadius)
-        {
-            if (!_enabled) return;
-            float safeDt = Math.Clamp(dt, 0f, 0.1f);
-            _stateAge += safeDt;
-
-            Vector3 midpoint = (limbProximal + limbDistal) * 0.5f;
-            float playerDistance = Vector3.Distance(_anchor, playerPosition);
-            float targetDistance = hasLimb ? Vector3.Distance(_anchor, midpoint) : float.PositiveInfinity;
-
-            switch (_state)
-            {
-                case GrabState.Idle:
-                    if (hasLimb && targetDistance <= activationRadius)
-                    {
-                        _state = GrabState.Reaching;
-                        _stateAge = 0f;
-                    }
-                    break;
-                case GrabState.Reaching:
-                    if (!hasLimb || playerDistance > releaseDistance)
-                    {
-                        _state = GrabState.Releasing;
-                        _stateAge = 0f;
-                    }
-                    else if (Vector3.Distance(_strand.Pos[CenterlineNodes - 1], limbDistal) < 0.24f || _stateAge >= 0.85f)
-                    {
-                        Array.Copy(_guide, _holdFromGuide, CenterlineNodes);
-                        _blendIntoHold = true;
-                        _state = GrabState.Holding;
-                        _stateAge = 0f;
-                    }
-                    break;
-                case GrabState.Holding:
-                    if (!hasLimb || playerDistance > releaseDistance)
-                    {
-                        _state = GrabState.Releasing;
-                        _stateAge = 0f;
-                    }
-                    break;
-                case GrabState.Releasing:
-                    if (Vector3.Distance(_strand.Pos[CenterlineNodes - 1], _guide[CenterlineNodes - 1]) < 0.30f)
-                    {
-                        _state = GrabState.Idle;
-                        _stateAge = 0f;
-                    }
-                    break;
-            }
-
-            if (_state == GrabState.Holding && !hasLimb)
-                _state = GrabState.Releasing;
-
-            switch (_state)
-            {
-                case GrabState.Reaching:
-                    BuildReachGuide(limbDistal);
-                    _strand.ShapeStiffness = 118f;
-                    _strand.Drag = 8f;
-                    _strand.BendStiffness = 0.46f;
-                    _strand.PinEnd = false;
-                    break;
-                case GrabState.Holding:
-                    BuildWrapGuide(limbProximal, limbDistal, limbSurfaceRadius, tentacleBaseRadius);
-                    if (_blendIntoHold)
-                    {
-                        float blend = Math.Clamp(_stateAge / 0.32f, 0f, 1f);
-                        blend = blend * blend * (3f - 2f * blend);
-                        for (int i = 0; i < CenterlineNodes; i++)
-                            _guide[i] = Vector3.Lerp(_holdFromGuide[i], _guide[i], blend);
-                        if (blend >= 0.999f)
-                            _blendIntoHold = false;
-                    }
-                    _strand.ShapeStiffness = 154f;
-                    _strand.Drag = 10f;
-                    // The old 0.68 bend resistance fought the tight curvature needed to encircle
-                    // a limb, flattening the helix into a broad hook. Let the guide drive the coil.
-                    _strand.BendStiffness = 0.06f;
-                    _strand.PinEnd = true;
-                    break;
-                case GrabState.Releasing:
-                    _blendIntoHold = false;
-                    BuildIdleGuide(now);
-                    _strand.ShapeStiffness = 92f;
-                    _strand.Drag = 7f;
-                    _strand.BendStiffness = 0.34f;
-                    _strand.PinEnd = false;
-                    break;
-                default:
-                    BuildIdleGuide(now);
-                    _strand.ShapeStiffness = 56f;
-                    _strand.Drag = 5.5f;
-                    _strand.BendStiffness = 0.28f;
-                    _strand.PinEnd = false;
-                    break;
-            }
-
-            _strand.Length = Math.Clamp(GuideLength(_guide), 0.35f, 5.5f);
-            // The approach is much longer than the coil. Uniform link lengths stretch the short
-            // wrap section open, so preserve the guide's actual spacing along every link.
-            _strand.SetRestLengths(_guide);
-            for (int i = 0; i < CenterlineNodes; i++)
-                _strand.Target[i] = _guide[i];
-            _strand.SetEnds(_rootWorld, _guide[CenterlineNodes - 1]);
-            _strand.Step(dt);
-        }
-
-        private void BuildIdleGuide(float now)
-        {
-            _hasWrapTarget = false;
-            Vector3 up = Vector3.UnitY;
-            Vector3 forward = Vector3.Transform(Vector3.UnitZ, Quaternion.CreateFromAxisAngle(Vector3.UnitY, _yaw));
-            Vector3 tip = _rootWorld + up * (0.42f + 0.08f * MathF.Sin(now * 1.1f + _phase)) + forward * 0.08f;
-            BuildBezier(_rootWorld, _rootWorld + up * 0.24f + forward * 0.10f,
-                tip - up * 0.10f, tip, _guide);
-        }
-
-        private void BuildReachGuide(Vector3 target)
-        {
-            _hasWrapTarget = false;
-            Vector3 delta = target - _rootWorld;
-            Vector3 direction = delta.LengthSquared() > 1e-6f ? Vector3.Normalize(delta) : Vector3.UnitZ;
-            Vector3 side = SafePerpendicular(direction);
-            Vector3 p1 = _rootWorld + Vector3.UnitY * 0.60f + direction * 0.25f + side * MathF.Sin(_phase) * 0.12f;
-            Vector3 p2 = target - direction * 0.34f + Vector3.UnitY * 0.22f;
-            BuildBezier(_rootWorld, p1, p2, target, _guide);
-        }
-
-        private void BuildWrapGuide(Vector3 proximal, Vector3 distal, float limbSurfaceRadius, float tentacleBaseRadius)
-        {
-            float expectedTubeRadius = tentacleBaseRadius * 0.78f;
-            _hasWrapTarget = TentacleGrabWrapSolver.TryBuild(_rootWorld, proximal, distal,
-                limbSurfaceRadius, expectedTubeRadius, _guide, out _, out _wrapStartIndex);
-            if (!_hasWrapTarget)
-                BuildReachGuide(distal);
-        }
-
-        private static void BuildBezier(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, Vector3[] output)
-        {
-            for (int i = 0; i < output.Length; i++)
-                output[i] = Cubic(p0, p1, p2, p3, i / (output.Length - 1f));
-        }
-
-        private static Vector3 Cubic(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
-        {
-            float u = 1f - t;
-            return u * u * u * p0 + 3f * u * u * t * p1 + 3f * u * t * t * p2 + t * t * t * p3;
-        }
-
-        private static float GuideLength(Vector3[] points)
-        {
-            float length = 0f;
-            for (int i = 1; i < points.Length; i++)
-                length += Vector3.Distance(points[i - 1], points[i]);
-            return length;
-        }
-
-        private static Vector3 SafePerpendicular(Vector3 direction)
-        {
-            Vector3 value = Vector3.Cross(direction, MathF.Abs(direction.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX);
-            return value.LengthSquared() > 1e-6f ? Vector3.Normalize(value) : Vector3.UnitX;
-        }
-    }
 }

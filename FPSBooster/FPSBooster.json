@@ -32,7 +32,7 @@
     "world-anchored"
   ],
   "InternalName": "FPSBooster",
-  "AssemblyVersion": "0.3.0.137",
+  "AssemblyVersion": "0.3.0.139",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "RepoUrl": "https://github.com/JTayGang/MeowyUtils",

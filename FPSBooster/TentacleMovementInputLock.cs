@@ -52,11 +52,14 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
     private RmiWalkInputEnabledDelegate? _walkInputEnabled2;
     private bool _initializationAttempted;
     private int _lockActive;
+    private int _scaleBits = BitConverter.SingleToInt32Bits(1f);
     private long _suppressedWalkFrames;
     private long _suppressedFlyFrames;
     private bool _disposed;
 
     public bool IsLocked => Volatile.Read(ref _lockActive) != 0;
+    /// <summary>Current ground/flight input multiplier (1 = unchanged). Only applied while not fully locked.</summary>
+    public float InputScale => BitConverter.Int32BitsToSingle(Volatile.Read(ref _scaleBits));
     public bool IsAvailable => _rmiWalkHook != null && _rmiFlyHook != null;
     public long SuppressedWalkFrames => Interlocked.Read(ref _suppressedWalkFrames);
     public long SuppressedFlyFrames => Interlocked.Read(ref _suppressedFlyFrames);
@@ -88,6 +91,24 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
 
         Volatile.Write(ref _lockActive, 1);
         Status = "Active; ground normal directional/turn axes are suppressed when ordinary-input gates pass, and flight directional/vertical/turn axes are suppressed. Forced/server displacement is not blocked.";
+        return true;
+    }
+
+    /// <summary>
+    /// Experimental: scales (rather than zeroes) ordinary movement input, e.g. 0.5 while a tentacle holds a limb.
+    /// Fail-open: 1 removes all filtering. Whether the game turns reduced magnitude into reduced speed is unverified.
+    /// </summary>
+    public bool SetInputScale(float scale)
+    {
+        if (_disposed) return false;
+        scale = Math.Clamp(float.IsFinite(scale) ? scale : 1f, 0f, 1f);
+        if (scale >= 0.999f)
+        {
+            Volatile.Write(ref _scaleBits, BitConverter.SingleToInt32Bits(1f));
+            return true;
+        }
+        if (!EnsureHooks()) return false;
+        Volatile.Write(ref _scaleBits, BitConverter.SingleToInt32Bits(scale));
         return true;
     }
 
@@ -155,9 +176,29 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
         _rmiWalkHook!.Original(self, sumLeft, sumForward, sumTurnLeft,
             haveBackwardOrStrafe, unknownA6, additiveInput);
 
-        if (Volatile.Read(ref _lockActive) == 0 || additiveInput != 0
-            || sumLeft == null || sumForward == null || sumTurnLeft == null)
+        if (additiveInput != 0 || sumLeft == null || sumForward == null || sumTurnLeft == null)
             return;
+        if (Volatile.Read(ref _lockActive) == 0)
+        {
+            float scale = InputScale;
+            if (scale < 0.999f)
+            {
+                try
+                {
+                    if (_walkInputEnabled1 != null && _walkInputEnabled2 != null
+                        && _walkInputEnabled1(self) && _walkInputEnabled2(self))
+                    {
+                        *sumLeft *= scale;
+                        *sumForward *= scale;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log.Warning(ex, "FPSBooster: movement-input scale check failed; passing input through.");
+                }
+            }
+            return;
+        }
 
         try
         {

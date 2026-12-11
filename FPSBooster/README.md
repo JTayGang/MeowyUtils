@@ -1,3 +1,11 @@
+## 0.3.0.139 — Whole-body suspension and skin-aware wrap (rig resolver fixed for real skeletons)
+
+- Tentacle Grab can now pull, lift and hang the player by whichever limbs are held: one limb tugs it; two or more lift it (wrists: upright; ankles: upside down; mixed or four-point: spread). The whole body shifts and swings under gravity instead of only the held hand or foot moving. Settings are under *Whole-body suspension*.
+- Tentacles wrap the limb as it is actually posed, using a tapered elliptical cross-section sized from the live skeleton, and they stay on the limb through twists and inversions.
+- The body rig auto-detects the skeleton's leg layout and hierarchy (the spine and pelvis fork on real skeletons) and says so in the lab and the report; failures list the real bone parents. Manual leg-layout override in the UI.
+- Render-only, as before: no GameObject.Position, hitbox, collision, velocity or physics writes. The legacy limb-only IK and DrawOffset lift remain available by turning off *Solve the whole body*.
+- Not yet verified in game; see MANIFEST.md for the check list.
+
 ## 0.3.0.137 — Stronger, anatomically constrained visual limb pull
 
 - Increased the optional `j_sako_<side>` clavicle assist to a 22° cap so the shoulder girdle contributes more visibly to a forearm pull. The downward clavicle response remains attenuated; the upper arm supplies most of a downward reach.

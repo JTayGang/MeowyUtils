@@ -1,3 +1,10 @@
+## 0.3.0.138 whole-body suspension
+
+- Hook structure unchanged: `OnRender` → restore last frame's journaled writes → read body pose → `ApplyVisualPose`. The suspension path is `TentacleVisualLimbPose.Suspension.cs` (`TryApplySuspension`), entered right after `GetRenderDeltaTime()`; when it returns true the legacy per-limb IK is skipped.
+- It reads every model-space bone (`ReadBoneModelSpace`), edits a pure copy, and writes only dirty bones with the existing `AccessBone` + `_frameStarts`/`_lastWrites` journal. Validation (finite check) happens before the first write.
+- Body translation (lifting) is carried by the pelvis/root subtree in model space, not `SetDrawOffset`. Watch culling/shadow bounds at ~2 yalms of lift.
+- Rig bones: `j_kosi, j_sebo_a/b/c, j_kubi, j_kao, j_ude_a/b_*, j_te_*, j_asi_a..e_*` (layout auto-selected); optional `n_hara`, `j_sako_*`. [Measured] `j_sebo_a` is not below `j_kosi`; the whole-body root is the lowest common ancestor (n_hara).
+
 # FPSBooster 0.3.0.134 — Test project target framework
 
 No native DLL/API changes in this version. The headless test project now targets `net10.0`; this is a test harness restore fix only.

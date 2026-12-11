@@ -25,7 +25,11 @@ public static class TentacleVisualPullTargetSolver
             || maximumDistance <= 0f)
             return false;
 
-        int first = Math.Clamp(coilStartIndex, 0, centerline.Length - 2);
+        // A start index past the last segment means there is no coil yet: report that instead of
+        // silently clamping onto the strand's final segment (which would target the approach tail).
+        if (coilStartIndex > centerline.Length - 2)
+            return false;
+        int first = Math.Max(coilStartIndex, 0);
         float bestDistanceSquared = float.PositiveInfinity;
         float maximumDistanceSquared = maximumDistance * maximumDistance;
 

@@ -1,3 +1,13 @@
+## 0.3.0.140 — Ragdoll body solver; the head, hair and face now follow the body
+
+- **Head fix.** FFXIV draws the face, hair, ears and hats as separate partial skeletons hung on body bones. The game places them before our post-animation edit, so when the body was lifted they stayed behind at the standing height (the head floating down by the pelvis in the report). They now move rigidly with the body bone they hang from, and are restored the next frame like the body's own writes. The `detail:` line lists them: `hung skeletons followed N [#1 on <bone>, <n> bones; ...]`.
+- **New body solver.** The point-particle solver and its heuristic retargeter are replaced by an 18-segment oriented ragdoll (XPBD, ~1000 Hz substeps, about 0.12 ms and no allocation per frame in the headless build). Each segment has a real orientation, so foot, hand and head direction are simulated rather than guessed afterwards. This removes the foot twisting/bending: the ankle can only flex and roll within anatomical ranges, and a toe can no longer orbit the shin.
+- **Muscles and struggling.** Every joint has a torque-limited muscle pulling toward the animated pose; *Muscle strength* scales them, the limpness sliders relax them, and *Struggle* adds bursts of effort (legs kicking, arms pulling, head shaking) that work against the grips without moving them.
+- **Pull down and pin to the ground.** *Pull down and pin to the ground* drags the held limbs onto the floor and lays the player on their back; floor contact has friction. Lift-and-hang is unchanged. The solver also accepts pins on the pelvis and chest (not yet used by the tentacle targeting).
+- Everything is solved relative to the player's feet. Raw world coordinates far from the map origin quantise to microns, which divided by a 1 ms substep is velocity noise that damping cannot remove (a hung body swung ±10 cm forever in a test at 100 m).
+- Render-only, as before: no GameObject.Position, hitbox, collision, velocity or physics writes.
+- Not yet verified in game; see MANIFEST.md.
+
 ## 0.3.0.139 — Whole-body suspension and skin-aware wrap (rig resolver fixed for real skeletons)
 
 - Tentacle Grab can now pull, lift and hang the player by whichever limbs are held: one limb tugs it; two or more lift it (wrists: upright; ankles: upside down; mixed or four-point: spread). The whole body shifts and swings under gravity instead of only the held hand or foot moving. Settings are under *Whole-body suspension*.

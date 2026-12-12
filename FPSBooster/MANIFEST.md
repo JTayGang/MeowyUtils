@@ -1,3 +1,44 @@
+# FPSBooster 0.3.0.140 — Ragdoll body solver, hung (face/hair/hat) skeletons follow the body
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## Why the head was in the wrong place
+
+**[Reported]** `FFXIVClientStructs` `PartialSkeleton.ConnectedParentBoneIndex` / `ConnectedBoneIndex`: the face, hair, ear and hat skeletons are separate `PartialSkeleton`s hung on body bones. SlappyGrabby's `Leash.cs` says the same thing in a comment (the other skeletons are placed off the body before posing, so they do not follow a bone moved afterwards; "the head and the bunny ears stayed up while the body bent"). **[Inference]** matches the screenshot exactly: the choker (a body mesh) is at the neck, the face and hair are down by the pelvis. The old code wrote only partial skeleton 0.
+
+**Fix.** After the body is written, every partial skeleton whose connected body bone moved is carried by that bone's change (rotation about its old position, then translation). Writes are journaled and undone next frame exactly like the body's. **[Measured]** unit tests check the connected bone lands on the posed bone and face bones keep their place on it.
+
+## Feet
+
+**[Inference, confirmed by the new tests]** The particle model fixed the ankle-to-toe distance and the knee-to-toe distance, which leaves the toe free to orbit the shin; the retargeter then rebuilt roll from last frame's rotation, which accumulates drift on a near-straight leg. The ragdoll gives every segment an orientation and a swing/twist range relative to its parent, measured from anatomical axes taken from the bind pose, so nothing is re-derived from positions. **[Measured]** across every hold scenario the solver's ankle twist peaks at 14° and its side roll at 11° (limits are widened only to what the animation itself does), and in the output skeleton a foot never points more than 10° out of its shin's plane (the test allows 26°).
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleRagdoll.cs` | New. The solver: 18 oriented segments, point joints, swing/twist limits with soft stops, muscles (torque-limited, measured in joint coordinates), struggle, balance while standing, floor contact with friction, collision of limbs against torso and each other, pin load in body weights. Replaces `TentacleSuspensionSolver.cs`. |
+| `TentacleRagdollRig.cs` | New. Bind-pose anatomical frames, skeleton → solver sampling, solver → bone rotations (clavicle swing plus at most 3 cm of shoulder shift), `Follow` for hung skeletons. Replaces `TentacleBodyRetarget.cs`. |
+| `TentacleHoldController.cs` | `HoldStyle` (Suspend / PinToGround) and the ground anchor templates. |
+| `TentacleVisualLimbPose.Suspension.cs` | Uses the ragdoll; reads the bind pose; follows and journals hung skeletons; diagnostics text refreshed ~2 Hz instead of formatting every frame. |
+| `TentacleVisualLimbPose.cs` | Hung-skeleton restore alongside the body journal. |
+| `TentacleGrabLab.cs` | Style radio, *Muscle strength*, *Struggle*, *Foot limpness*; `body:` report line. |
+| `Tests/NativeTentacle/*` | `SuspensionTests` and `RetargetTests` rewritten for the ragdoll; `HoldControllerTests` drives the ragdoll and adds ground-pin and smoothness checks; `SyntheticHumanoid` gains the measured Rue leg layout. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.140. |
+
+## Validation
+
+- **[Measured]** .NET 10 SDK, the headless suite: **314 checks pass, 0 fail.** New groups cover: idle pose untouched; a very different animation followed; two wrists / two ankles / four-point / one wrist / one ankle / wrist+opposite ankle (held joints within 0.13 cm of their anchors in the solver and 0.05 cm in the output skeleton, joints never apart by more than 0.6 cm, resting motion of the posed skeleton under 0.75 mm per frame, knees and elbows never bend backward, feet never twist, comes to rest); release and settle on the floor; struggle on and off; muscle strength resists gravity; chest pushed to the ground; 20–144 fps all settle to the same pose (this found and fixed a second, rolled-over rest state at 24–30 fps); 0.55× and 1.35× body size; cost and allocation; ground pin with all four, both wrists, both ankles; no bone turns more than 16° in a frame with the controller's own pacing; 60 skeleton hierarchy × leg layout × size × hold combinations including the measured Rue layout (a→b 0.356, b→c 0.062, c→d 0.394).
+- **[Measured]** `TentacleVisualLimbPose*.cs` and `TentacleGrabLab.cs` type-check with 0 errors against the real `Dalamud.dll` 15.0.4.2 and `FFXIVClientStructs.dll` from the Dalamud distribution (not stubs), so `PartialSkeleton.ConnectedParentBoneIndex`, `PartialSkeletonCount`, `GetHavokPose` and the `hkaPose` accessors are the real signatures. Types that need Vortice/Penumbra packages (not reachable from the sandbox) were stubbed for that check only.
+- **[Unverified in game]** Everything that touches the live client. Check in this order: (1) the report's `detail:` line shows `hung skeletons followed N [...]` with your face and hair partials, normally `on j_kao`; (2) in a two-ankle and a four-point hold the head sits on the neck and the hair hangs from it; (3) feet stay aligned with the shins while *Struggle* is up; (4) *Pull down and pin to the ground* lays the player on their back with wrists and ankles on the ground points; (5) nothing flickers at 60 and at 144 fps.
+
+## Known limits
+
+- Hair and tails that are physics-simulated by the game are carried rigidly with the head/pelvis; they are not re-simulated under the new gravity direction. Weapons and other attached objects were not examined. **[Unverified in game]**
+- Skirt and other cloth bones under the pelvis ride rigidly with it; legs can clip through them.
+- The legacy limb-only IK is still present behind *Solve the whole body*; it can be deleted once the ragdoll path is accepted.
+
+---
+
 # FPSBooster 0.3.0.139 — Rig resolver fix (forked spine/pelvis), self-explaining failures
 
 **Root cause [Measured, from a live 4x report].** `rig: ok=False — Spine1 is not below Pelvis in this skeleton`. In the real skeleton `j_sebo_a` (spine) and `j_kosi` (pelvis) are siblings, not parent and child. 0.3.0.138 demanded a single pelvis ancestry, so the rig never resolved, the hook fell back to the legacy limb-only IK, and you saw legacy behavior: stop at four holds, no lift. My synthetic test skeleton had the same wrong assumption, which is why 287 tests could pass while the live skeleton failed.

@@ -5,6 +5,15 @@ namespace FPSBooster;
 
 public enum HoldPhase { Idle, Gripping, Tugging, Rising, Suspended, Lowering, Releasing }
 
+/// <summary>Where held limbs are taken once enough are gripped.</summary>
+public enum HoldStyle
+{
+    /// <summary>Lifted off the ground and hung.</summary>
+    Suspend,
+    /// <summary>Dragged down and spread on the ground, on the back.</summary>
+    PinToGround,
+}
+
 /// <summary>Where the player stands. Rotation turns local space (+Z forward, +X left) into world; Position is at the feet.</summary>
 public struct PlayerFrame
 {
@@ -52,6 +61,7 @@ public sealed class HoldConfig
     public HoldConfig Clone() => (HoldConfig)MemberwiseClone();
 
     public bool EnableSuspension = true;
+    public HoldStyle Style = HoldStyle.Suspend;
     /// <summary>How many gripped limbs are needed before the player is lifted.</summary>
     public int MinLimbsToSuspend = 2;
     /// <summary>How many gripped limbs stop movement entirely (fewer only slow it).</summary>
@@ -240,6 +250,19 @@ public sealed class TentacleHoldController
         float legAngle = (four ? 30f : (ankles == 2 && wrists == 0) ? 10f : 18f) * splay * (MathF.PI / 180f);
 
         float legLen = m.LegLength * 0.985f, armLen = m.ArmLength * 0.985f;
+        if (cfg.Style == HoldStyle.PinToGround)
+        {
+            // Head toward the back of the player (-Z), feet forward, so a standing body is taken down onto its back.
+            float arm = 40f * splay * (MathF.PI / 180f), leg = 16f * splay * (MathF.PI / 180f);
+            for (int i = 0; i < Limbs; i++)
+            {
+                float s = IsLeft(i) ? 1f : -1f;
+                templates[i] = IsForearm(i)
+                    ? new Vector3(s * (m.ShoulderHalf + armLen * MathF.Sin(arm)), 0.04f * m.Scale, -(m.PelvisToShoulder + armLen * MathF.Cos(arm)))
+                    : new Vector3(s * (m.HipHalf + legLen * MathF.Sin(leg)), 0.07f * m.Scale, legLen * MathF.Cos(leg));
+            }
+            return;
+        }
         // Pelvis height so that the lowest part of the body clears the ground by LiftHeight.
         float pelvisY = inverted
             ? m.PelvisToHeadTop + cfg.LiftHeight

@@ -1,3 +1,16 @@
+## 0.3.0.140 — Ragdoll body solver
+
+**Architecture [Measured: unit-tested].** Render hook → read model-space bones into `TentacleModelPose` → `TentacleRagdollRig.Sample` (anatomical segment frames from the bind pose, carried by each bone's rotation) → `TentacleHoldController` (anchors) → `TentacleRagdoll.Step` (18 oriented segments, XPBD) → `TentacleRagdollRig.Apply` (a bone rotation per segment, clavicle swing, subtree FK) → journaled write → hung partial skeletons follow the bodies bones they hang from.
+
+**Pitfalls found while building it (each has a test).**
+1. Solve in a frame relative to the player. At world (100, 12, -40) float positions quantise to ~8 µm; `v = dx/h` with h = 1/960 s turns that into ~1 cm/s of noise per substep, a random push that drag cannot remove. A hung body kept swinging ±10 cm; relative to the player it settles to 0.06 cm, identically at the map origin and at (-910, 45, 733). More substeps made it worse, which is how it was recognised.
+2. A muscle that pulls along the quaternion shortest arc to the animated pose is discontinuous near 180°. With arms overhead and the animated pose at the sides, a violent flip at 24–30 fps left the upper arms rolled 150–180° in a second, stable rest state (head and spine curled 56° away from the 60 fps result). Measuring the muscle error in joint coordinates (flex, twist, side; twist wrapped) removes the second state: 12–144 fps all land on the same pose.
+3. Fixed-rate joint damping rings on light distal segments (a 2.5 kg upper arm on a ~13 N·m/rad muscle is ~4 Hz at damping ratio ~0.07). Damping is derived from stiffness and the joint's reduced inertia (0.7 of critical) with a small floor.
+4. A rigid joint limit against a rigid pin keeps twisting a limb when the grips are nearly infeasible (a wrist held 46 cm from the opposite ankle). Soft stops with friction settle it.
+5. Every contact needs a point on every segment that can reach the floor (the shoulder had none: it ended 8 cm underground after a release). Contact heights never exceed what the animation itself has.
+6. The swing/twist twist coordinate of a shoulder reaches ±90° for an arm raised overhead (Codman's paradox); its range is ±120° with the cone limited to 140°.
+7. A clavicle swings the shoulder tangentially only; the radial part is limited to 3 cm in both solver and output so the skin is not stretched further.
+
 ## 0.3.0.138 — Whole-body suspension pipeline
 
 **Architecture [Measured: unit-tested].** Render hook → read all model-space bones into `TentacleModelPose` → `TentacleHoldController` (anchors) → `TentacleSuspensionSolver` (world-space PBD, 20 joints) → `Blend` (grip/release ease) → `TentacleBodyRetargeter` (rigid subtree rotations) → write only dirty bones through the existing journaled `AccessBone`. A posed-limb snapshot is published after the write; the lab wraps tentacles around it. Anchors depend only on player frame, body proportions, tentacle roots and time, so the old coil → pull → limb → coil loop cannot form.

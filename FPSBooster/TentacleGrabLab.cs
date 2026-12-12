@@ -184,8 +184,8 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         ImGui.Separator();
         ImGui.Text("Whole-body suspension (replaces the limb-only IK above)");
-        ImGui.Checkbox("Solve the whole body: pull, lift and hang the player from the held limbs", ref _suspensionMode);
-        ImGui.TextWrapped("Runs in the post-animation hook: a gravity/limb-limit body solver pins each held wrist or ankle to the point its tentacle is holding, then converts the result to bone rotations without changing bone lengths. Holds on one limb tug it; once enough limbs are gripped the player is lifted and hangs from them (wrists: upright; ankles: upside down; mixed and four-point holds splay). Needs the pose hook above. The old DrawOffset lift is unused in this mode.");
+        ImGui.Checkbox("Solve the whole body: pull, lift, hang or pin the player by the held limbs", ref _suspensionMode);
+        ImGui.TextWrapped("Runs in the post-animation hook: an 18-segment ragdoll with joint ranges and muscles pins each held wrist or ankle to the point its tentacle is holding. Face, hair, ears and hat skeletons are carried with the head. Holds on one limb tug it; once enough limbs are gripped the player is lifted, or dragged down onto their back. Needs the pose hook above. The old DrawOffset lift is unused in this mode.");
         if (_suspensionMode)
         {
             int minSuspend = _holdConfig.MinLimbsToSuspend, minHalt = _holdConfig.MinLimbsToHalt;
@@ -193,7 +193,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.SliderInt("Limbs needed to stop movement##susp", ref minHalt, 1, 4);
             _holdConfig.MinLimbsToSuspend = minSuspend;
             _holdConfig.MinLimbsToHalt = minHalt;
-            ImGui.Checkbox("Allow lifting##susp", ref _holdConfig.EnableSuspension);
+            ImGui.Checkbox("Allow lifting / pinning##susp", ref _holdConfig.EnableSuspension);
+            int style = (int)_holdConfig.Style;
+            ImGui.RadioButton("Lift and hang##susp", ref style, (int)HoldStyle.Suspend);
+            ImGui.SameLine();
+            ImGui.RadioButton("Pull down and pin to the ground##susp", ref style, (int)HoldStyle.PinToGround);
+            _holdConfig.Style = (HoldStyle)style;
             ImGui.SliderFloat("Height of the lowest body part above the ground##susp", ref _holdConfig.LiftHeight, 0.0f, 1.6f, "%.2f yalms");
             ImGui.SliderFloat("Lift duration##susp", ref _holdConfig.LiftSeconds, 0.8f, 8f, "%.1f s");
             ImGui.SliderFloat("Grip tightening time##susp", ref _holdConfig.GripSeconds, 0.1f, 1.5f, "%.2f s");
@@ -202,15 +207,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.SliderFloat("Slowdown per gripped limb##susp", ref _holdConfig.SlowPerLimb, 0f, 0.5f, "%.2f");
             ImGui.Checkbox("Experimental: also scale movement input by that slowdown##susp", ref _scaleInputByHolds);
             ImGui.TextDisabled("Walking is already forced while held; scaling input only helps if the game turns reduced stick/key magnitude into reduced speed (unverified).");
+            ImGui.SliderFloat("Muscle strength##susp", ref _bodySettings.Muscle, 0.2f, 2.5f, "×%.2f");
+            ImGui.SliderFloat("Struggle##susp", ref _bodySettings.Struggle, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Gravity##susp", ref _bodySettings.Gravity, 1f, 20f, "%.1f");
             ImGui.SliderFloat("Torso limpness##susp", ref _bodySettings.LimpTorso, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Head limpness##susp", ref _bodySettings.LimpHead, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Arm limpness##susp", ref _bodySettings.LimpArms, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Leg limpness##susp", ref _bodySettings.LimpLegs, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Foot limpness##susp", ref _bodySettings.LimpFeet, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Swing damping (torso)##susp", ref _bodySettings.DampTorso, 0.2f, 8f, "%.1f /s");
             ImGui.SliderFloat("Swing damping (limbs)##susp", ref _bodySettings.DampLimbs, 0.2f, 8f, "%.1f /s");
             ImGui.Checkbox("Collide with the ground plane under the player##susp", ref _bodySettings.Floor);
-            ImGui.TextDisabled("Limpness: 0 = muscles hold the animated pose, 1 = dead weight. Torso and head stay partly tense so the body looks held, not boneless.");
+            ImGui.TextDisabled("Limpness: 0 = muscles hold the animated pose, 1 = nearly dead weight. Muscle strength scales every joint; Struggle adds bursts of effort against the hold.");
             int legs = (int)_legConvention;
             ImGui.Text("Leg bones");
             ImGui.RadioButton("Auto-detect##legs", ref legs, (int)LegConvention.Auto);
@@ -969,6 +977,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={TentacleCount}");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"suspensionMode={_suspensionMode}, skinWrap={_useSkinWrap} (girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}), legConvention={_legConvention}, inputScale={_movementInputLock.InputScale:F2}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {

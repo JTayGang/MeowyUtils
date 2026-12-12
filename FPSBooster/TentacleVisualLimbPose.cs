@@ -276,6 +276,7 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
         if (player == null || player.Address == 0)
         {
             _lastWrites.Clear();
+            _hungWrites.Clear();
             _lastPlayerAddress = 0;
             _lastDrawObjectAddress = 0;
             _lastSkeletonAddress = 0;
@@ -291,6 +292,7 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
         if (gameObject == null || gameObject->DrawObject == null)
         {
             _lastWrites.Clear();
+            _hungWrites.Clear();
             _lastDrawObjectAddress = 0;
             _lastSkeletonAddress = 0;
             _lastPoseAddress = 0;
@@ -307,6 +309,7 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
         if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount == 0)
         {
             _lastWrites.Clear();
+            _hungWrites.Clear();
             _lastDrawObjectAddress = drawObjectAddress;
             _lastSkeletonAddress = 0;
             _lastPoseAddress = 0;
@@ -361,6 +364,7 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
         // ReadBoneModelSpace mirrors SlappyGrabby's read strategy: peek ModelPose while synchronized,
         // and use AccessBoneModelSpace only as the necessary unsynchronized fallback.
         RestoreLastWrites(pose);
+        RestoreHungWrites(skeleton);
         if (pose->ModelInSync == 0)
         {
             ClearBasePoseSnapshot("Body Havok model pose is not synchronized; waiting for a clean animation pose.");
@@ -1038,23 +1042,25 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
 
     private void RestoreLastWrites(HavokPose* pose = null)
     {
-        if (_lastWrites.Count == 0) return;
+        if (_lastWrites.Count == 0 && _hungWrites.Count == 0) return;
         if (pose == null)
         {
             var player = _objects.LocalPlayer;
-            if (player == null || player.Address == 0) { _lastWrites.Clear(); _lastPoseAddress = 0; return; }
+            if (player == null || player.Address == 0) { _lastWrites.Clear(); _hungWrites.Clear(); _lastPoseAddress = 0; return; }
             GameObjectStruct* obj = (GameObjectStruct*)player.Address;
-            if (obj == null || obj->DrawObject == null) { _lastWrites.Clear(); _lastPoseAddress = 0; return; }
+            if (obj == null || obj->DrawObject == null) { _lastWrites.Clear(); _hungWrites.Clear(); _lastPoseAddress = 0; return; }
             CharacterBase* characterBase = (CharacterBase*)obj->DrawObject;
             Skeleton* currentSkeleton = characterBase->Skeleton;
             if (player.Address != _lastPlayerAddress || (nint)obj->DrawObject != _lastDrawObjectAddress
                 || currentSkeleton == null || (nint)currentSkeleton != _lastSkeletonAddress)
             {
                 _lastWrites.Clear();
+                _hungWrites.Clear();
                 _lastDrawObjectAddress = (nint)obj->DrawObject;
                 _lastPoseAddress = 0;
                 return;
             }
+            RestoreHungWrites(currentSkeleton);
             pose = GetBodyPose(currentSkeleton, _lastPoseAddress);
         }
         if (pose == null) return;
@@ -1226,6 +1232,7 @@ public sealed unsafe partial class TentacleVisualLimbPose : IDisposable
             try { _renderHook?.Dispose(); } catch { }
             _renderHook = null;
             _lastWrites.Clear();
+            _hungWrites.Clear();
             _lastDrawObjectAddress = 0;
             _lastPoseAddress = 0;
         }

@@ -59,13 +59,19 @@ public sealed unsafe partial class TentacleVisualLimbPose
     private bool _sWasActive;
     private long _sFrames;
     private readonly TentacleHoldController _controller = new();
-    private readonly TentacleSuspensionSolver _solver = new();
-    private readonly TentacleBodyRetargeter _retargeter = new();
-    private readonly Vector3[] _sBaselineWorld = new Vector3[TentacleJoints.Count];
+    private readonly TentacleRagdoll _ragdoll = new();
+    private TentacleRagdollRig? _sRagdollRig;
+    private readonly RagdollAnimation _sAnimation = new();
     private readonly Vector3[] _sPostedWorld = new Vector3[TentacleJoints.Count];
-    private readonly Vector3[] _sBlendedWorld = new Vector3[TentacleJoints.Count];
-    private readonly Vector3[] _sModelJoints = new Vector3[TentacleJoints.Count];
     private readonly float[] _sPinLoad = new float[TargetCount];
+    private string _sHungReport = string.Empty;
+    private string _sDetail = string.Empty;
+    private HoldPhase _sDetailPhase;
+
+    // Face, hair, ears and hats are separate partial skeletons hung on body bones; their writes are journaled like the body's.
+    private readonly record struct HungWrite(nint Pose, hkQsTransformf Base, hkQsTransformf Result);
+    private readonly Dictionary<(int Partial, int Bone), HungWrite> _hungWrites = new();
+    private hkQsTransformf[] _hungScratch = new hkQsTransformf[256];
 
     public void SetSuspensionOptions(SuspensionOptions? options) => Volatile.Write(ref _suspensionOptions, options);
 
@@ -104,9 +110,10 @@ public sealed unsafe partial class TentacleVisualLimbPose
     private void ResetSuspension()
     {
         _controller.Reset();
-        _solver.Invalidate();
-        _retargeter.Reset();
+        _ragdoll.Invalidate();
+        _hungWrites.Clear();
         _sRig = null;
+        _sRagdollRig = null;
         _sRigTried = false;
         _sBaseline = null;
         _sWork = null;
@@ -139,10 +146,10 @@ public sealed unsafe partial class TentacleVisualLimbPose
             _sSkeleton = (nint)pose->Skeleton;
             _sBoneCount = count;
             _sRig = null;
+            _sRagdollRig = null;
             _sRigTried = false;
             _controller.Reset();
-            _solver.Invalidate();
-            _retargeter.Reset();
+            _ragdoll.Invalidate();
         }
 
         TentacleModelPose baseline = _sBaseline, work = _sWork;
@@ -172,6 +179,9 @@ public sealed unsafe partial class TentacleVisualLimbPose
                     i => boneNames[i] ?? ("#" + i), options.Legs, out BodyRig rig, out string failure))
             {
                 _sRig = rig;
+                _sRagdollRig = new TentacleRagdollRig(rig, ReadBindPose(pose, rig, baseline));
+                _sHungReport = DescribeHungSkeletons(skeleton, boneNames);
+                _ragdoll.Invalidate();
                 _sRigFailure = string.Empty;
             }
             else
@@ -183,13 +193,13 @@ public sealed unsafe partial class TentacleVisualLimbPose
             }
         }
         BodyRig rigMap = _sRig!;
+        TentacleRagdollRig ragdollRig = _sRagdollRig!;
 
+        RagdollAnimation animation = _sAnimation;
+        ragdollRig.Sample(baseline, rootPosition, rootRotation, rootScale, animation);
         for (int j = 0; j < TentacleJoints.Count; j++)
-        {
-            _sBaselineWorld[j] = ModelToWorld(baseline.Position[rigMap.Bone[j]], rootPosition, rootRotation, rootScale);
-            if (!IsFinite(_sBaselineWorld[j])) return false;
-        }
-        BodyMetrics metrics = BodyMetrics.FromJoints(_sBaselineWorld);
+            if (!IsFinite(animation.Joint[j])) return false;
+        BodyMetrics metrics = BodyMetrics.FromJoints(animation.Joint);
 
         // Requests: one per held limb; the controller owns grip, tug, lift and release timing.
         Span<LimbHoldInput> input = stackalloc LimbHoldInput[TentacleHoldController.Limbs];
@@ -197,7 +207,7 @@ public sealed unsafe partial class TentacleVisualLimbPose
         for (int limb = 0; limb < TentacleHoldController.Limbs; limb++)
         {
             BodyJoint joint = TentacleHoldController.JointOf(limb);
-            ends[limb] = _sWasActive ? _sPostedWorld[(int)joint] : _sBaselineWorld[(int)joint];
+            ends[limb] = _sWasActive ? _sPostedWorld[(int)joint] : animation.World(joint);
         }
         for (int slot = 0; slot < requests.Length; slot++)
         {
@@ -209,52 +219,142 @@ public sealed unsafe partial class TentacleVisualLimbPose
 
         _controller.Config = options.Hold;
         _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = rootRotation }, metrics, input, ends);
-        PublishHoldStatus(true, string.Empty);
 
         bool wrote = false;
-        string detail = _controller.Phase.ToString();
         if (_controller.Active)
         {
-            Vector3 forward = Vector3.Transform(Vector3.UnitZ, rootRotation);
-            _solver.Step(dt, _sBaselineWorld, forward, _controller.Holds, rootPosition.Y, _controller.LimpScale, options.Solver);
-            TentacleSuspensionSolver.Blend(_sBaselineWorld, _solver.Solved, _controller.BlendWeight, _sBlendedWorld);
-            for (int j = 0; j < TentacleJoints.Count; j++)
-                _sModelJoints[j] = WorldToModel(_sBlendedWorld[j], rootPosition, rootRotation, rootScale);
-
+            _ragdoll.Step(dt, animation, _controller.Holds, rootPosition.Y, _controller.LimpScale, options.Solver);
             work.CopyTransformsFrom(baseline);
-            TentacleBodyRetargeter.Result result = _retargeter.Apply(work, baseline, rigMap, _sModelJoints, dt);
-            if (result.Ok)
+            float miss = ragdollRig.Apply(work, baseline, _ragdoll, animation, rootRotation, rootScale, _controller.BlendWeight);
+            wrote = WriteSuspensionPose(pose, work);
+            if (wrote)
             {
-                wrote = WriteSuspensionPose(pose, work);
+                int hung = FollowHungSkeletons(skeleton, baseline, work);
                 for (int j = 0; j < TentacleJoints.Count; j++)
                     _sPostedWorld[j] = ModelToWorld(work.Position[rigMap.Bone[j]], rootPosition, rootRotation, rootScale);
                 for (int limb = 0; limb < TargetCount; limb++)
-                    _sPinLoad[limb] = _solver.PinLoad[(int)TentacleHoldController.JointOf(limb)];
-                detail = $"{_controller.Phase} · bone error {_solver.MaxBoneError() * 100f:F2}% · joint error {result.MaxJointError * 100f:F1} cm";
-            }
-            else
-            {
-                work.CopyTransformsFrom(baseline);
-                detail = "retarget failed: " + result.Failure;
+                    _sPinLoad[limb] = _ragdoll.PinLoad[(int)TentacleHoldController.JointOf(limb)];
+                // Formatting allocates, so the diagnostic text is refreshed a few times a second only.
+                if (_sFrames % 30 == 0 || _sDetailPhase != _controller.Phase || _sDetail.Length == 0)
+                {
+                    _sDetailPhase = _controller.Phase;
+                    _sDetail = $"{_controller.Phase} ({options.Hold.Style}) · joint gap {_ragdoll.MaxJointGap() * 100f:F1} cm · limb miss {miss * rootScale.X * 100f:F1} cm · hung skeletons followed {hung} [{_sHungReport}]";
+                    Volatile.Write(ref _status, $"Suspension pose active · {_sDetail} · {_frameTouched.Count} body bones journaled.");
+                }
             }
         }
         else
         {
-            _solver.Invalidate();
-            _retargeter.Reset();
+            _ragdoll.Invalidate();
+            Array.Clear(_sPinLoad);
+        }
+        if (!wrote)
+        {
             work.CopyTransformsFrom(baseline);
+            for (int j = 0; j < TentacleJoints.Count; j++) _sPostedWorld[j] = animation.Joint[j] + animation.Origin;
+            if (_sWasActive || _sFrames % 30 == 0)
+            {
+                _sDetail = string.Empty;
+                Volatile.Write(ref _status, "Suspension pipeline idle; the animation pose is untouched.");
+            }
         }
         _sWasActive = wrote;
-        if (!wrote) Array.Copy(_sBaselineWorld, _sPostedWorld, _sBaselineWorld.Length);
 
         PublishPosedSnapshot(playerAddress, drawObjectAddress, skeleton, pose, rigMap, baseline, work, rootPosition, rootRotation, rootScale);
-        PublishHoldStatus(true, detail);
+        PublishHoldStatus(true, wrote ? _sDetail : _controller.Phase.ToString());
         Interlocked.Increment(ref _sFrames);
         if (wrote) Interlocked.Increment(ref _poseFrames);
-        Volatile.Write(ref _status, wrote
-            ? $"Suspension pose active · {detail} · {_frameTouched.Count} model-space bones journaled."
-            : "Suspension pipeline idle; the animation pose is untouched.");
         return true;
+    }
+
+    /// <summary>The skeleton's bind pose for the rig bones; anatomical joint axes come from it, not from the animation.</summary>
+    private static TentacleModelPose ReadBindPose(HavokPose* pose, BodyRig rig, TentacleModelPose animated)
+    {
+        TentacleModelPose bind = animated.Clone();
+        foreach (int bone in rig.Bone)
+        {
+            if (!TryGetReferenceModelTransform(pose, bone, out Vector3 position, out Quaternion rotation))
+                return animated.Clone();
+            bind.Position[bone] = position;
+            bind.Rotation[bone] = rotation;
+        }
+        return bind;
+    }
+
+    private static string DescribeHungSkeletons(Skeleton* skeleton, string?[] bodyNames)
+    {
+        var parts = new List<string>();
+        for (int p = 1; p < skeleton->PartialSkeletonCount && p < 32; p++)
+        {
+            int on = skeleton->PartialSkeletons[p].ConnectedParentBoneIndex;
+            HavokPose* hung = skeleton->PartialSkeletons[p].GetHavokPose(0);
+            if (hung == null || hung->Skeleton == null) continue;
+            string name = (uint)on < (uint)bodyNames.Length ? bodyNames[on] ?? ("#" + on) : "none";
+            parts.Add($"#{p} on {name}, {hung->Skeleton->Bones.Length} bones");
+        }
+        return parts.Count == 0 ? "no partials" : string.Join("; ", parts);
+    }
+
+    private int FollowHungSkeletons(Skeleton* skeleton, TentacleModelPose baseline, TentacleModelPose work)
+    {
+        int followed = 0;
+        for (int p = 1; p < skeleton->PartialSkeletonCount && p < 32; p++)
+        {
+            int on = skeleton->PartialSkeletons[p].ConnectedParentBoneIndex;
+            if ((uint)on >= (uint)work.Count || !work.Dirty[on]) continue;
+            HavokPose* hung = skeleton->PartialSkeletons[p].GetHavokPose(0);
+            if (hung == null || !HasPoseStorage(hung)) continue;
+            int count = hung->Skeleton->Bones.Length;
+            if (count <= 0 || count > 4096) continue;
+            if (_hungScratch.Length < count) _hungScratch = new hkQsTransformf[count];
+
+            // Read everything first: writing a parent must not change what a child reads back.
+            bool readable = true;
+            for (int i = 0; i < count && readable; i++)
+            {
+                hkQsTransformf* bone = ReadBoneModelSpace(hung, i);
+                if (bone == null) readable = false;
+                else _hungScratch[i] = *bone;
+            }
+            if (!readable) continue;
+
+            for (int i = 0; i < count; i++)
+            {
+                hkQsTransformf before = _hungScratch[i], after = before;
+                var position = new Vector3(before.Translation.X, before.Translation.Y, before.Translation.Z);
+                Quaternion rotation = ReadRotation(before);
+                TentacleRagdollRig.Follow(baseline.Position[on], baseline.Rotation[on], work.Position[on], work.Rotation[on],
+                    ref position, ref rotation);
+                if (!IsFinite(position) || !TentaclePoseMath.IsFinite(rotation)) continue;
+                after.Translation.X = position.X; after.Translation.Y = position.Y; after.Translation.Z = position.Z;
+                after.Rotation.X = rotation.X; after.Rotation.Y = rotation.Y; after.Rotation.Z = rotation.Z; after.Rotation.W = rotation.W;
+                hkQsTransformf* target = AccessBone(hung, i);
+                if (target == null) continue;
+                *target = after;
+                _hungWrites[(p, i)] = new HungWrite((nint)hung, before, after);
+            }
+            followed++;
+        }
+        return followed;
+    }
+
+    /// <summary>Undoes last frame's hung-skeleton writes wherever the game has not already replaced them.</summary>
+    private void RestoreHungWrites(Skeleton* skeleton)
+    {
+        if (_hungWrites.Count == 0) return;
+        if (skeleton != null && skeleton->PartialSkeletons != null)
+            foreach (var entry in _hungWrites)
+            {
+                (int p, int i) = entry.Key;
+                if (p >= skeleton->PartialSkeletonCount) continue;
+                HavokPose* hung = skeleton->PartialSkeletons[p].GetHavokPose(0);
+                if ((nint)hung != entry.Value.Pose || !HasPoseStorage(hung) || i >= hung->Skeleton->Bones.Length) continue;
+                hkQsTransformf* current = ReadBoneModelSpace(hung, i);
+                if (current == null || !NearlyEqual(*current, entry.Value.Result)) continue;
+                hkQsTransformf* writable = AccessBone(hung, i);
+                if (writable != null) *writable = entry.Value.Base;
+            }
+        _hungWrites.Clear();
     }
 
     /// <summary>Writes every changed bone through the journaled accessor. Validates first so a bad frame writes nothing.</summary>

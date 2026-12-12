@@ -16,6 +16,8 @@ enum LegLayout
     ThighHelper,
     /// <summary>a hip, b knee, c mid-calf helper, d ankle, e toe.</summary>
     CalfHelper,
+    /// <summary>The measured live Rue report: a to b 0.356, b to c 0.062, c to d 0.394, d to e 0.118.</summary>
+    RueLive,
 }
 
 /// <summary>Where j_sebo_a (the spine) hangs. The real skeleton forks it from the pelvis, both under n_hara.</summary>
@@ -79,6 +81,12 @@ sealed class SyntheticHumanoid
                     Add("j_asi_c_" + side, "j_asi_b_" + side, new Vector3(0.10f * sx, 0.55f, 0.03f));
                     Add("j_asi_d_" + side, "j_asi_c_" + side, new Vector3(0.10f * sx, 0.10f, -0.01f));
                     if (toes) Add("j_asi_e_" + side, "j_asi_d_" + side, new Vector3(0.10f * sx, 0.04f, 0.17f));
+                    break;
+                case LegLayout.RueLive:
+                    Add("j_asi_b_" + side, "j_asi_a_" + side, new Vector3(0.10f * sx, 0.574f, 0.02f));
+                    Add("j_asi_c_" + side, "j_asi_b_" + side, new Vector3(0.10f * sx, 0.512f, 0.03f));
+                    Add("j_asi_d_" + side, "j_asi_c_" + side, new Vector3(0.10f * sx, 0.118f, -0.01f));
+                    Add("j_asi_e_" + side, "j_asi_d_" + side, new Vector3(0.10f * sx, 0.068f, 0.10f));
                     break;
                 case LegLayout.Standard:
                     Add("j_asi_b_" + side, "j_asi_a_" + side, new Vector3(0.10f * sx, 0.55f, 0.03f));
@@ -152,6 +160,7 @@ static class RigTests
             (LegLayout.Standard, LegConvention.KneeIsB, "j_asi_b", "j_asi_c"),
             (LegLayout.CalfHelper, LegConvention.KneeIsBAnkleIsD, "j_asi_b", "j_asi_d"),
             (LegLayout.ThighHelper, LegConvention.KneeIsC, "j_asi_c", "j_asi_d"),
+            (LegLayout.RueLive, LegConvention.KneeIsC, "j_asi_c", "j_asi_d"),
         })
         {
             var h = SyntheticHumanoid.Create(layout: layout, spine: spine);

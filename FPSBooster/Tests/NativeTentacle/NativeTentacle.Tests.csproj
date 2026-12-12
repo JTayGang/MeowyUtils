@@ -26,8 +26,8 @@
     <Compile Include="../../TentacleLimbIkMath.cs" />
     <Compile Include="../../TentacleModelPose.cs" />
     <Compile Include="../../TentacleBodyRig.cs" />
-    <Compile Include="../../TentacleSuspensionSolver.cs" />
-    <Compile Include="../../TentacleBodyRetarget.cs" />
+    <Compile Include="../../TentacleRagdoll.cs" />
+    <Compile Include="../../TentacleRagdollRig.cs" />
     <Compile Include="../../TentacleSkinWrap.cs" />
     <Compile Include="../../TentacleHoldController.cs" />
     <Compile Include="../../TentacleGrabDriver.cs" />

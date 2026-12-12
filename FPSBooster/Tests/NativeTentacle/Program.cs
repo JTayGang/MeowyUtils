@@ -20,6 +20,7 @@ static class Program
         if (only is "all" or "retarget") RetargetTests.Run();
         if (only is "all" or "skin") SkinWrapTests.Run();
         if (only is "all" or "hold") HoldControllerTests.Run();
+        if (only is "all" or "pose") PoseTests.Run();
         if (only is "all" or "driver") DriverTests.Run();
         Console.WriteLine($"\n{T.Pass} passed, {T.Fail} failed");
         return T.Fail == 0 ? 0 : 1;

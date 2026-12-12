@@ -18,10 +18,18 @@ sealed class PipelineSim
     public readonly Vector3[] BaselineWorld = new Vector3[TentacleJoints.Count];
     public readonly BodyMetrics Metrics;
     public PlayerFrame Player;
+    /// <summary>The animation the player is playing, as a function of time. Null means standing still.</summary>
+    public Func<float, TentacleModelPose>? Animate;
+    /// <summary>What the game's animation says this frame (before the solver touches it).</summary>
+    public TentacleModelPose Anim;
+    /// <summary>Simulate the whole body at full strength regardless of what is held (how version 0.3.0.140 behaved).</summary>
+    public bool FullBodyAlways;
     public TentacleModelPose Work;
     public Vector3[] PostedWorld = new Vector3[TentacleJoints.Count];
     public float Time;
     public float MaxGap;
+    /// <summary>Times the solver fell back to the animation because it produced a non-finite value (must stay 0).</summary>
+    public int Resets;
     public float MaxAnchorStep;
     public readonly bool[] Holding = new bool[4];
     private readonly Vector3[] _prevAnchors = new Vector3[4];
@@ -31,11 +39,13 @@ sealed class PipelineSim
     {
         Body = SyntheticHumanoid.Create(scale, layout: layout, spine: spine);
         Body.Resolve(LegConvention.Auto, out _);
+        Controller.Config.PoseVariety = 0f; // the fixed layout, unless a test asks for variety
         Player = new PlayerFrame { Position = position, Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw) };
         Map = new TentacleRagdollRig(Body.Rig, Body.Pose);
         Map.Sample(Body.Pose, position, Player.Rotation, Vector3.One, Animation);
         for (int i = 0; i < BaselineWorld.Length; i++) BaselineWorld[i] = Animation.World((BodyJoint)i);
         Metrics = BodyMetrics.FromJoints(Body.Joints(Body.Pose));
+        Anim = Body.Pose;
         Work = Body.Pose.Clone();
         Array.Copy(BaselineWorld, PostedWorld, BaselineWorld.Length);
     }
@@ -51,9 +61,13 @@ sealed class PipelineSim
 
     public Vector3 WorldOf(BodyJoint j) => ToWorld(Work.Position[Body.Rig[j]]);
 
+    public Vector3 AnimWorld(BodyJoint j) => ToWorld(Anim.Position[Body.Rig[j]]);
+
     public void Step()
     {
         Time += Dt;
+        if (Animate != null) Anim = Animate(Time);
+        Map.Sample(Anim, Player.Position, Player.Rotation, Vector3.One, Animation);
         Span<LimbHoldInput> input = stackalloc LimbHoldInput[4];
         Span<Vector3> ends = stackalloc Vector3[4];
         for (int i = 0; i < 4; i++)
@@ -61,7 +75,9 @@ sealed class PipelineSim
             input[i] = new LimbHoldInput { Holding = Holding[i], RootWorld = RootFor(i) };
             ends[i] = WorldOf(TentacleHoldController.JointOf(i));
         }
-        Controller.Update(Dt, Player, Metrics, input, ends);
+        Span<Vector3> animated = stackalloc Vector3[4];
+        for (int i = 0; i < 4; i++) animated[i] = AnimWorld(TentacleHoldController.JointOf(i));
+        Controller.Update(Dt, Player, Metrics, input, ends, animated);
 
         for (int i = 0; i < 4; i++)
         {
@@ -74,12 +90,21 @@ sealed class PipelineSim
             else _hadAnchor[i] = false;
         }
 
-        if (!Controller.Active) { Ragdoll.Invalidate(); Work.CopyTransformsFrom(Body.Pose); Array.Copy(BaselineWorld, PostedWorld, BaselineWorld.Length); return; }
+        if (!Controller.Active)
+        {
+            Ragdoll.Invalidate();
+            Work.CopyTransformsFrom(Anim);
+            for (int i = 0; i < PostedWorld.Length; i++) PostedWorld[i] = ToWorld(Anim.Position[Body.Rig.Bone[i]]);
+            return;
+        }
 
+        Controller.Influence.CopyTo(Ragdoll.Influence);
+        if (FullBodyAlways) Array.Fill(Ragdoll.Influence, 1f);
         Ragdoll.Step(Dt, Animation, Controller.Holds, Player.Position.Y, Controller.LimpScale, Settings);
         MaxGap = MathF.Max(MaxGap, Ragdoll.MaxJointGap());
-        Work.CopyTransformsFrom(Body.Pose);
-        Map.Apply(Work, Body.Pose, Ragdoll, Animation, Player.Rotation, Vector3.One, Controller.BlendWeight);
+        Resets = Ragdoll.Resets;
+        Work.CopyTransformsFrom(Anim);
+        Map.Apply(Work, Anim, Ragdoll, Animation, Player.Rotation, Vector3.One, Controller.BlendWeight);
         for (int i = 0; i < PostedWorld.Length; i++) PostedWorld[i] = ToWorld(Work.Position[Body.Rig.Bone[i]]);
     }
 

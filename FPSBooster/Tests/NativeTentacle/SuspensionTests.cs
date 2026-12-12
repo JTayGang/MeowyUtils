@@ -159,9 +159,10 @@ static class SuspensionTests
             posed.RotateSubtree(bone, posed.Position[bone], Quaternion.CreateFromAxisAngle(Vector3.UnitX, degrees * MathF.PI / 180f));
         }
         var follow = new SuspensionSim(posedBody, posed);
+        Array.Fill(follow.Ragdoll.Influence, 0.6f); // the body as the controller leaves it while only part of it is held
         follow.Run(3f, None, _ => 0f);
         drift = Motion(follow.Snapshot(), follow.Animation.Joint);
-        T.Check("a very different animation (raised arm, lifted leg) is followed, not fought", drift < 0.035f, $"max drift={drift * 100:F2} cm");
+        T.Check("a very different animation (raised arm, lifted leg) is followed, not fought", drift < 0.015f, $"max drift={drift * 100:F2} cm");
 
         var wrists = Common("two wrists", Wrists());
         T.Check("two wrists: hangs upright below the hands", wrists.Now(BodyJoint.WristL).Y > wrists.Now(BodyJoint.Chest).Y

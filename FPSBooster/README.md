@@ -1,3 +1,12 @@
+## 0.3.0.141 — A single grab leaves the body animated; every lift is a different pose
+
+- **Single grab.** Holding one limb no longer turns the whole body into a ragdoll. Each body segment now has an *influence* from 0 (plays its animation exactly) to 1 (fully simulated). A tug gives full influence to the held limb only, a modest lean to the spine and pelvis, and none to the rest, so the player keeps walking, idling and breathing while one arm or leg is pulled; supporting feet follow their animation exactly and cannot slide. Influence rises to 1 as the lift progresses, so a full lift behaves as before.
+- **Gentle release.** A tug that ends no longer snaps the limb back: the tentacle walks it back to where the animation has it (the anchor rides along with the animated end), then opens.
+- **Random lifts.** Each lift rolls a pose: hanging upright, tilted back onto the back, forward onto the tummy, inverted, or lying on a side, with random arm and leg spread, forward/back swing, left/right asymmetry, facing and height. The body is posed as a whole and turned rigidly, with every limb sweeping around it, so any combination of held limbs is geometrically reachable. Three or more limbs tilt the body; with fewer, gravity decides the orientation and spread, facing and height still vary. *Pull down and pin to the ground* now lands on the back or the tummy, facing varied.
+- **Lab window.** *Pose variety* (0 = the old fixed pose), *Pose seed* (0 = random each time, anything else repeats), *Roll a new pose now* (works mid-lift). The report's `detail:` line shows the rolled pose and how many segments are being simulated.
+- The solver counts any time it had to fall back to the animation (`Resets`); it must stay 0, and the tests check it.
+- Not yet verified in game; see MANIFEST.md.
+
 ## 0.3.0.140 — Ragdoll body solver; the head, hair and face now follow the body
 
 - **Head fix.** FFXIV draws the face, hair, ears and hats as separate partial skeletons hung on body bones. The game places them before our post-animation edit, so when the body was lifted they stayed behind at the standing height (the head floating down by the pelvis in the report). They now move rigidly with the body bone they hang from, and are restored the next frame like the body's own writes. The `detail:` line lists them: `hung skeletons followed N [#1 on <bone>, <n> bones; ...]`.

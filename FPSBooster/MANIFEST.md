@@ -1,3 +1,38 @@
+# FPSBooster 0.3.0.141 — single grabs stay animated, every lift is a different pose
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## What changed, and why
+
+**1. A single grab put the whole body into the ragdoll.** **[Inference from the code, reproduced by the tests]** `TentacleHoldController.Update` switched the solver on at full weight as soon as any limb was held, and the solver (muscles, damping, a balance spring) replaces the animation rather than adding to it. A walking or idling player therefore turned into a stiff, lagging body. **Fix:** `TentacleRagdoll.Influence` (one value per segment, 0 to 1) set by the controller. Segments with influence below 1 are made heavier, have the animation's own frame-to-frame motion carried into them (so nothing lags a walk cycle), are pulled back to the animated pose by a world-space spring, and take part in struggling only to the extent they are simulated; influence 0 is kinematic and equals the animation exactly. The controller gives a tugged limb influence 1 and the spine/pelvis a lean (tables `TugArm`/`TugLeg`), scaled by the grip, and blends everything to 1 as the lift progresses. The old balance spring and `FootPlant` setting are gone (the latter was not in the UI); supporting feet are kinematic.
+
+**2. Every lift looked the same.** The anchors came from one upright template per set of held limbs. **Fix:** `LiftPose` is rolled when a lift starts (and again when the number of held limbs crosses three, or on request): archetype (upright, on back, on tummy, inverted, on a side) with pitch/roll/yaw, spread multipliers, forward/back swing, asymmetry and height. For three or more limbs the body is built in its own frame, rotated about the pelvis, and set down so its lowest point clears the ground (plus a sag allowance); each limb blends from where it was grabbed to its place in that body in the body's own frame, which stops a limb cutting through the torso while the body turns (seeds that did exactly that showed 2.7 cm joint gaps and 31°/frame snaps before this was changed).
+
+**3. A release snapped.** Two causes, both fixed. The pin and the influence were withdrawn together, leaving partly simulated segments to lag a moving animation until the last of the control vanished; now the grip stays firm while the anchor rides along with the animated end and closes the gap at the grip speed, and only then opens. And a division by zero (two neighbouring kinematic segments both have zero inverse inertia in the joint-friction step) silently made the solver's safety net discard its state at every grab and release; found with the new `Resets` counter and fixed.
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleRagdoll.cs` | `Influence`, kinematic segments, animation carry, world-space tracking, `Resets`, zero-weight guards; balance/foot-plant removed; `Settings.Tracking`. |
+| `TentacleHoldController.cs` | Segment influence, gentle release (`ReleaseSeconds`), `LiftPose`/`LiftArchetype`, `RollPose`, rotated templates, `PoseVariety`, `PoseSeed`, `RerollRequest`; `Update` takes the animated limb ends. |
+| `TentacleVisualLimbPose.Suspension.cs` | Passes influence and animated ends; the detail line shows the pose and the number of simulated segments. |
+| `TentacleGrabLab.cs` | Pose variety, seed, re-roll button; report line. |
+| `Tests/NativeTentacle/PoseTests.cs` | New: single grabs on a walking body, handover, release, pose variety. `HoldControllerTests.cs` can play a moving animation. |
+
+## Validation
+
+- **[Measured]** .NET 10 SDK, headless suite: **354 checks pass, 0 fail** (314 before this change). New: with one forearm held on a walking body, every part not held stays within 2.2 cm of its animation (shin: 2.9 cm), the walk keeps 94–100% of its range, and the held limb reaches its anchor within 0.12 cm; a second grip hands control to the solver with no bone turning more than 16° in a frame; a released tug is back on the animation within two seconds without a snap; the solver never resets. 120 rolled poses contain all five archetypes (each at least 8 times) with arm spread ×0.5–2.1, a 66° yaw span and heights ×0.9–1.5. 48 random four-limb lifts over three body sizes: every limb within 0.52 cm of its anchor, joint gaps 0.39 cm at worst, nothing through the floor, no bone turning more than 16° per frame, every body at rest within 0.25 mm, feet within 5.7° of aligned, and the bodies end up on their back (11), inverted (10), on a side (6), on their tummy (9) and upright (12). Two wrists, two ankles, wrist + opposite ankle and three limbs each pass 12 random layouts. 40 ground-pin lifts: 24 on the back, 16 on the tummy, all flat on the floor with limbs on their anchors. Re-rolling mid-lift changes pose smoothly and a second grab rolls a fresh one. Solver cost 0.119 ms per 60 fps frame, no allocation.
+- **[Measured]** the hook and lab sources type-check with 0 errors against the real `Dalamud.dll` 15.0.4.2 and `FFXIVClientStructs.dll` (Vortice/Penumbra types stubbed for that check only).
+- **[Unverified in game]** All of it. In particular: the tug influence tables and the 0.3 m default tug were tuned against a synthetic walk animation, not your Rue animations; if the lean on a tugged limb looks too small or large, edit `TugArm`/`TugLeg` (one value per segment). If you want fewer dramatic poses, lower *Pose variety*; at 0 you get the previous fixed layout exactly.
+
+## Known limits
+
+- Tilted and inverted poses need three or more limbs held; with two, gravity decides the orientation.
+- Hair, tails, cloth and attached weapons are as in 0.3.0.140 (carried rigidly, not re-simulated).
+
+---
+
 # FPSBooster 0.3.0.140 — Ragdoll body solver, hung (face/hair/hat) skeletons follow the body
 
 Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.

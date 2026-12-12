@@ -204,6 +204,10 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.SliderFloat("Grip tightening time##susp", ref _holdConfig.GripSeconds, 0.1f, 1.5f, "%.2f s");
             ImGui.SliderFloat("Pre-lift tug toward the tentacle##susp", ref _holdConfig.TugDistance, 0f, 0.8f, "%.2f yalms");
             ImGui.SliderFloat("Limb splay when several are held##susp", ref _holdConfig.Splay, 0f, 1.5f, "%.2f");
+            ImGui.SliderFloat("Pose variety##susp", ref _holdConfig.PoseVariety, 0f, 1f, "%.2f");
+            ImGui.TextDisabled("0 = always the same pose. Higher rolls a different one for every lift: hanging upright, tilted back onto the back, forward onto the tummy, inverted or on a side, with varied spread, facing and height. Needs three or more limbs held to tilt; with fewer, gravity decides the orientation and only the spread varies.");
+            ImGui.InputInt("Pose seed (0 = random every time)##susp", ref _holdConfig.PoseSeed);
+            if (ImGui.Button("Roll a new pose now##susp")) _holdConfig.RerollRequest++;
             ImGui.SliderFloat("Slowdown per gripped limb##susp", ref _holdConfig.SlowPerLimb, 0f, 0.5f, "%.2f");
             ImGui.Checkbox("Experimental: also scale movement input by that slowdown##susp", ref _scaleInputByHolds);
             ImGui.TextDisabled("Walking is already forced while held; scaling input only helps if the game turns reduced stick/key magnitude into reduced speed (unverified).");
@@ -977,7 +981,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={TentacleCount}");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"suspensionMode={_suspensionMode}, skinWrap={_useSkinWrap} (girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}), legConvention={_legConvention}, inputScale={_movementInputLock.InputScale:F2}");
-        sb.AppendLine($"body: style={_holdConfig.Style}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {

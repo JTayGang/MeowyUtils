@@ -20,8 +20,8 @@ public sealed class TentacleSuspensionSettings
     public int SubstepHz = 960;
     public bool Floor = true;
     public float FloorFriction = 0.7f;
-    /// <summary>0..1 how firmly an un-held foot stays planted while the player is still standing.</summary>
-    public float FootPlant = 0.85f;
+    /// <summary>How tightly a segment with influence below 1 follows the animation (natural frequency squared, 1/s²).</summary>
+    public float Tracking = 1500f;
 }
 
 /// <summary>A grip on one joint, in world space. Wrists and ankles are what tentacles use; pelvis/chest work too.</summary>
@@ -81,13 +81,15 @@ public sealed class TentacleRagdoll
     };
 
     /// <summary>Joint stops give a little (rad per N·m) and rub, so impossible grips settle instead of buzzing.</summary>
-    private const float StopCompliance = 1f / 4000f, StopFriction = 25f, DampingRatio = 0.7f, MaxSpin = 14f;
+    private const float StopCompliance = 1f / 4000f, StopFriction = 25f, DampingRatio = 0.7f, MaxSpin = 14f, TrackDamping = 60f;
 
     private struct Body
     {
         public Vector3 X, Xp, V, W;
         public Quaternion Q, Qp;
         public float InvM, InvI;
+        public float BaseInvM, BaseInvI; // before influence scaling
+        public bool Kinematic;
         public Vector3 Head, Tail; // local offsets of the two segment ends from the centre of mass
     }
 
@@ -115,12 +117,27 @@ public sealed class TentacleRagdoll
     private bool _initialized;
     private float _time, _scale = 1f;
     private Vector3 _lastOrigin;
+    // The animated pose of this frame and (until ApplyInfluence runs) of the previous one.
+    private readonly Vector3[] _animCom = new Vector3[Segments];
+    private readonly Quaternion[] _animFrame = new Quaternion[Segments];
+    private bool _hasPrevious;
+
+    /// <summary>
+    /// How much of each segment is simulated: 0 follows the animation exactly (kinematic), 1 is free dynamics. In between, the
+    /// animation's own motion is carried into the segment and a world-space spring pulls it back to the animated pose, so a
+    /// single held limb can be pulled while the rest of the body keeps playing its animation. Set by the caller each frame.
+    /// </summary>
+    public readonly float[] Influence = CreateOnes();
+    private static float[] CreateOnes() { var a = new float[Segments]; Array.Fill(a, 1f); return a; }
 
     public bool Initialized => _initialized;
+    /// <summary>Times the solver produced a non-finite value and fell back to the animation (should stay 0).</summary>
+    public int Resets { get; private set; }
+    public int LastResetSegment { get; private set; } = -1;
     /// <summary>Body weights carried by each held joint (smoothed).</summary>
     public ReadOnlySpan<float> PinLoad => _load;
 
-    public void Invalidate() => _initialized = false;
+    public void Invalidate() { _initialized = false; _hasPrevious = false; }
 
     public Quaternion Orientation(int segment) => _b[segment].Q;
 
@@ -158,12 +175,12 @@ public sealed class TentacleRagdoll
 
         Measure(anim);
         if (!_initialized) Reset(anim);
+        ApplyInfluence(anim);
         if (dt <= 1e-5f) return;
 
         int substeps = Math.Clamp((int)MathF.Ceiling(dt * Math.Clamp(s.SubstepHz, 240, 2400)), 2, 48);
         float h = dt / substeps;
         float held = Prepare(anim, holds, floorY, limpScale, s);
-        float balance = (1f - limpScale) * (1f - limpScale);
         Span<float> force = stackalloc float[8];
         force.Clear();
 
@@ -173,7 +190,7 @@ public sealed class TentacleRagdoll
             if (step % 4 == 0) Muscles(anim, held, limpScale, s);
             Integrate(h, s.Gravity * limpScale);
             Angles(h);
-            if (balance > 0.001f) Balance(anim, h, balance, floorY, s);
+            Track(h, s);
             Collide();
             for (int pass = 0; pass < 2; pass++)
             {
@@ -198,7 +215,7 @@ public sealed class TentacleRagdoll
         for (int i = 0; i < _load.Length; i++) _load[i] += (target[i] - _load[i]) * Math.Clamp(dt * 6f, 0f, 1f);
 
         for (int i = 0; i < Segments; i++)
-            if (!TentaclePoseMath.IsFinite(_b[i].X) || !TentaclePoseMath.IsFinite(_b[i].Q)) { Reset(anim); return; }
+            if (!TentaclePoseMath.IsFinite(_b[i].X) || !TentaclePoseMath.IsFinite(_b[i].Q)) { Resets++; LastResetSegment = i; Reset(anim); return; }
     }
 
     // ---------------------------------------------------------------- setup
@@ -224,8 +241,8 @@ public sealed class TentacleRagdoll
             b.Head = Vector3.Transform(head - com, inverse);
             b.Tail = Vector3.Transform(tail - com, inverse);
             float length = Vector3.Distance(head, tail), r = Girth[i] * _scale, gyration = 0.08f * _scale;
-            b.InvM = 1f / Mass[i];
-            b.InvI = 1f / (Mass[i] * MathF.Max(gyration * gyration, length * length / 12f + r * r * 0.5f));
+            b.BaseInvM = 1f / Mass[i];
+            b.BaseInvI = 1f / (Mass[i] * MathF.Max(gyration * gyration, length * length / 12f + r * r * 0.5f));
         }
         for (int c = 1; c < Segments; c++)
         {
@@ -247,6 +264,7 @@ public sealed class TentacleRagdoll
             b.V = b.W = Vector3.Zero;
         }
         Array.Clear(_load);
+        _hasPrevious = false;
         _initialized = true;
     }
 
@@ -353,7 +371,7 @@ public sealed class TentacleRagdoll
             JointSpec spec = Specs[c];
             float limp = c <= 3 ? s.LimpTorso : c <= 5 ? s.LimpHead : c <= 11 ? s.LimpArms : c <= 15 ? s.LimpLegs : s.LimpFeet;
             limp = Math.Clamp(limp * limpScale, 0f, 1f);
-            float tone = Math.Clamp(s.Muscle, 0f, 3f) * (1f + (0.08f - 1f) * limp) + fight * 0.6f;
+            float tone = Math.Clamp(s.Muscle, 0f, 3f) * (1f + (0.08f - 1f) * limp) + fight * Math.Clamp(Influence[c], 0f, 1f) * 0.6f;
             j.Compliance = 1f / MathF.Max(0.01f, spec.K * tone * _scale);
             j.Torque = spec.Torque * tone * _scale;
             // Damping follows from stiffness and the pair's inertia (a fraction of critical), so light distal segments
@@ -375,7 +393,8 @@ public sealed class TentacleRagdoll
                 _ => Vector3.Zero,
             };
             Quaternion animated = Quaternion.Conjugate(a.Frame[ParentOf[c]] * j.Neutral) * a.Frame[c];
-            j.Target = Decompose(Quaternion.Normalize(FromVector(offset * fight) * animated));
+            float effort = fight * Math.Clamp(Influence[c], 0f, 1f); // only what is actually being simulated struggles
+            j.Target = Decompose(Quaternion.Normalize(FromVector(offset * effort) * animated));
         }
     }
 
@@ -434,28 +453,53 @@ public sealed class TentacleRagdoll
         }
     }
 
-    /// <summary>While the player is still on their feet (not limp) the body balances over its animated stance.</summary>
-    private void Balance(RagdollAnimation a, float h, float balance, float floorY, TentacleSuspensionSettings s)
+    /// <summary>
+    /// Applies the per-segment influence: lighter-than-real resistance only where the body is meant to be simulated, kinematic
+    /// where it is not, and the animation's frame-to-frame motion carried into everything in between (so only deviations from
+    /// the animation are simulated and nothing lags behind a walk cycle).
+    /// </summary>
+    private void ApplyInfluence(RagdollAnimation a)
     {
-        float inv = 1f / (h * h);
-        Correct(0, Vector3.Zero, -1, default, AnimatedCentre(a, 0), inv / (6000f * balance), 0.05f);
-        Angular(-1, 0, ToVector(a.Frame[0] * Quaternion.Conjugate(_b[0].Q)), inv / (900f * balance), float.MaxValue);
-        float plant = Math.Clamp(s.FootPlant, 0f, 1f) * balance;
-        if (plant <= 0.001f) return;
-        for (int foot = 16; foot <= 17; foot++)
+        for (int i = 0; i < Segments; i++)
         {
-            if (a.Joint[foot].Y - floorY > 0.2f * _scale || IsPinned(foot - 2)) continue; // lifted by the animation, or held
-            Correct(foot, _b[foot].Head, -1, default, a.Joint[foot], inv / (8000f * plant), 0.05f);
-            Vector3 toe = AnimatedCentre(a, foot) + Vector3.Transform(_b[foot].Tail, a.Frame[foot]);
-            Correct(foot, _b[foot].Tail, -1, default, toe, inv / (3000f * plant), 0.05f);
+            ref Body b = ref _b[i];
+            float f = Math.Clamp(Influence[i], 0f, 1f), follow = 1f - f;
+            Vector3 com = a.Joint[i] - Vector3.Transform(b.Head, a.Frame[i]);
+            Vector3 previousCom = _animCom[i];
+            Quaternion previousFrame = _animFrame[i];
+            _animCom[i] = com;
+            _animFrame[i] = a.Frame[i];
+            b.Kinematic = f < 0.001f;
+            float resist = b.Kinematic ? 0f : 0.1f + 0.9f * f; // low influence = heavy and slow to push around
+            b.InvM = b.BaseInvM * resist;
+            b.InvI = b.BaseInvI * resist;
+            if (_hasPrevious && follow > 0f)
+            {
+                b.X += (com - previousCom) * follow;
+                Quaternion turn = Quaternion.Normalize(a.Frame[i] * Quaternion.Conjugate(previousFrame));
+                b.Q = Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, turn, follow) * b.Q);
+            }
+            if (b.Kinematic) { b.X = com; b.Q = a.Frame[i]; b.V = b.W = Vector3.Zero; }
+        }
+        _hasPrevious = true;
+    }
+
+    /// <summary>Pulls segments with influence below 1 back toward the animated pose, in world space.</summary>
+    private void Track(float h, TentacleSuspensionSettings s)
+    {
+        float inverse = 1f / (h * h), stiffness = MathF.Max(1f, s.Tracking);
+        for (int i = 0; i < Segments; i++)
+        {
+            ref Body b = ref _b[i];
+            float follow = 1f - Math.Clamp(Influence[i], 0f, 1f);
+            if (b.Kinematic || follow < 0.001f) continue;
+            float k = follow * follow;
+            Correct(i, Vector3.Zero, -1, default, _animCom[i], inverse / (stiffness * Mass[i] * k), 0.05f * _scale);
+            Angular(-1, i, ToVector(_animFrame[i] * Quaternion.Conjugate(b.Q)), inverse / (stiffness * Mass[i] * Inertia(i) * k), float.MaxValue);
         }
     }
 
-    private bool IsPinned(int seg)
-    {
-        for (int p = 0; p < _pinCount; p++) if (_pins[p].Seg == seg) return true;
-        return false;
-    }
+    private float Inertia(int i) => 1f / (_b[i].BaseInvI * Mass[i]); // per unit mass
 
     private void Joints(float h, bool reverse)
     {
@@ -510,7 +554,8 @@ public sealed class TentacleRagdoll
         for (int i = 0; i < Segments; i++)
         {
             ref Body b = ref _b[i];
-            float drag = i <= 5 ? torso : limbs;
+            float follow = 1f - Math.Clamp(Influence[i], 0f, 1f);
+            float drag = (i <= 5 ? torso : limbs) * MathF.Exp(-TrackDamping * follow * follow * h);
             b.V = Limit((b.X - b.Xp) / h * drag, maxSpeed);
             b.W = Limit(ToVector(b.Q * Quaternion.Conjugate(b.Qp)) / h * drag, MaxSpin);
         }
@@ -522,8 +567,10 @@ public sealed class TentacleRagdoll
         {
             ref Body child = ref _b[c];
             ref Body parent = ref _b[ParentOf[c]];
+            float total = child.InvI + parent.InvI;
+            if (total <= 0f) continue; // both kinematic: nothing to damp, and 0/0 would poison every velocity
             Vector3 relative = (child.W - parent.W) * MathF.Min(1f, (_j[c].Damp + (_j[c].AtStop ? StopFriction : 0f)) * h);
-            float share = child.InvI / (child.InvI + parent.InvI);
+            float share = child.InvI / total;
             child.W -= relative * share;
             parent.W += relative * (1f - share);
         }
@@ -545,6 +592,7 @@ public sealed class TentacleRagdoll
         Vector3 n = d / error;
         float weight = first.InvM + Vector3.Cross(ra, n).LengthSquared() * first.InvI;
         if (b >= 0) weight += _b[b].InvM + Vector3.Cross(rb, n).LengthSquared() * _b[b].InvI;
+        if (weight + compliance < 1e-12f) return 0f;
         float lambda = MathF.Min(error, maxError) / (weight + compliance);
         Vector3 impulse = n * lambda;
         first.X += impulse * first.InvM;
@@ -563,6 +611,7 @@ public sealed class TentacleRagdoll
         float angle = error.Length();
         if (angle < 1e-6f) return;
         float wp = parent >= 0 ? _b[parent].InvI : 0f, wc = _b[child].InvI;
+        if (wp + wc + compliance < 1e-9f) return;
         Vector3 impulse = error / angle * MathF.Min(angle / (wp + wc + compliance), maxLambda);
         Rotate(ref _b[child].Q, impulse * wc);
         if (parent >= 0) Rotate(ref _b[parent].Q, -impulse * wp);

@@ -1,3 +1,12 @@
+## 0.3.0.141 — Partial influence, random lifts
+
+**Pitfalls found (each has a test).**
+1. A solver that replaces the animation cannot follow it. Free segments in a ragdoll are driven by *relative* muscles, so a walking body's legs lag by tens of centimetres; for part of a body to keep playing its animation it must be kinematic, or simulated as a deviation from the animation (the animation's per-frame motion carried into the segment, plus a world-space spring), not simulated outright. Partial influence in between lags more than either extreme, which is why the release has to switch control over in one step once the limb is home, not fade it out.
+2. Kinematic segments have zero inverse mass and inertia. Any `a / (a + b)` that distributes a correction between two bodies (joint friction here) is 0/0 when both are kinematic, and the NaN spreads to every velocity; the solver's non-finite check then resets to the animation, so the result *looks* plausible and hides the bug. The solver now counts those resets and the tests require zero.
+3. Blending a limb's anchor in a straight line from its grip position to its final place in a rotated body drags it through the torso (a roll of ~80° did this). Blend in the body's own frame and rotate the frame.
+4. A limb being walked back to its animation must have an anchor that rides along with the animated end; a speed-limited anchor falls behind a swinging leg and the "arrived" condition is never met.
+5. Random poses are only safe if the anchors are consistent with one body (limb lengths, shoulder and hip widths, ground clearance computed from the whole rotated body, plus a sag allowance); then any held subset is reachable by construction.
+
 ## 0.3.0.140 — Ragdoll body solver
 
 **Architecture [Measured: unit-tested].** Render hook → read model-space bones into `TentacleModelPose` → `TentacleRagdollRig.Sample` (anatomical segment frames from the bind pose, carried by each bone's rotation) → `TentacleHoldController` (anchors) → `TentacleRagdoll.Step` (18 oriented segments, XPBD) → `TentacleRagdollRig.Apply` (a bone rotation per segment, clavicle swing, subtree FK) → journaled write → hung partial skeletons follow the bodies bones they hang from.

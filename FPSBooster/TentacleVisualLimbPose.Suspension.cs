@@ -218,11 +218,14 @@ public sealed unsafe partial class TentacleVisualLimbPose
         }
 
         _controller.Config = options.Hold;
-        _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = rootRotation }, metrics, input, ends);
+        Span<Vector3> animated = stackalloc Vector3[TentacleHoldController.Limbs];
+        for (int limb = 0; limb < TentacleHoldController.Limbs; limb++) animated[limb] = animation.World(TentacleHoldController.JointOf(limb));
+        _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = rootRotation }, metrics, input, ends, animated);
 
         bool wrote = false;
         if (_controller.Active)
         {
+            _controller.Influence.CopyTo(_ragdoll.Influence);
             _ragdoll.Step(dt, animation, _controller.Holds, rootPosition.Y, _controller.LimpScale, options.Solver);
             work.CopyTransformsFrom(baseline);
             float miss = ragdollRig.Apply(work, baseline, _ragdoll, animation, rootRotation, rootScale, _controller.BlendWeight);
@@ -238,7 +241,7 @@ public sealed unsafe partial class TentacleVisualLimbPose
                 if (_sFrames % 30 == 0 || _sDetailPhase != _controller.Phase || _sDetail.Length == 0)
                 {
                     _sDetailPhase = _controller.Phase;
-                    _sDetail = $"{_controller.Phase} ({options.Hold.Style}) · joint gap {_ragdoll.MaxJointGap() * 100f:F1} cm · limb miss {miss * rootScale.X * 100f:F1} cm · hung skeletons followed {hung} [{_sHungReport}]";
+                    _sDetail = $"{_controller.Phase} ({options.Hold.Style}) · pose {_controller.Pose} · simulating {TrackedSegments()}/18 segments · joint gap {_ragdoll.MaxJointGap() * 100f:F1} cm · limb miss {miss * rootScale.X * 100f:F1} cm · hung skeletons followed {hung} [{_sHungReport}]";
                     Volatile.Write(ref _status, $"Suspension pose active · {_sDetail} · {_frameTouched.Count} body bones journaled.");
                 }
             }
@@ -265,6 +268,14 @@ public sealed unsafe partial class TentacleVisualLimbPose
         Interlocked.Increment(ref _sFrames);
         if (wrote) Interlocked.Increment(ref _poseFrames);
         return true;
+    }
+
+    /// <summary>Segments the solver is simulating to any degree right now; fewer than 18 means part of the body is playing its animation.</summary>
+    private int TrackedSegments()
+    {
+        int n = 0;
+        foreach (float influence in _controller.Influence) if (influence > 0.01f) n++;
+        return n;
     }
 
     /// <summary>The skeleton's bind pose for the rig bones; anatomical joint axes come from it, not from the animation.</summary>

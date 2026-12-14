@@ -7,7 +7,10 @@ them from.
 | Plugin | What it does |
 |---|---|
 | [**Skyrim Compass**](./SkyrimCompass) | Fully fixes Loci+Moodle compatibility in its own way. Has a Skyrim-style horizontal compass bar, limit break display, and full target info display (Healthbar, casting, statuses etc) |
-| [**StatusBridge**](./StatusBridge) | *BROKEN, DONT INSTALL* First attempt at a Loci+Moodles fix, only fixed half the problem and was full of issues and experimental stuff that did nothing. |
+| [**Housing To Brio**](./HousingToBrio) | A super basic utility that converts ReMakePlace files into  Brio project files so you can load them into Gpose
+| [**RealDebuffs**](./RealDebuffs) | Makes debuffs, Moodles, and Loci status effects actually debilitating! Adds custom screen effects, has gameplay altering options, and in-world interactions
+| [**FPSBooster**](./FPSBooster) | Where I do testing and refine features before porting them over to other plugins
+
 
 Each plugin has its own README (linked above) with full feature lists, requirements, and
 build/usage instructions specific to that plugin.

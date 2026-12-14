@@ -9,7 +9,6 @@ static class RenderMathTests
     public static void Run()
     {
         Frames();
-        Camera();
     }
 
     // The frame math moved out of the CPU mesh renderer; compare with that renderer's original loop.
@@ -60,41 +59,5 @@ static class RenderMathTests
         T.Check("centres and radii match the original mesh code", worst < 1e-4f, $"worst {worst:E1} yalm");
         // float positions near 300 yalms: neighbour differences carry about 1e-3 relative rounding
         T.Check("frames match and stay perpendicular", worstSkew < 6e-3f, $"worst {worstSkew:E1}");
-    }
-
-    static void Camera()
-    {
-        T.Section("Overlay camera");
-        var eye = new Vector3(104f, 23f, -244f);
-        Matrix4x4 view = Matrix4x4.CreateLookAt(eye, new Vector3(100f, 21f, -250f), Vector3.UnitY);
-        var reversed = new Matrix4x4(1.4f, 0, 0, 0, 0, 2.4f, 0, 0, 0, 0, 0, -1, 0, 0, 0.1f, 0);
-        Matrix4x4 jittered = reversed;
-        jittered.M31 = 0.0004f;
-        jittered.M32 = -0.0003f;
-        Matrix4x4 affine = view;
-        affine.M44 = 0f;   // as the game's render camera leaves it
-        Matrix4x4 control = view * reversed;
-
-        OverlayCamera camera = OverlayCamera.From(affine, reversed, jittered, control);
-        T.Check("empty M44 is filled in", Vector3.Distance(camera.Position, eye) < 0.01f, $"eye {camera.Position}");
-        var point = new Vector4(100f, 21f, -250f, 1f);
-        Vector4 screen = Vector4.Transform(point, camera.ViewProjection), depth = Vector4.Transform(point, camera.DepthViewProjection);
-        T.Check("jitter moves x/y only, not device depth", MathF.Abs(screen.Z / screen.W - depth.Z / depth.W) < 1e-7f
-            && MathF.Abs(screen.X / screen.W - depth.X / depth.W) > 1e-5f);
-        T.Check("reversed-Z accepted", camera.DepthFromRenderCamera);
-
-        Matrix4x4 standard = Matrix4x4.CreatePerspectiveFieldOfView(0.8f, 16f / 9f, 0.1f, 1000f);
-        OverlayCamera fallback = OverlayCamera.From(affine, reversed, standard, control);
-        T.Check("standard-Z depth projection falls back to the Control matrix",
-            !fallback.DepthFromRenderCamera && fallback.DepthViewProjection == control);
-
-        var viewport = new Vector2(1920f, 1080f);
-        T.Check("no drag reported while both sources agree", camera.ControlDisagreementPixels(new(100f, 21f, -250f), viewport) < 0.05f);
-        OverlayCamera trailing = OverlayCamera.From(affine, reversed, jittered, Matrix4x4.CreateRotationY(0.01f, eye) * control);
-        float drag = trailing.ControlDisagreementPixels(new(100f, 21f, -250f), viewport);
-        T.Check("a trailing Control matrix shows up in pixels", drag > 5f, $"{drag:F1} px for 0.01 rad");
-        T.Check("comparison toggle uses the Control matrix for both",
-            trailing.UsingControlMatrix().ViewProjection == trailing.ControlViewProjection
-            && trailing.UsingControlMatrix().DepthViewProjection == trailing.ControlViewProjection);
     }
 }

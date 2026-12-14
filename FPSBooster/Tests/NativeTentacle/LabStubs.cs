@@ -101,7 +101,7 @@ namespace FPSBooster
             return HaveProjection;
         }
 
-        public static bool TryCaptureRenderProjection(out Matrix4x4 viewProjection, out Matrix4x4 projectionMatrix, out string status)
+        public static bool TryCaptureOverlayProjection(out Matrix4x4 viewProjection, out Matrix4x4 projectionMatrix, out string status)
             => TryCaptureWorldProjection(out viewProjection, out projectionMatrix, out status);
 
         public static bool TryProjectWorldScreenAllowOffscreen(Vector3 world, Matrix4x4 viewProjection, Vector2 viewportPos, Vector2 viewportSize, out Vector2 screen)

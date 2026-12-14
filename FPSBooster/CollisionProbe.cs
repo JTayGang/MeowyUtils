@@ -511,40 +511,41 @@ public sealed unsafe class CollisionProbe : IDisposable
     }
 
     /// <summary>
-    /// The render camera of the frame being presented (see <see cref="OverlayCamera"/>). Call it while drawing, not
-    /// from a hook or framework tick: the point is to read the same frame that is on screen.
+    /// The camera for tentacle overlays: Control.ViewProjectionMatrix, read while drawing. In game it followed camera
+    /// movement noticeably better than the render camera's own matrices, so call this from the draw callback.
     /// </summary>
     internal static bool TryCaptureOverlayCamera(out OverlayCamera camera, out string status)
     {
         camera = default;
-        if (!TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 control, out status))
+        if (!TryGetOverlaySources(out Matrix4x4 viewProjection, out RenderCamera* render, out status))
             return false;
 
-        camera = OverlayCamera.From(render->ViewMatrix, render->ProjectionMatrix, render->ProjectionMatrix2, control);
-        status = camera.DepthFromRenderCamera
-            ? "Render camera view with steady projection (screen) and jittered projection (depth)."
-            : "Render camera for screen placement; its jittered projection is not reversed-Z, so depth uses Control.ViewProjection.";
+        // Only the eye position and the field of view come from the render camera; neither places anything on screen.
+        Matrix4x4 view = render->ViewMatrix;
+        view.M44 = 1f;   // affine view: the homogeneous element is not filled in
+        Matrix4x4 projection = render->ProjectionMatrix;
+        Vector3 position = Matrix4x4.Invert(view, out Matrix4x4 world) ? world.Translation : Vector3.Zero;
+        camera = new OverlayCamera(viewProjection, position, MathF.Abs(projection.M22));
+        status = "Control.ViewProjection read at draw time.";
         return true;
     }
 
-    /// <summary>Screen projection from the render camera, for overlays that need no depth.</summary>
-    public static bool TryCaptureRenderProjection(out Matrix4x4 viewProjection, out Matrix4x4 projectionMatrix, out string status)
+    /// <summary>The same matrix for overlays that need no depth, with the projection for pixel sizes.</summary>
+    public static bool TryCaptureOverlayProjection(out Matrix4x4 viewProjection, out Matrix4x4 projectionMatrix, out string status)
     {
-        viewProjection = default;
         projectionMatrix = default;
-        if (!TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 control, out status))
+        if (!TryGetOverlaySources(out viewProjection, out RenderCamera* render, out status))
             return false;
 
         projectionMatrix = render->ProjectionMatrix;
-        viewProjection = OverlayCamera.From(render->ViewMatrix, projectionMatrix, render->ProjectionMatrix2, control).ViewProjection;
-        status = "Render camera view and projection.";
+        status = "Control.ViewProjection read at draw time.";
         return true;
     }
 
-    private static bool TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 controlViewProjection, out string status)
+    private static bool TryGetOverlaySources(out Matrix4x4 viewProjection, out RenderCamera* render, out string status)
     {
         render = null;
-        controlViewProjection = default;
+        viewProjection = default;
         status = string.Empty;
         try
         {
@@ -554,7 +555,7 @@ public sealed unsafe class CollisionProbe : IDisposable
                 status = "Control.Instance() is unavailable.";
                 return false;
             }
-            controlViewProjection = control->ViewProjectionMatrix;
+            viewProjection = control->ViewProjectionMatrix;
 
             var graphics = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CameraManager.Instance();
             if (graphics != null && graphics->CurrentCamera != null)
@@ -571,7 +572,7 @@ public sealed unsafe class CollisionProbe : IDisposable
         }
         catch (Exception ex)
         {
-            status = "Render-camera sampling failed: " + ex.Message;
+            status = "Camera sampling failed: " + ex.Message;
             return false;
         }
     }

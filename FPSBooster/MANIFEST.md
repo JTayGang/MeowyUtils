@@ -1,3 +1,12 @@
+# FPSBooster 0.3.0.143 — tentacle camera: draw-time Control matrix
+
+- **In-game report (brief test of 0.3.0.142):** with *Use the previous camera matrix* ticked, tracking was much more responsive than with the render camera; a few edge cases remain (not yet characterised).
+- The 0.3.0.142 diagnosis (that `Control.ViewProjection` was the lagging source) was wrong for this setup. What helps, per that test, is reading it **at draw time**; 0.3.0.141 read it at the depth bind.
+- `TryCaptureOverlayCamera` / `TryCaptureOverlayProjection` now return that matrix; the render camera only supplies eye position and field of view. The second depth matrix is gone from both renderers. Tentacle Lab's overlay uses the same matrix (it had no comparison box, so it is **[Unverified in game]**).
+- **[Measured]** compiles with 0 errors; headless suite **356 pass, 0 fail** (the 7 checks of the removed matrix-selection logic went with it); software-GPU renders match 0.3.0.142 with the box ticked apart from about a dozen edge pixels.
+
+---
+
 # FPSBooster 0.3.0.142 — GPU tentacle renderer, render-camera overlays, lighting and shadows
 
 Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.

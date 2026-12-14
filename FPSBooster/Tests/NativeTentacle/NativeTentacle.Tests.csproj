@@ -35,7 +35,6 @@
     <Compile Include="../../TentacleLab.cs" />
     <Compile Include="../../INativeBoneDriver.cs" />
     <Compile Include="../../TentacleStrandFrames.cs" />
-    <Compile Include="../../OverlayCamera.cs" />
     <Compile Include="../../RealDebuffsTentacle/**/*.cs" />
     <Compile Include="*.cs" />
   </ItemGroup>

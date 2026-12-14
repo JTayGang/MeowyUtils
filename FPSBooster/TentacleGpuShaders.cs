@@ -17,9 +17,8 @@ static const float TAU = 6.283185307f;
 
 cbuffer FrameCB : register(b0)
 {
-    row_major float4x4 ViewProj;         // screen placement
-    row_major float4x4 DepthViewProj;    // matches the scene depth buffer
-    row_major float4x4 InvDepthViewProj;
+    row_major float4x4 ViewProj;
+    row_major float4x4 InvViewProj;
     float4 Screen;       // viewport width, height, drawn rectangle left, top (pixels)
     float4 DepthSize;    // depth texels actually rendered (x, y), shadow target size (z, w)
     float4 ToLight;      // unit vector toward the sun or moon, shadow strength
@@ -47,7 +46,6 @@ SamplerState LinearClamp : register(s0);
 struct Surface
 {
     float4 position : SV_Position;
-    float4 depthClip : TEXCOORD0;
     float3 relative : TEXCOORD1;
     float3 normal : TEXCOORD2;
     float4 material : TEXCOORD3;             // along the strand, dorsal, cap weight, sucker
@@ -59,7 +57,6 @@ Surface Emit(float3 rel, float3 normal, float u, float dorsal, float cap, float 
 {
     Surface o;
     o.position = mul(float4(rel, 1), ViewProj);
-    o.depthClip = mul(float4(rel, 1), DepthViewProj);
     o.relative = rel;
     o.normal = normal;
     o.material = float4(u, dorsal, cap, sucker);
@@ -179,13 +176,11 @@ float3 GameColor(Surface i, float3 n, float3 v)
 
 float4 PSObject(Surface i) : SV_Target
 {
-    float2 uv = i.depthClip.xy / i.depthClip.w * float2(0.5, -0.5) + 0.5;
-    if (all(uv >= 0) && all(uv < 1))
-    {
-        float scene = SceneDepth.Load(int3(uv * DepthSize.xy, 0)).r;
-        if (scene > i.depthClip.z / i.depthClip.w + 0.000001)
-            discard;   // reversed-Z: larger is nearer, so the scene is in front
-    }
+    // position is in target pixels; add the drawn rectangle's corner to get the screen pixel
+    float2 uv = (i.position.xy + Screen.zw) / Screen.xy;
+    float scene = SceneDepth.Load(int3(uv * DepthSize.xy, 0)).r;
+    if (scene > i.position.z + 0.000001)
+        discard;   // reversed-Z: larger is nearer, so the scene is in front
 
     float3 n = normalize(i.normal);
     float3 v = normalize(-i.relative);
@@ -297,7 +292,7 @@ float4 PSShadow(float4 position : SV_Position) : SV_Target
     float depth = SceneDepth.Load(int3(uv * DepthSize.xy, 0)).r;
     if (depth <= 0)   // reversed-Z: 0 is the sky
         return 0;
-    float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvDepthViewProj);
+    float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvViewProj);
     return Shadow(world.xyz / world.w) * ToLight.w;
 }
 

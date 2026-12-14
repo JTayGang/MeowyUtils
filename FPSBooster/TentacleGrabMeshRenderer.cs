@@ -33,7 +33,6 @@ internal sealed class TentacleGrabMeshRenderer
     private readonly ProjectedVertex[,] _sucker = new ProjectedVertex[SuckerMajorSegments + 1, SuckerMinorSegments + 1];
     private readonly ProjectedVertex[] _suckerDisk = new ProjectedVertex[SuckerMajorSegments + 1];
 
-    private Matrix4x4 _depthViewProjection;
     private static readonly Vector3 LightDirection = Vector3.Normalize(new Vector3(-0.34f, 0.82f, -0.46f));
 
     public int LastTriangleCount { get; private set; }
@@ -46,7 +45,6 @@ internal sealed class TentacleGrabMeshRenderer
         bool holding,
         LiquidLabDepthRenderer target,
         in Matrix4x4 viewProjection,
-        in Matrix4x4 depthViewProjection,
         Vector2 viewportPosition,
         Vector2 viewportSize)
     {
@@ -54,8 +52,7 @@ internal sealed class TentacleGrabMeshRenderer
         if (controlPoints.Length < 4 || baseRadius <= 0.001f)
             return;
 
-        _depthViewProjection = depthViewProjection;
-        Vector3 eye = EstimateEye(depthViewProjection);
+        Vector3 eye = EstimateEye(viewProjection);
         BuildFrames(controlPoints, baseRadius, phase, time, holding, eye,
             viewProjection, viewportPosition, viewportSize);
         SubmitTube(target);
@@ -228,7 +225,7 @@ internal sealed class TentacleGrabMeshRenderer
         radius = _radii[index] + (_radii[index + 1] - _radii[index]) * blend;
     }
 
-    private ProjectedVertex Project(
+    private static ProjectedVertex Project(
         Vector3 world,
         uint color,
         in Matrix4x4 viewProjection,
@@ -237,7 +234,7 @@ internal sealed class TentacleGrabMeshRenderer
     {
         if (!CollisionProbe.TryProjectWorldScreenAllowOffscreen(world, viewProjection,
                 viewportPosition, viewportSize, out Vector2 screen)
-            || !CollisionProbe.TryProjectDeviceDepth(world, _depthViewProjection, out float depth, out _)
+            || !CollisionProbe.TryProjectDeviceDepth(world, viewProjection, out float depth, out _)
             || depth < 0f || depth > 1f)
             return default;
 

@@ -36,7 +36,7 @@ internal sealed unsafe class TentacleGpuRenderer : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct FrameConstants
     {
-        public Matrix4x4 ViewProjection, DepthViewProjection, InverseDepthViewProjection;
+        public Matrix4x4 ViewProjection, InverseViewProjection;
         public Vector4 Screen, DepthSize, ToLight, KeyLight, Ambient, Look;
         public ShadowBounds Bounds;
         public uint Strands, Pad0, Pad1, Pad2;
@@ -148,8 +148,7 @@ internal sealed unsafe class TentacleGpuRenderer : IDisposable
         // Everything below is relative to the camera.
         Vector3 origin = camera.Position;
         Matrix4x4 viewProjection = Matrix4x4.CreateTranslation(origin) * camera.ViewProjection;
-        Matrix4x4 depthViewProjection = Matrix4x4.CreateTranslation(origin) * camera.DepthViewProjection;
-        if (!Matrix4x4.Invert(depthViewProjection, out Matrix4x4 inverseDepth))
+        if (!Matrix4x4.Invert(viewProjection, out Matrix4x4 inverse))
             return false;
 
         float shadowStrength = Math.Clamp(ShadowStrength, 0f, 1f);
@@ -181,8 +180,7 @@ internal sealed unsafe class TentacleGpuRenderer : IDisposable
             var frame = new FrameConstants
             {
                 ViewProjection = viewProjection,
-                DepthViewProjection = depthViewProjection,
-                InverseDepthViewProjection = inverseDepth,
+                InverseViewProjection = inverse,
                 Screen = new Vector4(screenWidth, screenHeight, left, top),
                 DepthSize = new Vector4(game.DepthWidth, game.DepthHeight, (_targetWidth + 1) / 2, (_targetHeight + 1) / 2),
                 ToLight = new Vector4(light.ToLight, shadowStrength * (GameLighting ? light.DayExposure : 1f)),

@@ -255,7 +255,7 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
             float focalPx = 0f;
             if ((_overlay.ShowWorld || _showTrace) && _active)
             {
-                havePrj = CollisionProbe.TryCaptureRenderProjection(out _vp, out Matrix4x4 projection, out _projStatus);
+                havePrj = CollisionProbe.TryCaptureOverlayProjection(out _vp, out Matrix4x4 projection, out _projStatus);
                 if (havePrj)
                 {
                     _viewportPos = viewport.Pos; _viewportSize = size;

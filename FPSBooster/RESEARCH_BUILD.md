@@ -125,7 +125,7 @@ Do not remove a probe merely because it is named “Research”, “Lab”, or �
 
 - Use `CollisionProbe.TrySampleGroundPoint` for world-space ground point/normal data. A character's current Y is not a reliable ground height when jumping, falling, or entering a plot.
 - The validated screen-space overlay transform is **active Scene Camera `ViewMatrix × Render Camera `ProjectionMatrix`**. The game uses row-vector transforms (`world * viewProjection`). `CollisionProbe.TryCaptureWorldProjection` is the shared entry point.
-- Do not substitute Control's combined ViewProjection or Render Camera's ViewMatrix for overlay screen XY; those alternatives produced alignment/jitter errors in testing. (0.3.0.142: tentacle overlays use the render camera's `ViewMatrix` with `M44` set to 1; see `OverlayCamera.cs` and MANIFEST.md. Verify in game before extending this to other features.)
+- Do not substitute Control's combined ViewProjection or Render Camera's ViewMatrix for overlay screen XY; those alternatives produced alignment/jitter errors in testing. (0.3.0.143: for tentacle overlays, `Control.ViewProjection` read at draw time tracked best in game; the render camera's matrices tracked worse. See MANIFEST.md.)
 - Depth comparison is a separate problem. `TryCaptureDepthProjectionCandidates` exists for the depth renderer's matched depth-space candidates; do not simplify it to the overlay matrix without revalidating the depth-buffer convention and reversed-Z behavior.
 - The collision probe returns physical contact information; it is not a world renderer and should not grow a second general-purpose mesh renderer.
 

@@ -15,7 +15,7 @@ namespace FPSBooster;
 
 /// <summary>
 /// Local-only procedural tentacle test. Four roots are sampled once in world space; each Verlet
-/// centerline drives a generated 3D tube/sucker mesh, drawn with the render camera of the frame on screen
+/// centerline drives a generated 3D tube/sucker mesh, drawn with the camera read at draw time
 /// and depth-tested against FFXIV's reversed-Z scene depth (see <see cref="TentacleGpuRenderer"/>).
 /// </summary>
 public sealed unsafe class TentacleGrabLab : IDisposable
@@ -35,9 +35,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     private bool _useGpuRenderer = true;
     private bool _gpuFailed;
     private string _gpuError = string.Empty;
-    private bool _useControlCamera;
-    private float _cameraDragPeak;
-    private double _cameraDragPeakAt;
     private TentacleSceneLight _light = TentacleSceneLight.Default;
     private readonly TentacleMovementInputLock _movementInputLock;
     private readonly TentacleVisualLimbPose _visualLimbPose;
@@ -295,9 +292,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             DrawCpuPrerequisites();
         }
         ImGui.TextWrapped(_renderStatus);
-
-        ImGui.Checkbox("Use the previous camera matrix (to compare camera drag)##tgrab", ref _useControlCamera);
-        ImGui.TextDisabled($"Previous matrix vs render camera: up to {_cameraDragPeak:F1} px apart in the last few seconds (expect 0 with the camera still).");
     }
 
     private void DrawCpuPrerequisites()
@@ -356,15 +350,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             if (viewportSize.X <= 1f || viewportSize.Y <= 1f)
                 return;
 
-            // Read here, not at the depth bind: this is the camera of the frame the overlay lands on.
+            // Read here rather than at the depth bind: that is what follows camera movement best.
             if (!CollisionProbe.TryCaptureOverlayCamera(out OverlayCamera camera, out string cameraStatus))
             {
                 _renderStatus = cameraStatus;
                 return;
             }
-            MeasureCameraDrag(camera, viewportSize);
-            if (_useControlCamera)
-                camera = camera.UsingControlMatrix();
 
             if (UsingGpu)
                 DrawGpu(camera, viewportPosition, viewportSize);
@@ -386,23 +377,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 _loggedRenderFault = true;
                 _log.Warning(ex, "FPSBooster: Tentacle Grab mesh rendering failed (further failures are suppressed until recovery).");
             }
-        }
-    }
-
-    private void MeasureCameraDrag(in OverlayCamera camera, Vector2 viewportSize)
-    {
-        double now = _clock.Elapsed.TotalSeconds;
-        for (int i = 0; i < TentacleCount; i++)
-        {
-            if (!_drivers[i].IsEnabled)
-                continue;
-            float pixels = camera.ControlDisagreementPixels(_drivers[i].Centerline[0], viewportSize);
-            if (pixels >= _cameraDragPeak || now - _cameraDragPeakAt > 5.0)
-            {
-                _cameraDragPeak = pixels;
-                _cameraDragPeakAt = now;
-            }
-            return;
         }
     }
 
@@ -429,7 +403,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.GetBackgroundDrawList().AddImage(_gpu.TextureId,
                 viewportPosition + imageMin, viewportPosition + imageMax, Vector2.Zero, uvMax, 0xFFFFFFFF);
         }
-        _renderStatus = "Active · GPU renderer · render-camera matrices · reversed-Z scene occlusion.";
+        _renderStatus = "Active · GPU renderer · reversed-Z scene occlusion.";
         _loggedRenderFault = false;
     }
 
@@ -466,7 +440,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                     continue;
 
                 _meshRenderer.AddStrand(driver.Centerline, _baseRadius, driver.Phase, now, driver.IsHolding,
-                    _depthRenderer, camera.ViewProjection, camera.DepthViewProjection, viewportPosition, viewportSize);
+                    _depthRenderer, camera.ViewProjection, viewportPosition, viewportSize);
                 _lastMeshTriangles += _meshRenderer.LastTriangleCount;
             }
 
@@ -475,7 +449,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 ImGui.GetBackgroundDrawList().AddImage(_depthRenderer.TextureId,
                     viewportPosition + imageMin, viewportPosition + imageMax,
                     Vector2.Zero, _depthRenderer.ImageUvMax, 0xFFFFFFFF);
-                _renderStatus = $"Active · CPU fallback · {_lastMeshTriangles:N0} triangles · render-camera matrices · reversed-Z scene occlusion.";
+                _renderStatus = $"Active · CPU fallback · {_lastMeshTriangles:N0} triangles · reversed-Z scene occlusion.";
                 _loggedRenderFault = false;
             }
             else
@@ -1115,14 +1089,14 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine("Safety: ground movement hook zeros normal directional/turn axes only when both ordinary-input gates pass; flight hook zeros its directional/vertical/turn axes while restraint is active. This is not a server/forced-motion freeze. Visual lift uses GameObject.SetDrawOffset and restores the captured DrawOffset. GameObject.Position/SetPosition, hitbox, collision, velocity, and physics are not modified.");
         sb.AppendLine("Bone status: " + _boneStatus);
         sb.AppendLine("Render status: " + _renderStatus);
-        sb.AppendLine($"renderer={(UsingGpu ? "GPU" : "CPU fallback")}, gameLighting={_gpu.GameLighting}, sceneAdapt={_gpu.SceneAdapt:F2}, shadows={_gpu.ShadowStrength:F2}, hudOnTop={_gpu.KeepHudOnTop}, previousCameraMatrix={_useControlCamera}, previousMatrixDragPeakPx={_cameraDragPeak:F1}");
+        sb.AppendLine($"renderer={(UsingGpu ? "GPU" : "CPU fallback")}, gameLighting={_gpu.GameLighting}, sceneAdapt={_gpu.SceneAdapt:F2}, shadows={_gpu.ShadowStrength:F2}, hudOnTop={_gpu.KeepHudOnTop}");
         sb.AppendLine("GPU renderer: " + _gpu.Status + (_gpuFailed ? " FAILED: " + _gpuError : string.Empty));
         sb.AppendLine("Light: " + _light.Description);
         sb.AppendLine("Depth renderer (CPU fallback): " + _depthRenderer.Status);
         sb.AppendLine("Status: " + _status);
         for (int i = 0; i < TentacleCount; i++)
             sb.AppendLine($"Tentacle {i + 1}: {_drivers[i].Status}; enabled={_drivers[i].IsEnabled}; holding={_drivers[i].IsHolding}");
-        sb.AppendLine("Rendering: procedural world-space tube mesh, two raised sucker rows, dorsal ribbing, render-camera matrices, reversed-Z scene-depth composite.");
+        sb.AppendLine("Rendering: procedural world-space tube mesh, two raised sucker rows, dorsal ribbing, draw-time Control.ViewProjection, reversed-Z scene-depth composite.");
         sb.AppendLine("Target filter: left/right forearms and left/right shins only; shins use foot j_asi_d -> calf j_asi_c as the two segment endpoints (not a standalone foot target). Upper arms and thighs are excluded; j_asi_e toe/foot extras are unused.");
         sb.AppendLine("Wrap solver: root-facing helical approach, body-surface orbit radius plus tube radius, 24 centerline nodes, per-link rest lengths, and reduced bend resistance while holding.");
         sb.AppendLine("Player limb pose: automatic name-based forearm/shin discovery. When visual IK is installed, tentacle geometry and IK goals are sampled only from a per-render unmodified P0 animation-pose snapshot published after prior plugin writes are restored and before current-frame IK is applied; this explicitly breaks the self-following feedback loop. The current coil contact point is smoothed and speed-limited, then bounded two-bone IK is applied to the local P0 Havok model-space pose. Forearms use j_ude_a/b -> j_te; shins use j_asi_a/c -> j_asi_d, with j_asi_b compatibility fallback. It preserves the current elbow/knee bend plane, eases in/out, validates full chains before writing, and journals base/result transforms. It changes only the local rendered skeleton pose; GameObject.Position/SetPosition, hitbox, collision, movement, velocity and physics are not written by this layer. Stop/unload attempts to restore previous model-space transforms. Other bone-editing plugins may conflict.");

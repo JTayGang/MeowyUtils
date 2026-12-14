@@ -32,7 +32,9 @@ Each plugin is a self-contained project, so building one doesn't require the oth
 
 ```
 dotnet build SkyrimCompass/SkyrimCompass.csproj -c Release
-dotnet build StatusBridge/StatusBridge.csproj -c Release
+dotnet build HousingToBrio/HousingToBrio.csproj -c Release
+dotnet build RealDebuffs/RealDebuffs.csproj -c Release
+dotnet build FPSBooster/FPSBooster.csproj -c Release
 ```
 
 Or open `MeowyUtils.sln` in Visual Studio / Rider to work on both at once.
@@ -44,7 +46,8 @@ MeowyUtils/
 ├── repo.json              master list read by Dalamud — one entry per plugin
 ├── MeowyUtils.sln         solution referencing both plugin projects
 ├── SkyrimCompass/         plugin source + its own README
-└── StatusBridge/          plugin source + its own README
+└── RealDebuffs/          plugin source + its own README
+└── FPSBooster/          plugin source + its own README
 ```
 
 ## License

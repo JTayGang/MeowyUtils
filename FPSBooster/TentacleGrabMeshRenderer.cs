@@ -4,13 +4,12 @@ using System.Numerics;
 namespace FPSBooster;
 
 /// <summary>
-/// Builds a small, fully 3D procedural tentacle mesh from a world-space centerline and submits
-/// projected triangles to the existing scene-depth compositor. Geometry remains in world space
-/// until projection, so it is independent of the camera and can be occluded by FFXIV scene depth.
+/// CPU fallback for <see cref="TentacleGpuRenderer"/>: builds the tube mesh, projects it in managed code and submits the
+/// triangles to the software scene-depth compositor. Geometry remains in world space until projection.
 /// </summary>
 internal sealed class TentacleGrabMeshRenderer
 {
-    private const int TubeSegments = 48;
+    private const int TubeSegments = TentacleStrandFrames.Segments;
     private const int RingSegments = 12;
     private const int SuckerRows = 2;
     private const int SuckerCountPerRow = 10;
@@ -34,6 +33,7 @@ internal sealed class TentacleGrabMeshRenderer
     private readonly ProjectedVertex[,] _sucker = new ProjectedVertex[SuckerMajorSegments + 1, SuckerMinorSegments + 1];
     private readonly ProjectedVertex[] _suckerDisk = new ProjectedVertex[SuckerMajorSegments + 1];
 
+    private Matrix4x4 _depthViewProjection;
     private static readonly Vector3 LightDirection = Vector3.Normalize(new Vector3(-0.34f, 0.82f, -0.46f));
 
     public int LastTriangleCount { get; private set; }
@@ -46,6 +46,7 @@ internal sealed class TentacleGrabMeshRenderer
         bool holding,
         LiquidLabDepthRenderer target,
         in Matrix4x4 viewProjection,
+        in Matrix4x4 depthViewProjection,
         Vector2 viewportPosition,
         Vector2 viewportSize)
     {
@@ -53,7 +54,8 @@ internal sealed class TentacleGrabMeshRenderer
         if (controlPoints.Length < 4 || baseRadius <= 0.001f)
             return;
 
-        Vector3 eye = EstimateEye(viewProjection);
+        _depthViewProjection = depthViewProjection;
+        Vector3 eye = EstimateEye(depthViewProjection);
         BuildFrames(controlPoints, baseRadius, phase, time, holding, eye,
             viewProjection, viewportPosition, viewportSize);
         SubmitTube(target);
@@ -72,41 +74,11 @@ internal sealed class TentacleGrabMeshRenderer
         Vector2 viewportPosition,
         Vector2 viewportSize)
     {
+        TentacleStrandFrames.Build(points, baseRadius, holding, _centers, _tangents, _sides, _radii);
         for (int i = 0; i <= TubeSegments; i++)
         {
             float u = i / (float)TubeSegments;
-            _centers[i] = SampleCatmullRom(points, u);
-
-            float beforeU = MathF.Max(0f, u - 1f / TubeSegments);
-            float afterU = MathF.Min(1f, u + 1f / TubeSegments);
-            Vector3 direction = SampleCatmullRom(points, afterU) - SampleCatmullRom(points, beforeU);
-            _tangents[i] = NormalizeOr(direction, Vector3.UnitY);
-
-            if (i == 0)
-            {
-                _sides[i] = SafePerpendicular(_tangents[i]);
-            }
-            else
-            {
-                // Parallel-transport the previous frame to avoid the abrupt twisting that a fresh
-                // cross product at each sample causes when the strand passes vertical.
-                Vector3 transported = _sides[i - 1] - _tangents[i] * Vector3.Dot(_sides[i - 1], _tangents[i]);
-                _sides[i] = transported.LengthSquared() > 1e-6f
-                    ? Vector3.Normalize(transported)
-                    : SafePerpendicular(_tangents[i]);
-            }
-
             _ups[i] = NormalizeOr(Vector3.Cross(_tangents[i], _sides[i]), Vector3.UnitZ);
-            // During a hold the tube must keep enough body along the coil to read as a wrap;
-            // the normal open-strand taper made the last half of the grip nearly hair-thin.
-            // Keep a modest taper over the held section and only narrow the final tip.
-            float heldProfile = 0.84f - 0.08f * u;
-            if (u > 0.94f)
-            {
-                float tipT = (u - 0.94f) / 0.06f;
-                heldProfile *= 1f - 0.58f * tipT;
-            }
-            _radii[i] = baseRadius * (holding ? heldProfile : TentacleProfile.Taper(u));
 
             for (int ring = 0; ring < RingSegments; ring++)
             {
@@ -183,6 +155,9 @@ internal sealed class TentacleGrabMeshRenderer
             {
                 float u = 0.20f + ((suckerIndex + 0.5f) / SuckerCountPerRow) * 0.73f;
                 GetFrame(u, out Vector3 center, out Vector3 tangent, out Vector3 side, out _, out float taperRadius);
+                // Known quirk, kept so this fallback costs and looks as it did: the frame radius already includes
+                // baseRadius, so this squares it and every sucker falls under the cutoff. The GPU renderer draws them;
+                // drawing them here would more than double this path's triangle count.
                 float radius = baseRadius * taperRadius;
                 if (radius < 0.006f)
                     continue;
@@ -253,7 +228,7 @@ internal sealed class TentacleGrabMeshRenderer
         radius = _radii[index] + (_radii[index + 1] - _radii[index]) * blend;
     }
 
-    private static ProjectedVertex Project(
+    private ProjectedVertex Project(
         Vector3 world,
         uint color,
         in Matrix4x4 viewProjection,
@@ -262,7 +237,7 @@ internal sealed class TentacleGrabMeshRenderer
     {
         if (!CollisionProbe.TryProjectWorldScreenAllowOffscreen(world, viewProjection,
                 viewportPosition, viewportSize, out Vector2 screen)
-            || !CollisionProbe.TryProjectDeviceDepth(world, viewProjection, out float depth, out _)
+            || !CollisionProbe.TryProjectDeviceDepth(world, _depthViewProjection, out float depth, out _)
             || depth < 0f || depth > 1f)
             return default;
 
@@ -323,30 +298,9 @@ internal sealed class TentacleGrabMeshRenderer
         return Vector3.Zero;
     }
 
-    private static Vector3 SampleCatmullRom(ReadOnlySpan<Vector3> points, float u)
-    {
-        float sample = Math.Clamp(u, 0f, 1f) * (points.Length - 1);
-        int index = Math.Min((int)sample, points.Length - 2);
-        float t = sample - index;
-        Vector3 p0 = points[Math.Max(0, index - 1)];
-        Vector3 p1 = points[index];
-        Vector3 p2 = points[index + 1];
-        Vector3 p3 = points[Math.Min(points.Length - 1, index + 2)];
-        float t2 = t * t;
-        float t3 = t2 * t;
-        return 0.5f * ((2f * p1)
-            + (-p0 + p2) * t
-            + (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2
-            + (-p0 + 3f * p1 - 3f * p2 + p3) * t3);
-    }
+    private static Vector3 NormalizeOr(Vector3 value, Vector3 fallback)
+        => TentacleStrandFrames.NormalizeOr(value, fallback);
 
     private static Vector3 SafePerpendicular(Vector3 direction)
-    {
-        Vector3 reference = MathF.Abs(Vector3.Dot(direction, Vector3.UnitY)) < 0.88f
-            ? Vector3.UnitY : Vector3.UnitX;
-        return NormalizeOr(Vector3.Cross(direction, reference), Vector3.UnitZ);
-    }
-
-    private static Vector3 NormalizeOr(Vector3 value, Vector3 fallback)
-        => value.LengthSquared() > 1e-8f ? Vector3.Normalize(value) : fallback;
+        => TentacleStrandFrames.SafePerpendicular(direction);
 }

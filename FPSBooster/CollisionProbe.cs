@@ -511,6 +511,72 @@ public sealed unsafe class CollisionProbe : IDisposable
     }
 
     /// <summary>
+    /// The render camera of the frame being presented (see <see cref="OverlayCamera"/>). Call it while drawing, not
+    /// from a hook or framework tick: the point is to read the same frame that is on screen.
+    /// </summary>
+    internal static bool TryCaptureOverlayCamera(out OverlayCamera camera, out string status)
+    {
+        camera = default;
+        if (!TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 control, out status))
+            return false;
+
+        camera = OverlayCamera.From(render->ViewMatrix, render->ProjectionMatrix, render->ProjectionMatrix2, control);
+        status = camera.DepthFromRenderCamera
+            ? "Render camera view with steady projection (screen) and jittered projection (depth)."
+            : "Render camera for screen placement; its jittered projection is not reversed-Z, so depth uses Control.ViewProjection.";
+        return true;
+    }
+
+    /// <summary>Screen projection from the render camera, for overlays that need no depth.</summary>
+    public static bool TryCaptureRenderProjection(out Matrix4x4 viewProjection, out Matrix4x4 projectionMatrix, out string status)
+    {
+        viewProjection = default;
+        projectionMatrix = default;
+        if (!TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 control, out status))
+            return false;
+
+        projectionMatrix = render->ProjectionMatrix;
+        viewProjection = OverlayCamera.From(render->ViewMatrix, projectionMatrix, render->ProjectionMatrix2, control).ViewProjection;
+        status = "Render camera view and projection.";
+        return true;
+    }
+
+    private static bool TryGetRenderCamera(out RenderCamera* render, out Matrix4x4 controlViewProjection, out string status)
+    {
+        render = null;
+        controlViewProjection = default;
+        status = string.Empty;
+        try
+        {
+            ControlStruct* control = ControlStruct.Instance();
+            if (control == null)
+            {
+                status = "Control.Instance() is unavailable.";
+                return false;
+            }
+            controlViewProjection = control->ViewProjectionMatrix;
+
+            var graphics = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CameraManager.Instance();
+            if (graphics != null && graphics->CurrentCamera != null)
+                render = graphics->CurrentCamera->RenderCamera;
+            if (render == null)
+            {
+                GameCamera* gameCamera = control->CameraManager.GetActiveCamera();
+                if (gameCamera != null)
+                    render = ((SceneCamera*)((byte*)gameCamera + EmbeddedSceneCameraOffset))->RenderCamera;
+            }
+            if (render == null)
+                status = "No render camera is available.";
+            return render != null;
+        }
+        catch (Exception ex)
+        {
+            status = "Render-camera sampling failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Captures the stable Scene-camera matrix for screen placement plus independent matrix
     /// candidates for device-depth encoding. Screen XY remains on Scene.View × Render.Projection;
     /// depth can be tested against the low-level Render camera or the game's combined Control VP.

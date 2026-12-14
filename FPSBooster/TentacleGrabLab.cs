@@ -15,8 +15,8 @@ namespace FPSBooster;
 
 /// <summary>
 /// Local-only procedural tentacle test. Four roots are sampled once in world space; each Verlet
-/// centerline drives a generated 3D tube/sucker mesh, projected with the camera matrix captured at
-/// the selected scene-depth bind and composited against FFXIV's reversed-Z depth buffer.
+/// centerline drives a generated 3D tube/sucker mesh, drawn with the render camera of the frame on screen
+/// and depth-tested against FFXIV's reversed-Z scene depth (see <see cref="TentacleGpuRenderer"/>).
 /// </summary>
 public sealed unsafe class TentacleGrabLab : IDisposable
 {
@@ -31,6 +31,14 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     private readonly FluidSimulationProbe _fluid;
     private readonly LiquidLabDepthRenderer _depthRenderer;
     private readonly TentacleGrabMeshRenderer _meshRenderer = new();
+    private readonly TentacleGpuRenderer _gpu = new();
+    private bool _useGpuRenderer = true;
+    private bool _gpuFailed;
+    private string _gpuError = string.Empty;
+    private bool _useControlCamera;
+    private float _cameraDragPeak;
+    private double _cameraDragPeakAt;
+    private TentacleSceneLight _light = TentacleSceneLight.Default;
     private readonly TentacleMovementInputLock _movementInputLock;
     private readonly TentacleVisualLimbPose _visualLimbPose;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -119,47 +127,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         ImGui.TextWrapped("Four procedural 3D tentacles with fixed world-space roots. Their generated tube meshes have two raised rows of suction cups, a ribbed dorsal surface, and a tapered green body. Each mesh is projected from world coordinates and composited against FFXIV scene depth, so foreground geometry can hide it.");
         ImGui.Separator();
-        ImGui.Text("3D rendering prerequisites");
-        if (!_fluid.IsCreated)
-        {
-            if (ImGui.Button("Initialize shared GPU resources"))
-            {
-                try
-                {
-                    _fluid.Create();
-                    _renderStatus = _fluid.Status;
-                }
-                catch (Exception ex)
-                {
-                    _renderStatus = "GPU initialization failed: " + ex.GetBaseException().Message;
-                    _log.Warning(ex, "FPSBooster: Tentacle Grab could not initialize its GPU resources.");
-                }
-            }
-            ImGui.SameLine();
-            ImGui.TextDisabled("Required for the plugin-owned mesh/depth compositor.");
-        }
-        else
-        {
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Shared GPU resources ready");
-        }
-
-        if (!_sceneDepth.IsCapturing)
-        {
-            if (ImGui.Button("Start read-only scene-depth capture"))
-            {
-                bool started = _sceneDepth.EnsureCaptureStarted();
-                _renderStatus = started ? "Scene-depth capture started; waiting for a compatible DSV snapshot." : _sceneDepth.HookStatus + " " + _sceneDepth.Status;
-            }
-        }
-        else
-        {
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Scene-depth capture active");
-        }
-        ImGui.TextWrapped(_renderStatus);
-        if (!string.IsNullOrWhiteSpace(_fluid.Error))
-            ImGui.TextColored(new Vector4(1f, 0.55f, 0.35f, 1f), _fluid.Error);
-        ImGui.TextDisabled(_sceneDepth.HookStatus + " · " + _sceneDepth.Status);
-        ImGui.TextDisabled("Depth is read-only: the mesh is rasterized into FPSBooster-owned textures and compared with the captured reversed-Z scene depth. It does not write to FFXIV's depth buffer or cast game-engine shadows.");
+        DrawRenderingSettings();
 
         ImGui.Separator();
         ImGui.Text("Automatic forearm / shin detection");
@@ -270,7 +238,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.TextDisabled("Movement hook: " + _movementInputLock.Status);
 
         ImGui.Separator();
-        bool canStart = _limbTargets.Count > 0 && _fluid.IsCreated && _sceneDepth.IsCapturing;
+        bool canStart = _limbTargets.Count > 0 && CanRender;
         ImGui.BeginDisabled(_running || !canStart);
         if (ImGui.Button("Spawn four procedural depth-aware tentacles", new Vector2(300f, 0f)))
             StartTest();
@@ -295,10 +263,83 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.TextDisabled(_lastWalkStatus);
         for (int i = 0; i < TentacleCount; i++)
             ImGui.TextDisabled($"Tentacle {i + 1}: {_drivers[i].Status}");
-        ImGui.TextDisabled(_depthRenderer.Status);
+        ImGui.TextDisabled(UsingGpu ? _gpu.Status : _depthRenderer.Status);
 
         if (ImGui.Button("Copy Tentacle Grab report"))
             ImGui.SetClipboardText(BuildReport());
+    }
+
+    private bool UsingGpu => _useGpuRenderer && !_gpuFailed;
+
+    // The GPU renderer reads the game's targets itself. The CPU fallback needs the shared resources and a captured depth.
+    private bool CanRender => UsingGpu || (_fluid.IsCreated && _sceneDepth.IsCapturing);
+
+    private void DrawRenderingSettings()
+    {
+        ImGui.Text("3D rendering");
+        if (ImGui.Checkbox("GPU renderer: game lighting, shadows, far cheaper##tgrab", ref _useGpuRenderer))
+            _gpuFailed = false;
+        if (UsingGpu)
+        {
+            _gpu.DrawSettings("tgrab");
+            ImGui.TextDisabled("Light: " + _light.Description);
+        }
+        else
+        {
+            if (_gpuFailed)
+            {
+                ImGui.TextColored(new Vector4(1f, 0.55f, 0.35f, 1f), "GPU renderer failed, CPU fallback active: " + _gpuError);
+                if (ImGui.Button("Retry GPU renderer##tgrab"))
+                    _gpuFailed = false;
+            }
+            DrawCpuPrerequisites();
+        }
+        ImGui.TextWrapped(_renderStatus);
+
+        ImGui.Checkbox("Use the previous camera matrix (to compare camera drag)##tgrab", ref _useControlCamera);
+        ImGui.TextDisabled($"Previous matrix vs render camera: up to {_cameraDragPeak:F1} px apart in the last few seconds (expect 0 with the camera still).");
+    }
+
+    private void DrawCpuPrerequisites()
+    {
+        if (!_fluid.IsCreated)
+        {
+            if (ImGui.Button("Initialize shared GPU resources"))
+            {
+                try
+                {
+                    _fluid.Create();
+                    _renderStatus = _fluid.Status;
+                }
+                catch (Exception ex)
+                {
+                    _renderStatus = "GPU initialization failed: " + ex.GetBaseException().Message;
+                    _log.Warning(ex, "FPSBooster: Tentacle Grab could not initialize its GPU resources.");
+                }
+            }
+            ImGui.SameLine();
+            ImGui.TextDisabled("Required for the plugin-owned mesh/depth compositor.");
+        }
+        else
+        {
+            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Shared GPU resources ready");
+        }
+
+        if (!_sceneDepth.IsCapturing)
+        {
+            if (ImGui.Button("Start read-only scene-depth capture"))
+            {
+                bool started = _sceneDepth.EnsureCaptureStarted();
+                _renderStatus = started ? "Scene-depth capture started; waiting for a compatible DSV snapshot." : _sceneDepth.HookStatus + " " + _sceneDepth.Status;
+            }
+        }
+        else
+        {
+            ImGui.TextColored(new Vector4(0.45f, 0.85f, 0.45f, 1f), "Scene-depth capture active");
+        }
+        if (!string.IsNullOrWhiteSpace(_fluid.Error))
+            ImGui.TextColored(new Vector4(1f, 0.55f, 0.35f, 1f), _fluid.Error);
+        ImGui.TextDisabled(_sceneDepth.HookStatus + " · " + _sceneDepth.Status);
     }
 
     /// <summary>Runs after scene-depth capture and Liquid Lab's own draw hook.</summary>
@@ -307,37 +348,111 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         if (_disposed || !_running)
             return;
 
-        ID3D11ShaderResourceView? depthSrv = null;
         try
         {
-            if (!_fluid.IsCreated)
-            {
-                _renderStatus = "Waiting for shared GPU resources. Initialize them in this tab.";
-                return;
-            }
-            if (!_sceneDepth.IsCapturing)
-            {
-                _renderStatus = "Scene-depth capture is stopped. Start it in this tab to render the tentacles.";
-                return;
-            }
-
             var viewport = ImGui.GetMainViewport();
             Vector2 viewportPosition = viewport.Pos;
             Vector2 viewportSize = viewport.Size;
             if (viewportSize.X <= 1f || viewportSize.Y <= 1f)
                 return;
 
-            if (!_sceneDepth.TryAcquireSelectedDepthSrv(out depthSrv, out uint depthWidth, out uint depthHeight,
-                    out _, out _, out Matrix4x4 depthControlViewProjection, out bool hasDepthProjection,
-                    out string projectionStatus))
+            // Read here, not at the depth bind: this is the camera of the frame the overlay lands on.
+            if (!CollisionProbe.TryCaptureOverlayCamera(out OverlayCamera camera, out string cameraStatus))
             {
-                _renderStatus = "Waiting for a compatible single-sample scene-depth SRV. " + projectionStatus;
+                _renderStatus = cameraStatus;
                 return;
             }
+            MeasureCameraDrag(camera, viewportSize);
+            if (_useControlCamera)
+                camera = camera.UsingControlMatrix();
 
-            if (depthSrv == null || !hasDepthProjection)
+            if (UsingGpu)
+                DrawGpu(camera, viewportPosition, viewportSize);
+            else
+                DrawCpu(camera, viewportPosition, viewportSize);
+        }
+        catch (Exception ex)
+        {
+            _renderStatus = "Tentacle mesh render failed: " + ex.GetBaseException().Message;
+            if (UsingGpu)
             {
-                _renderStatus = "Scene depth is available, but its DSV-bound camera snapshot is not. " + projectionStatus;
+                // fall back to the CPU path from the next frame; the UI offers a retry
+                _gpuFailed = true;
+                _gpuError = ex.GetBaseException().Message;
+                _gpu.Dispose();
+            }
+            if (!_loggedRenderFault)
+            {
+                _loggedRenderFault = true;
+                _log.Warning(ex, "FPSBooster: Tentacle Grab mesh rendering failed (further failures are suppressed until recovery).");
+            }
+        }
+    }
+
+    private void MeasureCameraDrag(in OverlayCamera camera, Vector2 viewportSize)
+    {
+        double now = _clock.Elapsed.TotalSeconds;
+        for (int i = 0; i < TentacleCount; i++)
+        {
+            if (!_drivers[i].IsEnabled)
+                continue;
+            float pixels = camera.ControlDisagreementPixels(_drivers[i].Centerline[0], viewportSize);
+            if (pixels >= _cameraDragPeak || now - _cameraDragPeakAt > 5.0)
+            {
+                _cameraDragPeak = pixels;
+                _cameraDragPeakAt = now;
+            }
+            return;
+        }
+    }
+
+    private void DrawGpu(in OverlayCamera camera, Vector2 viewportPosition, Vector2 viewportSize)
+    {
+        if (!TentacleGameAccess.TryCapture(out TentacleGameTargets game, out string unavailable))
+        {
+            _renderStatus = unavailable;
+            return;
+        }
+
+        _gpu.Begin();
+        for (int i = 0; i < TentacleCount; i++)
+        {
+            GrabTentacleDriver driver = _drivers[i];
+            if (driver.IsEnabled)
+                _gpu.AddStrand(driver.Centerline, _baseRadius, driver.IsHolding, driver.Phase);
+        }
+
+        _light = TentacleSceneLight.Capture();
+        if (_gpu.TryRender(camera, _light, game, viewportSize, (float)_clock.Elapsed.TotalSeconds,
+                out Vector2 imageMin, out Vector2 imageMax, out Vector2 uvMax))
+        {
+            ImGui.GetBackgroundDrawList().AddImage(_gpu.TextureId,
+                viewportPosition + imageMin, viewportPosition + imageMax, Vector2.Zero, uvMax, 0xFFFFFFFF);
+        }
+        _renderStatus = "Active · GPU renderer · render-camera matrices · reversed-Z scene occlusion.";
+        _loggedRenderFault = false;
+    }
+
+    private void DrawCpu(in OverlayCamera camera, Vector2 viewportPosition, Vector2 viewportSize)
+    {
+        if (!_fluid.IsCreated)
+        {
+            _renderStatus = "Waiting for shared GPU resources. Initialize them in this tab.";
+            return;
+        }
+        if (!_sceneDepth.IsCapturing)
+        {
+            _renderStatus = "Scene-depth capture is stopped. Start it in this tab to render the tentacles.";
+            return;
+        }
+
+        ID3D11ShaderResourceView? depthSrv = null;
+        try
+        {
+            if (!_sceneDepth.TryAcquireSelectedDepthSrv(out depthSrv, out uint depthWidth, out uint depthHeight,
+                    out _, out _, out _, out _, out string projectionStatus) || depthSrv == null)
+            {
+                _renderStatus = "Waiting for a compatible single-sample scene-depth SRV. " + projectionStatus;
                 return;
             }
 
@@ -351,7 +466,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                     continue;
 
                 _meshRenderer.AddStrand(driver.Centerline, _baseRadius, driver.Phase, now, driver.IsHolding,
-                    _depthRenderer, depthControlViewProjection, viewportPosition, viewportSize);
+                    _depthRenderer, camera.ViewProjection, camera.DepthViewProjection, viewportPosition, viewportSize);
                 _lastMeshTriangles += _meshRenderer.LastTriangleCount;
             }
 
@@ -360,21 +475,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 ImGui.GetBackgroundDrawList().AddImage(_depthRenderer.TextureId,
                     viewportPosition + imageMin, viewportPosition + imageMax,
                     Vector2.Zero, _depthRenderer.ImageUvMax, 0xFFFFFFFF);
-                _renderStatus = $"Active · {TentacleCount} procedural world meshes · {_lastMeshTriangles:N0} triangles · DSV-bound Control.ViewProjection · reversed-Z scene occlusion.";
+                _renderStatus = $"Active · CPU fallback · {_lastMeshTriangles:N0} triangles · render-camera matrices · reversed-Z scene occlusion.";
                 _loggedRenderFault = false;
             }
             else
             {
                 _renderStatus = "Depth-aware mesh compositor did not produce a visible patch. " + _depthRenderer.Status;
-            }
-        }
-        catch (Exception ex)
-        {
-            _renderStatus = "Tentacle mesh render failed: " + ex.GetBaseException().Message;
-            if (!_loggedRenderFault)
-            {
-                _loggedRenderFault = true;
-                _log.Warning(ex, "FPSBooster: Tentacle Grab mesh rendering failed (further failures are suppressed until recovery).");
             }
         }
         finally
@@ -419,7 +525,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
     private void StartTest()
     {
-        if (_disposed || _running || !_fluid.IsCreated || !_sceneDepth.IsCapturing)
+        if (_disposed || _running || !CanRender)
             return;
 
         RefreshBoneChoices();
@@ -1009,11 +1115,14 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine("Safety: ground movement hook zeros normal directional/turn axes only when both ordinary-input gates pass; flight hook zeros its directional/vertical/turn axes while restraint is active. This is not a server/forced-motion freeze. Visual lift uses GameObject.SetDrawOffset and restores the captured DrawOffset. GameObject.Position/SetPosition, hitbox, collision, velocity, and physics are not modified.");
         sb.AppendLine("Bone status: " + _boneStatus);
         sb.AppendLine("Render status: " + _renderStatus);
-        sb.AppendLine("Depth renderer: " + _depthRenderer.Status);
+        sb.AppendLine($"renderer={(UsingGpu ? "GPU" : "CPU fallback")}, gameLighting={_gpu.GameLighting}, sceneAdapt={_gpu.SceneAdapt:F2}, shadows={_gpu.ShadowStrength:F2}, hudOnTop={_gpu.KeepHudOnTop}, previousCameraMatrix={_useControlCamera}, previousMatrixDragPeakPx={_cameraDragPeak:F1}");
+        sb.AppendLine("GPU renderer: " + _gpu.Status + (_gpuFailed ? " FAILED: " + _gpuError : string.Empty));
+        sb.AppendLine("Light: " + _light.Description);
+        sb.AppendLine("Depth renderer (CPU fallback): " + _depthRenderer.Status);
         sb.AppendLine("Status: " + _status);
         for (int i = 0; i < TentacleCount; i++)
             sb.AppendLine($"Tentacle {i + 1}: {_drivers[i].Status}; enabled={_drivers[i].IsEnabled}; holding={_drivers[i].IsHolding}");
-        sb.AppendLine("Rendering: procedural world-space tube mesh, two raised sucker rows, dorsal ribbing, DSV-bound Control.ViewProjection, reversed-Z scene-depth composite.");
+        sb.AppendLine("Rendering: procedural world-space tube mesh, two raised sucker rows, dorsal ribbing, render-camera matrices, reversed-Z scene-depth composite.");
         sb.AppendLine("Target filter: left/right forearms and left/right shins only; shins use foot j_asi_d -> calf j_asi_c as the two segment endpoints (not a standalone foot target). Upper arms and thighs are excluded; j_asi_e toe/foot extras are unused.");
         sb.AppendLine("Wrap solver: root-facing helical approach, body-surface orbit radius plus tube radius, 24 centerline nodes, per-link rest lengths, and reduced bend resistance while holding.");
         sb.AppendLine("Player limb pose: automatic name-based forearm/shin discovery. When visual IK is installed, tentacle geometry and IK goals are sampled only from a per-render unmodified P0 animation-pose snapshot published after prior plugin writes are restored and before current-frame IK is applied; this explicitly breaks the self-following feedback loop. The current coil contact point is smoothed and speed-limited, then bounded two-bone IK is applied to the local P0 Havok model-space pose. Forearms use j_ude_a/b -> j_te; shins use j_asi_a/c -> j_asi_d, with j_asi_b compatibility fallback. It preserves the current elbow/knee bend plane, eases in/out, validates full chains before writing, and journals base/result transforms. It changes only the local rendered skeleton pose; GameObject.Position/SetPosition, hitbox, collision, movement, velocity and physics are not written by this layer. Stop/unload attempts to restore previous model-space transforms. Other bone-editing plugins may conflict.");
@@ -1035,6 +1144,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _movementInputLock.Dispose();
         _visualLimbPose.Dispose();
         _depthRenderer.Dispose();
+        _gpu.Dispose();
     }
 
     private static bool IsFinite(Vector3 value)

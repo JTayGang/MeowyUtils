@@ -74,6 +74,7 @@ public sealed class Plugin : IDalamudPlugin
         TentacleLab = new TentacleLab(ot, fw, log);
         NativeSkeletalModel = new NativeSkeletalModelProbe(pi, ot, data, fw, log);
         TentacleLab.AttachProbe(NativeSkeletalModel);
+        TentacleLab.AttachMeshDrawer(new TentacleLabMeshDrawer(log));
         TentacleGrabLab = new TentacleGrabLab(ot, fw, log, Liquid, GroundedFluid.SceneDepth, FluidSimulation, interop, sigScanner);
         _cfgWin = new ConfigWindow(this);
         _ws.AddWindow(_cfgWin);

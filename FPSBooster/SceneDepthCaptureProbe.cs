@@ -95,6 +95,29 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
     private readonly Matrix4x4[] _candidateControlViewProjections = new Matrix4x4[MaximumCandidates];
     private readonly bool[] _candidateProjectionValid = new bool[MaximumCandidates];
     private readonly List<string> _lastReports = new(MaximumCandidates);
+    // Reused every frame by ProcessFrameAtUiStage.
+    private readonly nint[] _frameCandidates = new nint[MaximumCandidates];
+    private readonly Matrix4x4[] _frameViewProjections = new Matrix4x4[MaximumCandidates];
+    private readonly Matrix4x4[] _frameRenderViewProjections = new Matrix4x4[MaximumCandidates];
+    private readonly Matrix4x4[] _frameControlViewProjections = new Matrix4x4[MaximumCandidates];
+    private readonly bool[] _frameProjectionValid = new bool[MaximumCandidates];
+    // What this frame's candidates were. They become report lines only when something reads them (see Reports).
+    private readonly CandidateInfo[] _seen = new CandidateInfo[MaximumCandidates];
+    private int _seenCount;
+    private bool _reportsStale;
+    private long _diagnosticsDrawnFrame = long.MinValue / 2;
+    private (int Seen, int Eligible, int Overflow) _statusShows = (-1, 0, 0);
+
+    private enum CandidateVerdict { Unreadable, TooSmall, UnsupportedFormat, NotShaderReadable, UnsupportedShape, Eligible }
+
+    private struct CandidateInfo
+    {
+        public nint Dsv;
+        public CandidateVerdict Verdict;
+        public string Detail;
+        public NativeTexture2DDescription Texture;
+        public NativeDepthStencilViewDescription View;
+    }
     private readonly SceneDepthPreviewRenderer _previewRenderer;
     private Hook<OmSetRenderTargetsDelegate>? _hook;
     private OmSetRenderTargetsDelegate? _original;
@@ -238,12 +261,13 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         if (!string.IsNullOrWhiteSpace(_lastError))
             ImGui.TextColored(new Vector4(1f, 0.45f, 0.35f, 1f), _lastError);
 
+        _diagnosticsDrawnFrame = _completedFrames;
         ImGui.Separator();
         ImGui.Text("Depth-stencil candidates from latest scene pass");
-        if (_lastReports.Count == 0)
+        if (Reports.Count == 0)
             ImGui.TextDisabled("No candidate list available yet. Start capture and let one rendered frame complete.");
         else
-            foreach (string report in _lastReports)
+            foreach (string report in Reports)
                 ImGui.BulletText(report);
 
         ImGui.Separator();
@@ -266,7 +290,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             ImGui.TextDisabled("The selected view is multisampled; the first grayscale preview supports single-sample Texture2D resources only.");
         }
 
-        if (!string.IsNullOrWhiteSpace(_lastError) || _lastReports.Count > 0)
+        if (!string.IsNullOrWhiteSpace(_lastError) || Reports.Count > 0)
         {
             if (ImGui.Button("Copy depth report"))
                 ImGui.SetClipboardText(new ImU8String(BuildReport()).Span);
@@ -304,6 +328,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             Volatile.Write(ref _captureActive, 1);
             _hookStatus = $"Installed on immediate context 0x{_immediateContext:X}; observing OMSetRenderTargets vtable[33].";
             _captureStatus = "Waiting for the next UI-stage snapshot of scene DSV binds.";
+            _statusShows = (-1, 0, 0);   // the next snapshot rewrites the status
             _lastError = string.Empty;
         }
         catch (Exception ex)
@@ -329,6 +354,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         ReleaseSelectedView("Capture stopped; selected depth SRV released.");
         _hookStatus = "Stopped.";
         _captureStatus = "Capture stopped.";
+        _statusShows = (-1, 0, 0);   // the next snapshot rewrites the status
     }
 
     private void OmSetRenderTargetsDetour(nint context, uint renderTargetCount, nint* renderTargetViews, nint depthStencilView)
@@ -403,16 +429,12 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
 
         int count = Math.Clamp(_candidateCount, 0, MaximumCandidates);
         _lastOverflowBindEvents = Interlocked.Exchange(ref _overflowBindEvents, 0);
-        var candidates = new nint[count];
-        var candidateViewProjections = new Matrix4x4[count];
-        var candidateRenderViewProjections = new Matrix4x4[count];
-        var candidateControlViewProjections = new Matrix4x4[count];
-        var candidateProjectionValid = new bool[count];
+        nint[] candidates = _frameCandidates;
         Array.Copy(_candidatePointers, candidates, count);
-        Array.Copy(_candidateViewProjections, candidateViewProjections, count);
-        Array.Copy(_candidateRenderViewProjections, candidateRenderViewProjections, count);
-        Array.Copy(_candidateControlViewProjections, candidateControlViewProjections, count);
-        Array.Copy(_candidateProjectionValid, candidateProjectionValid, count);
+        Array.Copy(_candidateViewProjections, _frameViewProjections, count);
+        Array.Copy(_candidateRenderViewProjections, _frameRenderViewProjections, count);
+        Array.Copy(_candidateControlViewProjections, _frameControlViewProjections, count);
+        Array.Copy(_candidateProjectionValid, _frameProjectionValid, count);
         Array.Clear(_candidatePointers, 0, count);
         Array.Clear(_candidateViewProjections, 0, count);
         Array.Clear(_candidateRenderViewProjections, 0, count);
@@ -421,7 +443,8 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         _candidateCount = 0;
         _completedFrames++;
 
-        _lastReports.Clear();
+        _seenCount = 0;
+        _reportsStale = true;
         _eligibleCandidateCount = 0;
         nint autoCandidate = 0;
         NativeTexture2DDescription autoDescription = default;
@@ -429,7 +452,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         Matrix4x4 autoRenderViewProjection = default;
         Matrix4x4 autoControlViewProjection = default;
         bool autoProjectionValid = false;
-        string autoReason = string.Empty;
+        int autoOrdinal = 0;
         double bestScore = double.MaxValue;
         long bestPixels = 0;
         bool selectedSeen = false;
@@ -443,12 +466,14 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
 
         try
         {
-            for (int ordinal = 0; ordinal < candidates.Length; ordinal++)
+            for (int ordinal = 0; ordinal < count; ordinal++)
             {
                 nint dsv = candidates[ordinal];
+                ref CandidateInfo seen = ref _seen[_seenCount++];
+                seen = new CandidateInfo { Dsv = dsv, Verdict = CandidateVerdict.Unreadable };
                 if (!TryInspectDsv(dsv, out NativeTexture2DDescription texture, out NativeDepthStencilViewDescription view, out string detail))
                 {
-                    _lastReports.Add($"DSV #{ordinal + 1} 0x{dsv:X}: {detail}");
+                    seen.Detail = detail;
                     continue;
                 }
 
@@ -461,21 +486,15 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 bool dimensionCandidate = view.ViewDimension == 3; // D3D11_DSV_DIMENSION_TEXTURE2D
                 bool eligible = resolutionCandidate && formatCandidate && bindCandidate && dimensionCandidate
                     && texture.ArraySize == 1;
-                string report = $"DSV #{ordinal + 1} 0x{dsv:X}: {texture.Width}×{texture.Height}, resource {DescribeFormat(texture.Format)}, view {DescribeFormat(view.Format)} / dimension {view.ViewDimension}, samples {texture.SampleCount}/{texture.SampleQuality}, mips {texture.MipLevels}, array {texture.ArraySize}, bind 0x{texture.BindFlags:X}";
-                if (!resolutionCandidate)
-                    report += " · skipped: below half viewport resolution";
-                else if (!formatCandidate)
-                    report += " · skipped: resource/view format pair is unsupported";
-                else if (!bindCandidate)
-                    report += " · skipped: D3D11_BIND_SHADER_RESOURCE is absent";
-                else if (!dimensionCandidate || texture.ArraySize != 1)
-                    report += " · skipped: first preview supports Texture2D, array size 1";
-                else
-                {
-                    report += " · eligible for depth SRV";
+                seen.Texture = texture;
+                seen.View = view;
+                seen.Verdict = !resolutionCandidate ? CandidateVerdict.TooSmall
+                    : !formatCandidate ? CandidateVerdict.UnsupportedFormat
+                    : !bindCandidate ? CandidateVerdict.NotShaderReadable
+                    : !eligible ? CandidateVerdict.UnsupportedShape
+                    : CandidateVerdict.Eligible;
+                if (eligible)
                     _eligibleCandidateCount++;
-                }
-                _lastReports.Add(report);
 
                 if (dsv == _selectedDsvKey && texture.Width == _selectedWidth && texture.Height == _selectedHeight
                     && texture.SampleCount == _selectedSampleCount)
@@ -484,7 +503,6 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 if (!eligible)
                     continue;
 
-                string reason = $"DSV #{ordinal + 1}, {texture.Width}×{texture.Height}, {DescribeFormat(texture.Format)}, {texture.SampleCount} sample(s)";
                 // Prefer a candidate matching the actual viewport over large off-screen
                 // resources such as shadow maps. Exact width/height matches score best.
                 double candidateAspect = (double)texture.Width / Math.Max(texture.Height, 1u);
@@ -497,11 +515,11 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 {
                     autoCandidate = dsv;
                     autoDescription = texture;
-                    autoViewProjection = candidateViewProjections[ordinal];
-                    autoRenderViewProjection = candidateRenderViewProjections[ordinal];
-                    autoControlViewProjection = candidateControlViewProjections[ordinal];
-                    autoProjectionValid = candidateProjectionValid[ordinal];
-                    autoReason = reason;
+                    autoViewProjection = _frameViewProjections[ordinal];
+                    autoRenderViewProjection = _frameRenderViewProjections[ordinal];
+                    autoControlViewProjection = _frameControlViewProjections[ordinal];
+                    autoProjectionValid = _frameProjectionValid[ordinal];
+                    autoOrdinal = ordinal;
                     bestScore = score;
                     bestPixels = pixels;
                 }
@@ -509,7 +527,6 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
 
             nint bestCandidate = autoCandidate;
             NativeTexture2DDescription bestDescription = autoDescription;
-            string bestReason = autoReason;
 
             if (_selectedDepthSrv != 0 && !selectedSeen)
                 _selectedMissingFrames++;
@@ -523,6 +540,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                 || bestDescription.SampleCount != _selectedSampleCount);
             if (bestCandidate != 0 && (mustRecreate || _selectedDepthSrv == 0 || newBest))
             {
+                string bestReason = $"DSV #{autoOrdinal + 1}, {bestDescription.Width}×{bestDescription.Height}, {DescribeFormat(bestDescription.Format)}, {bestDescription.SampleCount} sample(s)";
                 if (TryCreateDepthSrv(bestCandidate, bestDescription, out nint shaderResourceView, out string createStatus))
                 {
                     ReleaseSelectedView("Replaced by the selected scene depth candidate.");
@@ -541,9 +559,10 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
                     Interlocked.Increment(ref _captureFailures);
                 }
             }
-            else if (bestCandidate == 0 && _lastReports.Count == 0)
+            else if (bestCandidate == 0 && _seenCount == 0)
             {
                 _captureStatus = "No DSV candidates were bound on the captured UI frame.";
+                _statusShows = (0, 0, _lastOverflowBindEvents);
             }
 
             // ReleaseSelectedView() clears the old matrix snapshot when the SRV changes.
@@ -563,16 +582,22 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
             if (_selectedDepthSrv != 0 && _selectedMissingFrames >= 3)
                 ReleaseSelectedView("The selected DSV was absent for three completed scene captures; released the potentially stale SRV.");
 
-            if (_selectedDepthSrv != 0 && _selectedSampleCount == 1)
+            // The grayscale preview is a full render pass, so only while the diagnostics panel is being drawn.
+            if (_selectedDepthSrv != 0 && _selectedSampleCount == 1 && _completedFrames - _diagnosticsDrawnFrame <= 1)
             {
                 if (!_previewRenderer.Render(_selectedDepthSrv, _selectedWidth, _selectedHeight))
                     _lastError = _previewRenderer.Status;
             }
 
-            _captureStatus = _lastReports.Count == 0
-                ? "No DSV candidates were bound on the latest captured UI frame."
-                : $"Captured {_lastReports.Count} DSV candidate(s); {_eligibleCandidateCount} eligible for depth preview."
-                    + (_lastOverflowBindEvents > 0 ? $" {_lastOverflowBindEvents} additional DSV bind event(s) were ignored after the {MaximumCandidates}-candidate cap." : string.Empty);
+            var shows = (_seenCount, _eligibleCandidateCount, _lastOverflowBindEvents);
+            if (shows != _statusShows || _captureStatus.Length == 0)
+            {
+                _statusShows = shows;
+                _captureStatus = _seenCount == 0
+                    ? "No DSV candidates were bound on the latest captured UI frame."
+                    : $"Captured {_seenCount} DSV candidate(s); {_eligibleCandidateCount} eligible for depth preview."
+                        + (_lastOverflowBindEvents > 0 ? $" {_lastOverflowBindEvents} additional DSV bind event(s) were ignored after the {MaximumCandidates}-candidate cap." : string.Empty);
+            }
         }
         catch (Exception ex)
         {
@@ -581,13 +606,47 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         }
         finally
         {
-            foreach (nint candidate in candidates)
+            for (int i = 0; i < count; i++)
             {
-                if (candidate != 0)
+                if (candidates[i] != 0)
                 {
-                    try { Marshal.Release(candidate); } catch { }
+                    try { Marshal.Release(candidates[i]); } catch { }
+                    candidates[i] = 0;
                 }
             }
+        }
+    }
+
+    private List<string> Reports
+    {
+        get
+        {
+            if (!_reportsStale)
+                return _lastReports;
+
+            _reportsStale = false;
+            _lastReports.Clear();
+            for (int i = 0; i < _seenCount; i++)
+            {
+                ref CandidateInfo seen = ref _seen[i];
+                if (seen.Verdict == CandidateVerdict.Unreadable)
+                {
+                    _lastReports.Add($"DSV #{i + 1} 0x{seen.Dsv:X}: {seen.Detail}");
+                    continue;
+                }
+
+                NativeTexture2DDescription texture = seen.Texture;
+                string verdict = seen.Verdict switch
+                {
+                    CandidateVerdict.TooSmall => "skipped: below half viewport resolution",
+                    CandidateVerdict.UnsupportedFormat => "skipped: resource/view format pair is unsupported",
+                    CandidateVerdict.NotShaderReadable => "skipped: D3D11_BIND_SHADER_RESOURCE is absent",
+                    CandidateVerdict.UnsupportedShape => "skipped: first preview supports Texture2D, array size 1",
+                    _ => "eligible for depth SRV",
+                };
+                _lastReports.Add($"DSV #{i + 1} 0x{seen.Dsv:X}: {texture.Width}×{texture.Height}, resource {DescribeFormat(texture.Format)}, view {DescribeFormat(seen.View.Format)} / dimension {seen.View.ViewDimension}, samples {texture.SampleCount}/{texture.SampleQuality}, mips {texture.MipLevels}, array {texture.ArraySize}, bind 0x{texture.BindFlags:X} · {verdict}");
+            }
+            return _lastReports;
         }
     }
 
@@ -841,7 +900,7 @@ public sealed unsafe class SceneDepthCaptureProbe : IDisposable
         report.AppendLine($"Preview: {_previewRenderer.Status}");
         report.AppendLine("Candidate selection: Auto viewport match (manual selection disabled after alternate-pass instability)");
         report.AppendLine($"ImGui viewport: {_lastViewportSize.X:0}×{_lastViewportSize.Y:0}");
-        foreach (string candidate in _lastReports)
+        foreach (string candidate in Reports)
             report.AppendLine(candidate);
         if (!string.IsNullOrEmpty(_lastError))
             report.AppendLine($"Error: {_lastError}");

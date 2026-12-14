@@ -8,6 +8,18 @@ using Dalamud.Plugin.Services;
 namespace FPSBooster;
 
 /// <summary>
+/// Draws a grounded tentacle as a lit, shadowed 3D mesh in place of the 2D strokes. The plugin supplies one; the
+/// headless tests leave it absent, so this file needs no graphics device.
+/// </summary>
+public interface ITentacleMeshDrawer : IDisposable
+{
+    /// <summary>False when it could not draw this frame; the lab then keeps its 2D strokes.</summary>
+    bool TryDraw(ReadOnlySpan<Vector3> path, float rootRadius, float phase, float time);
+    void DrawSettings();
+    string Status { get; }
+}
+
+/// <summary>
 /// Research bench for RealDebuffs' tentacle. One 3D rig (TentacleRig3D, a world-space port of the Disease tentacle's strand and
 /// behaviour) can be shown two ways at once, on identical motion:
 ///  1. through RealDebuffs' own tentacle renderer (the vendored code in RealDebuffsTentacle/), projected through the game camera;
@@ -15,7 +27,7 @@ namespace FPSBooster;
 /// It also hosts RealDebuffs' Disease effect exactly as shipped (six tentacles from the screen edges) for reference.
 ///
 /// Everything with a game dependency lives here; the maths is in TentacleRig3D / TentacleBoneSolver / TentacleOverlay and is
-/// covered by Tests/NativeTentacle. This file has NOT been compiled against Dalamud or run in game.
+/// covered by Tests/NativeTentacle. This file has not been run in game.
 /// </summary>
 public sealed class TentacleLab : INativeBoneDriver, IDisposable
 {
@@ -31,6 +43,9 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
     readonly Func<double> _clock;   // seconds; the stopwatch unless a test supplies its own
     readonly TentacleOverlay.ProjectFn _projectFn;
     NativeSkeletalModelProbe? _probe;
+    ITentacleMeshDrawer? _mesh;
+    bool _litMesh;
+    readonly Vector3[] _meshPts = new Vector3[32];
 
     // rig settings (session only)
     float _length = 1.6f, _lengthScale = 1f, _forwardOffset = 2.0f, _grow = 1.3f, _interest;
@@ -85,11 +100,16 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
     /// <summary>Connects the native model probe; Tentacle Lab can then drive it.</summary>
     public void AttachProbe(NativeSkeletalModelProbe probe) => _probe = probe;
 
+    /// <summary>Makes the lit 3D mesh available. The lab owns it from here and disposes it.</summary>
+    public void AttachMeshDrawer(ITentacleMeshDrawer drawer) => _mesh = drawer;
+
     public void Dispose()
     {
         _framework.Update -= OnFrameworkUpdate;
         if (_probe != null && ReferenceEquals(_probe.Driver, this))
             _probe.Driver = null;
+        _mesh?.Dispose();
+        _mesh = null;
     }
 
     // ---- per-frame rig ------------------------------------------------------------------------------------------
@@ -235,7 +255,7 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
             float focalPx = 0f;
             if ((_overlay.ShowWorld || _showTrace) && _active)
             {
-                havePrj = CollisionProbe.TryCaptureWorldProjection(out _vp, out Matrix4x4 projection, out _projStatus);
+                havePrj = CollisionProbe.TryCaptureRenderProjection(out _vp, out Matrix4x4 projection, out _projStatus);
                 if (havePrj)
                 {
                     _viewportPos = viewport.Pos; _viewportSize = size;
@@ -245,7 +265,14 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
 
             _overlay.Tint = _tintOn ? new Vector4(_tintR, _tintG, _tintB, 1f) : null;
             ImDrawListPtr dl = ImGui.GetBackgroundDrawList();
-            _overlay.Draw(dl, size, now, dt, _active ? _rig : null, havePrj ? _projectFn : null, focalPx);
+            bool meshDrawn = false;
+            if (_litMesh && _mesh != null && _active && _overlay.ShowWorld && _rig.Reveal > 0.01f)
+            {
+                _rig.SampleEven(_meshPts, _rig.Reveal);
+                // thicken in as it rises, as the native-model path does
+                meshDrawn = _mesh.TryDraw(_meshPts, _overlay.BaseRadius * Smooth(_rig.Reveal / 0.4f), _seed, now);
+            }
+            _overlay.Draw(dl, size, now, dt, _active && !meshDrawn ? _rig : null, havePrj ? _projectFn : null, focalPx);
             if (_showTrace && havePrj && _active)
                 DrawTrace(dl);
         }
@@ -341,6 +368,15 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
     {
         ImGui.Text("RealDebuffs renderer (overlay)");
         ImGui.Checkbox("World tentacle: the rig above, projected through the game camera", ref _overlay.ShowWorld);
+        if (_mesh != null && _overlay.ShowWorld)
+        {
+            ImGui.Checkbox("Draw it as a lit 3D mesh with shadows and scene occlusion (instead of the 2D strokes)", ref _litMesh);
+            if (_litMesh)
+            {
+                _mesh.DrawSettings();
+                ImGui.TextDisabled(_mesh.Status);
+            }
+        }
         ImGui.Checkbox("Reference: RealDebuffs' Disease effect as shipped (six tentacles from the screen edges)", ref _overlay.ShowClassic);
         if (_overlay.ShowClassic)
         {
@@ -434,6 +470,7 @@ public sealed class TentacleLab : INativeBoneDriver, IDisposable
         sb.AppendLine($"Overlay: world={_overlay.ShowWorld}, classic={_overlay.ShowClassic}, strokes={_overlay.LastStrokeCount}, particles={_overlay.LastParticleCount}, renderMs={_overlay.LastRenderMs:F2}, worldVisible={_overlay.LastWorldVisible}, pathPoints={_overlay.LastPathPoints}, reveal(screen)={_overlay.LastReveal:F3}, rootWidthPx={_overlay.LastWidthPx:F1}, pathLengthPx={_overlay.LastPathLengthPx:F0}");
         sb.AppendLine($"Overlay fault: {(_overlay.Fault ?? "none")}; renderer faults={TentacleOverlay.Faults}, quarantined={TentacleOverlay.Quarantined}; lab fault: {(_lastFault.Length == 0 ? "none" : _lastFault)}");
         sb.AppendLine("Camera: " + _projStatus);
+        sb.AppendLine($"Lit mesh: enabled={_litMesh}, {_mesh?.Status ?? "not available"}");
         sb.AppendLine($"Native: driveRequested={_driveNative}, spawned={_probe?.IsSpawned}, skeleton={_probe?.HasResolvedSkeleton}, restVersion={_restVersion}, solverHasRest={_solver.HasRest}");
         if (_solver.HasRest)
         {

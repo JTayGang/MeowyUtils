@@ -1,3 +1,44 @@
+# FPSBooster 0.3.0.142 — GPU tentacle renderer, render-camera overlays, lighting and shadows
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## What changed, and why
+
+**1. Overlays dragged while the camera turned.** **[Reported]** `Wrepsk/crystal-renderer` `docs/RENDERING_VALIDATION.md` (live test, 2026-10-15): `Control.ViewProjectionMatrix` held the previous sample's offset, and using the render camera's view with its own projections removed vibration and cutouts. **[Inference]** the same is the drag seen here: Tentacle Grab projected with that Control matrix; Tentacle Lab used the *Scene* camera view, which can run ahead. **Fix:** `CollisionProbe.TryCaptureOverlayCamera` (render view with `M44 = 1`; `ProjectionMatrix` for screen, `ProjectionMatrix2` for depth), read at draw time. This supersedes, for tentacle code only, the RESEARCH_BUILD.md note against the render view matrix.
+
+**2. Not lit, no shadows.** Engine shadow maps would need geometry injected into the game's shadow pass; not attempted. Instead the plugin's own renderer lights from `EnvManager` (shadow-camera direction; sun, moon, ambient colours at `EnvState+0x20`, **[Reported]** by Brio and Ktisis), takes brightness from the backbuffer around the strands, and casts capsule-chain shadows onto the depth buffer at half resolution.
+
+**3. Cost.** The CPU rasterizer was by far the most expensive part. **[Measured]** same scene, 1080p, one sandbox core: old 16–33 ms per frame (10–14 ms of it rasterizing); new 0.12–0.2 ms CPU and about 100 B of garbage per frame. GPU time could not be measured (software GPU).
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleGpuRenderer.cs`, `TentacleGpuShaders.cs` | New renderer: instanced tube/suckers, light probe, MSAA, half-res shadows, HUD mask. |
+| `TentacleGameAccess.cs` | Game depth target and backbuffer, no hook. |
+| `OverlayCamera.cs`, `TentacleSceneLight.cs`, `TentacleStrandFrames.cs` | Camera selection, environment light, frame math shared with the CPU fallback. |
+| `TentacleGrabLab.cs` | GPU path default, CPU fallback, settings, camera comparison, report lines. |
+| `TentacleLab.cs`, `TentacleLabMeshDrawer.cs`, `Plugin.cs` | Render-camera overlay; optional lit 3D mesh. |
+| `CollisionProbe.cs` | Render-camera capture. Other features keep their previous matrices. |
+| `TentacleGrabMeshRenderer.cs` | Shared frame math; separate depth matrix. Sucker quirk deliberately kept (fallback only). |
+| `SceneDepthCaptureProbe.cs` | Lazy preview and report strings; reused scratch arrays. Candidate selection unchanged. |
+
+## Validation
+
+- **[Measured]** headless suite: **363 checks pass, 0 fail** (354 before).
+- **[Measured]** whole plugin compiles with 0 errors against real `Dalamud.dll` 15.0.4.3, `FFXIVClientStructs.dll`, Vortice 3.8.3 and a current `Penumbra.Api.dll` (not the pinned 5.19.2). 22 warnings, same count as before.
+- **[Measured]** the GPU renderer executed on D3D11 via DXVK on a software Vulkan device, shaders compiled by Microsoft's `d3dcompiler_47`, against a synthetic depth buffer and frame: studio mode matches the CPU renderer (silhouette IoU 0.976, median colour difference 0); render-scale, resize, camera-inside and reference-count checks pass.
+- **[Unverified in game]** All of it. Most likely to need adjustment: exposure and shadow strength, the `EnvState` colour offsets (check the *Light:* line changes with time of day), and HUD masking.
+
+## Known limits
+
+- Shadows fall on what is on screen; they are not occluded by walls between light and floor, and the game's objects do not shadow the tentacles.
+- The overlay is still composited after post-processing: no game depth of field, bloom or fog on it.
+- The coils follow the posed limb one frame late while the character moves (framework tick vs render); unchanged.
+- Liquid Lab, Housing Grass, the grounded patch and 3D particles still use `Control.ViewProjection`.
+
+---
+
 # FPSBooster 0.3.0.141 — single grabs stay animated, every lift is a different pose
 
 Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.

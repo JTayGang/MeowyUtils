@@ -1,0 +1,11 @@
+LOCAL RESEARCH TEST ASSETS
+
+These six model/material/skeleton/texture files were extracted from the user-provided
+GrabbySlappy.dll version 0.1.375 solely to make the FPSBooster native skeletal-model proof
+of concept testable in the user's local research build.
+
+The uploaded DLL did not include a separate license grant for these embedded assets. Their
+copyright and redistribution permissions have not been established. Do not redistribute
+these assets or publish a build containing them unless the relevant rights holder permits it.
+The FPSBooster source implementation is a separate research implementation; it does not
+contain copied Grabby & Slappy C# source code.

@@ -1,0 +1,497 @@
+# FPSBooster 0.3.0.144 — cleanup: legacy removed, fixed brightness, no slowdown
+
+Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverified in game]**.
+
+## What was removed
+
+1. **Match surrounding brightness** slider: the renderer always samples the surroundings at full strength (identical to the slider at 1.0). **[Measured]** software-GPU renders are pixel-identical to 0.3.0.143 with the slider at 1.0.
+2. **Slowdown per gripped limb** and **scale movement input by that slowdown**: `HoldConfig.SlowPerLimb`, the controller's speed scale, `TentacleMovementInputLock`'s input scaling and its detour branch.
+3. **Legacy behaviour**:
+   - the limb-only IK (`TryApplyLimbPull` and its helpers, the pre-IK baseline snapshot, `TentacleLimbIkMath`, `TentacleVisualPullTargetSolver`, `GetVisualPullTarget`) and the *Visual limb pull* section with its distance slider;
+   - the `DrawOffset` visual lift and its settings;
+   - *Solve the whole body*: the whole-body path is the only path;
+   - the circular-helix wrap (`TentacleGrabWrapSolver`), the *Wrap the limb's real, posed surface* checkbox and the *Estimated limb surface radius* slider (the *Limb girth* slider covers size);
+   - the all-four restraint rule, and the 12 test groups that only exercised the code above.
+
+## Behaviour that follows from that
+
+- With *Pose the character* off, or if the rig cannot be resolved, the character is left in its animation pose (the status line says why); previously the limb-only IK took over.
+- Coils always use the skin wrap. When the body is not being posed the limb's front direction is the character's facing; when posed it is the posed limb's own roll, as before.
+- Movement stops at *Limbs needed to stop movement* whether or not the body is posed. Without a posed body that threshold is counted from held tentacles; the old fallback was a fixed four.
+- *Force walk* stays on while a tentacle is holding and movement is not actually being stopped (it is no longer dropped just because the stop threshold was reached while suppression is switched off).
+- The *Limbs needed to stop movement* slider moved to the *Movement restraint* section so it applies without body posing.
+
+## Kept
+
+The CPU renderer remains the automatic fallback behind the GPU renderer (it is not part of this removal).
+
+## Validation
+
+- **[Measured]** compiles with 0 errors against real `Dalamud.dll` 15.0.4.3, `FFXIVClientStructs.dll`, Vortice 3.8.3; 22 warnings, all in vendored RealDebuffs files (as before).
+- **[Measured]** headless suite: **325 pass, 0 fail** (356 before; the difference is tests of the deleted code).
+- **[Measured]** GPU renderer edge checks (render scale, resize, reference counts, camera inside the coil) pass.
+- **[Unverified in game]** the pose hook after the deletion (about 700 lines removed), movement stop with posing off, and the facing-based coil front.
+
+---
+
+# FPSBooster 0.3.0.143 — tentacle camera: draw-time Control matrix
+
+- **In-game report (brief test of 0.3.0.142):** with *Use the previous camera matrix* ticked, tracking was much more responsive than with the render camera; a few edge cases remain (not yet characterised).
+- The 0.3.0.142 diagnosis (that `Control.ViewProjection` was the lagging source) was wrong for this setup. What helps, per that test, is reading it **at draw time**; 0.3.0.141 read it at the depth bind.
+- `TryCaptureOverlayCamera` / `TryCaptureOverlayProjection` now return that matrix; the render camera only supplies eye position and field of view. The second depth matrix is gone from both renderers. Tentacle Lab's overlay uses the same matrix (it had no comparison box, so it is **[Unverified in game]**).
+- **[Measured]** compiles with 0 errors; headless suite **356 pass, 0 fail** (the 7 checks of the removed matrix-selection logic went with it); software-GPU renders match 0.3.0.142 with the box ticked apart from about a dozen edge pixels.
+
+---
+
+# FPSBooster 0.3.0.142 — GPU tentacle renderer, render-camera overlays, lighting and shadows
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## What changed, and why
+
+**1. Overlays dragged while the camera turned.** **[Reported]** `Wrepsk/crystal-renderer` `docs/RENDERING_VALIDATION.md` (live test, 2026-10-15): `Control.ViewProjectionMatrix` held the previous sample's offset, and using the render camera's view with its own projections removed vibration and cutouts. **[Inference]** the same is the drag seen here: Tentacle Grab projected with that Control matrix; Tentacle Lab used the *Scene* camera view, which can run ahead. **Fix:** `CollisionProbe.TryCaptureOverlayCamera` (render view with `M44 = 1`; `ProjectionMatrix` for screen, `ProjectionMatrix2` for depth), read at draw time. This supersedes, for tentacle code only, the RESEARCH_BUILD.md note against the render view matrix.
+
+**2. Not lit, no shadows.** Engine shadow maps would need geometry injected into the game's shadow pass; not attempted. Instead the plugin's own renderer lights from `EnvManager` (shadow-camera direction; sun, moon, ambient colours at `EnvState+0x20`, **[Reported]** by Brio and Ktisis), takes brightness from the backbuffer around the strands, and casts capsule-chain shadows onto the depth buffer at half resolution.
+
+**3. Cost.** The CPU rasterizer was by far the most expensive part. **[Measured]** same scene, 1080p, one sandbox core: old 16–33 ms per frame (10–14 ms of it rasterizing); new 0.12–0.2 ms CPU and about 100 B of garbage per frame. GPU time could not be measured (software GPU).
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleGpuRenderer.cs`, `TentacleGpuShaders.cs` | New renderer: instanced tube/suckers, light probe, MSAA, half-res shadows, HUD mask. |
+| `TentacleGameAccess.cs` | Game depth target and backbuffer, no hook. |
+| `OverlayCamera.cs`, `TentacleSceneLight.cs`, `TentacleStrandFrames.cs` | Camera selection, environment light, frame math shared with the CPU fallback. |
+| `TentacleGrabLab.cs` | GPU path default, CPU fallback, settings, camera comparison, report lines. |
+| `TentacleLab.cs`, `TentacleLabMeshDrawer.cs`, `Plugin.cs` | Render-camera overlay; optional lit 3D mesh. |
+| `CollisionProbe.cs` | Render-camera capture. Other features keep their previous matrices. |
+| `TentacleGrabMeshRenderer.cs` | Shared frame math; separate depth matrix. Sucker quirk deliberately kept (fallback only). |
+| `SceneDepthCaptureProbe.cs` | Lazy preview and report strings; reused scratch arrays. Candidate selection unchanged. |
+
+## Validation
+
+- **[Measured]** headless suite: **363 checks pass, 0 fail** (354 before).
+- **[Measured]** whole plugin compiles with 0 errors against real `Dalamud.dll` 15.0.4.3, `FFXIVClientStructs.dll`, Vortice 3.8.3 and a current `Penumbra.Api.dll` (not the pinned 5.19.2). 22 warnings, same count as before.
+- **[Measured]** the GPU renderer executed on D3D11 via DXVK on a software Vulkan device, shaders compiled by Microsoft's `d3dcompiler_47`, against a synthetic depth buffer and frame: studio mode matches the CPU renderer (silhouette IoU 0.976, median colour difference 0); render-scale, resize, camera-inside and reference-count checks pass.
+- **[Unverified in game]** All of it. Most likely to need adjustment: exposure and shadow strength, the `EnvState` colour offsets (check the *Light:* line changes with time of day), and HUD masking.
+
+## Known limits
+
+- Shadows fall on what is on screen; they are not occluded by walls between light and floor, and the game's objects do not shadow the tentacles.
+- The overlay is still composited after post-processing: no game depth of field, bloom or fog on it.
+- The coils follow the posed limb one frame late while the character moves (framework tick vs render); unchanged.
+- Liquid Lab, Housing Grass, the grounded patch and 3D particles still use `Control.ViewProjection`.
+
+---
+
+# FPSBooster 0.3.0.141 — single grabs stay animated, every lift is a different pose
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## What changed, and why
+
+**1. A single grab put the whole body into the ragdoll.** **[Inference from the code, reproduced by the tests]** `TentacleHoldController.Update` switched the solver on at full weight as soon as any limb was held, and the solver (muscles, damping, a balance spring) replaces the animation rather than adding to it. A walking or idling player therefore turned into a stiff, lagging body. **Fix:** `TentacleRagdoll.Influence` (one value per segment, 0 to 1) set by the controller. Segments with influence below 1 are made heavier, have the animation's own frame-to-frame motion carried into them (so nothing lags a walk cycle), are pulled back to the animated pose by a world-space spring, and take part in struggling only to the extent they are simulated; influence 0 is kinematic and equals the animation exactly. The controller gives a tugged limb influence 1 and the spine/pelvis a lean (tables `TugArm`/`TugLeg`), scaled by the grip, and blends everything to 1 as the lift progresses. The old balance spring and `FootPlant` setting are gone (the latter was not in the UI); supporting feet are kinematic.
+
+**2. Every lift looked the same.** The anchors came from one upright template per set of held limbs. **Fix:** `LiftPose` is rolled when a lift starts (and again when the number of held limbs crosses three, or on request): archetype (upright, on back, on tummy, inverted, on a side) with pitch/roll/yaw, spread multipliers, forward/back swing, asymmetry and height. For three or more limbs the body is built in its own frame, rotated about the pelvis, and set down so its lowest point clears the ground (plus a sag allowance); each limb blends from where it was grabbed to its place in that body in the body's own frame, which stops a limb cutting through the torso while the body turns (seeds that did exactly that showed 2.7 cm joint gaps and 31°/frame snaps before this was changed).
+
+**3. A release snapped.** Two causes, both fixed. The pin and the influence were withdrawn together, leaving partly simulated segments to lag a moving animation until the last of the control vanished; now the grip stays firm while the anchor rides along with the animated end and closes the gap at the grip speed, and only then opens. And a division by zero (two neighbouring kinematic segments both have zero inverse inertia in the joint-friction step) silently made the solver's safety net discard its state at every grab and release; found with the new `Resets` counter and fixed.
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleRagdoll.cs` | `Influence`, kinematic segments, animation carry, world-space tracking, `Resets`, zero-weight guards; balance/foot-plant removed; `Settings.Tracking`. |
+| `TentacleHoldController.cs` | Segment influence, gentle release (`ReleaseSeconds`), `LiftPose`/`LiftArchetype`, `RollPose`, rotated templates, `PoseVariety`, `PoseSeed`, `RerollRequest`; `Update` takes the animated limb ends. |
+| `TentacleVisualLimbPose.Suspension.cs` | Passes influence and animated ends; the detail line shows the pose and the number of simulated segments. |
+| `TentacleGrabLab.cs` | Pose variety, seed, re-roll button; report line. |
+| `Tests/NativeTentacle/PoseTests.cs` | New: single grabs on a walking body, handover, release, pose variety. `HoldControllerTests.cs` can play a moving animation. |
+
+## Validation
+
+- **[Measured]** .NET 10 SDK, headless suite: **354 checks pass, 0 fail** (314 before this change). New: with one forearm held on a walking body, every part not held stays within 2.2 cm of its animation (shin: 2.9 cm), the walk keeps 94–100% of its range, and the held limb reaches its anchor within 0.12 cm; a second grip hands control to the solver with no bone turning more than 16° in a frame; a released tug is back on the animation within two seconds without a snap; the solver never resets. 120 rolled poses contain all five archetypes (each at least 8 times) with arm spread ×0.5–2.1, a 66° yaw span and heights ×0.9–1.5. 48 random four-limb lifts over three body sizes: every limb within 0.52 cm of its anchor, joint gaps 0.39 cm at worst, nothing through the floor, no bone turning more than 16° per frame, every body at rest within 0.25 mm, feet within 5.7° of aligned, and the bodies end up on their back (11), inverted (10), on a side (6), on their tummy (9) and upright (12). Two wrists, two ankles, wrist + opposite ankle and three limbs each pass 12 random layouts. 40 ground-pin lifts: 24 on the back, 16 on the tummy, all flat on the floor with limbs on their anchors. Re-rolling mid-lift changes pose smoothly and a second grab rolls a fresh one. Solver cost 0.119 ms per 60 fps frame, no allocation.
+- **[Measured]** the hook and lab sources type-check with 0 errors against the real `Dalamud.dll` 15.0.4.2 and `FFXIVClientStructs.dll` (Vortice/Penumbra types stubbed for that check only).
+- **[Unverified in game]** All of it. In particular: the tug influence tables and the 0.3 m default tug were tuned against a synthetic walk animation, not your Rue animations; if the lean on a tugged limb looks too small or large, edit `TugArm`/`TugLeg` (one value per segment). If you want fewer dramatic poses, lower *Pose variety*; at 0 you get the previous fixed layout exactly.
+
+## Known limits
+
+- Tilted and inverted poses need three or more limbs held; with two, gravity decides the orientation.
+- Hair, tails, cloth and attached weapons are as in 0.3.0.140 (carried rigidly, not re-simulated).
+
+---
+
+# FPSBooster 0.3.0.140 — Ragdoll body solver, hung (face/hair/hat) skeletons follow the body
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
+
+## Why the head was in the wrong place
+
+**[Reported]** `FFXIVClientStructs` `PartialSkeleton.ConnectedParentBoneIndex` / `ConnectedBoneIndex`: the face, hair, ear and hat skeletons are separate `PartialSkeleton`s hung on body bones. SlappyGrabby's `Leash.cs` says the same thing in a comment (the other skeletons are placed off the body before posing, so they do not follow a bone moved afterwards; "the head and the bunny ears stayed up while the body bent"). **[Inference]** matches the screenshot exactly: the choker (a body mesh) is at the neck, the face and hair are down by the pelvis. The old code wrote only partial skeleton 0.
+
+**Fix.** After the body is written, every partial skeleton whose connected body bone moved is carried by that bone's change (rotation about its old position, then translation). Writes are journaled and undone next frame exactly like the body's. **[Measured]** unit tests check the connected bone lands on the posed bone and face bones keep their place on it.
+
+## Feet
+
+**[Inference, confirmed by the new tests]** The particle model fixed the ankle-to-toe distance and the knee-to-toe distance, which leaves the toe free to orbit the shin; the retargeter then rebuilt roll from last frame's rotation, which accumulates drift on a near-straight leg. The ragdoll gives every segment an orientation and a swing/twist range relative to its parent, measured from anatomical axes taken from the bind pose, so nothing is re-derived from positions. **[Measured]** across every hold scenario the solver's ankle twist peaks at 14° and its side roll at 11° (limits are widened only to what the animation itself does), and in the output skeleton a foot never points more than 10° out of its shin's plane (the test allows 26°).
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleRagdoll.cs` | New. The solver: 18 oriented segments, point joints, swing/twist limits with soft stops, muscles (torque-limited, measured in joint coordinates), struggle, balance while standing, floor contact with friction, collision of limbs against torso and each other, pin load in body weights. Replaces `TentacleSuspensionSolver.cs`. |
+| `TentacleRagdollRig.cs` | New. Bind-pose anatomical frames, skeleton → solver sampling, solver → bone rotations (clavicle swing plus at most 3 cm of shoulder shift), `Follow` for hung skeletons. Replaces `TentacleBodyRetarget.cs`. |
+| `TentacleHoldController.cs` | `HoldStyle` (Suspend / PinToGround) and the ground anchor templates. |
+| `TentacleVisualLimbPose.Suspension.cs` | Uses the ragdoll; reads the bind pose; follows and journals hung skeletons; diagnostics text refreshed ~2 Hz instead of formatting every frame. |
+| `TentacleVisualLimbPose.cs` | Hung-skeleton restore alongside the body journal. |
+| `TentacleGrabLab.cs` | Style radio, *Muscle strength*, *Struggle*, *Foot limpness*; `body:` report line. |
+| `Tests/NativeTentacle/*` | `SuspensionTests` and `RetargetTests` rewritten for the ragdoll; `HoldControllerTests` drives the ragdoll and adds ground-pin and smoothness checks; `SyntheticHumanoid` gains the measured Rue leg layout. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.140. |
+
+## Validation
+
+- **[Measured]** .NET 10 SDK, the headless suite: **314 checks pass, 0 fail.** New groups cover: idle pose untouched; a very different animation followed; two wrists / two ankles / four-point / one wrist / one ankle / wrist+opposite ankle (held joints within 0.13 cm of their anchors in the solver and 0.05 cm in the output skeleton, joints never apart by more than 0.6 cm, resting motion of the posed skeleton under 0.75 mm per frame, knees and elbows never bend backward, feet never twist, comes to rest); release and settle on the floor; struggle on and off; muscle strength resists gravity; chest pushed to the ground; 20–144 fps all settle to the same pose (this found and fixed a second, rolled-over rest state at 24–30 fps); 0.55× and 1.35× body size; cost and allocation; ground pin with all four, both wrists, both ankles; no bone turns more than 16° in a frame with the controller's own pacing; 60 skeleton hierarchy × leg layout × size × hold combinations including the measured Rue layout (a→b 0.356, b→c 0.062, c→d 0.394).
+- **[Measured]** `TentacleVisualLimbPose*.cs` and `TentacleGrabLab.cs` type-check with 0 errors against the real `Dalamud.dll` 15.0.4.2 and `FFXIVClientStructs.dll` from the Dalamud distribution (not stubs), so `PartialSkeleton.ConnectedParentBoneIndex`, `PartialSkeletonCount`, `GetHavokPose` and the `hkaPose` accessors are the real signatures. Types that need Vortice/Penumbra packages (not reachable from the sandbox) were stubbed for that check only.
+- **[Unverified in game]** Everything that touches the live client. Check in this order: (1) the report's `detail:` line shows `hung skeletons followed N [...]` with your face and hair partials, normally `on j_kao`; (2) in a two-ankle and a four-point hold the head sits on the neck and the hair hangs from it; (3) feet stay aligned with the shins while *Struggle* is up; (4) *Pull down and pin to the ground* lays the player on their back with wrists and ankles on the ground points; (5) nothing flickers at 60 and at 144 fps.
+
+## Known limits
+
+- Hair and tails that are physics-simulated by the game are carried rigidly with the head/pelvis; they are not re-simulated under the new gravity direction. Weapons and other attached objects were not examined. **[Unverified in game]**
+- Skirt and other cloth bones under the pelvis ride rigidly with it; legs can clip through them.
+- The legacy limb-only IK is still present behind *Solve the whole body*; it can be deleted once the ragdoll path is accepted.
+
+---
+
+# FPSBooster 0.3.0.139 — Rig resolver fix (forked spine/pelvis), self-explaining failures
+
+**Root cause [Measured, from a live 4x report].** `rig: ok=False — Spine1 is not below Pelvis in this skeleton`. In the real skeleton `j_sebo_a` (spine) and `j_kosi` (pelvis) are siblings, not parent and child. 0.3.0.138 demanded a single pelvis ancestry, so the rig never resolved, the hook fell back to the legacy limb-only IK, and you saw legacy behavior: stop at four holds, no lift. My synthetic test skeleton had the same wrong assumption, which is why 287 tests could pass while the live skeleton failed.
+
+**Fix.**
+- The whole-body root is the lowest common ancestor of the rig bones (n_hara on a normal skeleton). Ancestry is required only inside the spine, the arms and the legs; the pelvis is no longer required to carry the spine.
+- Legs are chosen by a search over three layouts (`a,b,c,d`, `a,c,d,e`, `a,b,d,e`) using parent chains and thigh/shin/foot lengths; the deepest bone at the knee wins. The toe and the clavicles are optional, and a missing toe turns the foot into a point instead of failing.
+- Arms get a plausibility check on upper/lower lengths.
+- Every failure now prints the real parent of each rig bone (`j_sebo_a<-n_hara, j_kosi<-n_hara, ...`) plus the leg decision log, and the lab shows `Rig: OK` or `Rig: NOT RESOLVED` in plain words, so one pasted report is enough to diagnose a skeleton.
+- Tests: the synthetic skeleton now forks like the real one (default) and has your observed knee/calf pair; all 48 combinations of spine parent × leg layout × size (0.6×, 1×, 1.3×) × wrists/ankles lift and hang correctly through the full pipeline. **287 checks pass.** [Unverified in game] still applies to everything that touches the live skeleton.
+
+**What to look for after updating.** The report's `rig:` line should read `ok=True legs=KneeIsC ... root=n_hara (spine and pelvis fork at n_hara) ... knee=j_asi_c ankle=j_asi_d`. If it still says `NOT RESOLVED`, the `detail:` line now holds the hierarchy; paste it.
+
+---
+
+# FPSBooster 0.3.0.138 — Whole-body suspension, posed-limb skin wrap
+
+Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]** reasoned, **[Unverified in game]** needs the live client.
+
+## What changed
+
+- **Whole-body suspension pipeline** (new, default on): controller → position-based body solver → retargeter, running in the post-animation hook. Held wrists/ankles are pinned to the points their tentacles hold; the rest of the body hangs under gravity, with joint limits, elbow/knee fold sides, floor and torso collisions. One limb tugs; once `Limbs needed to lift` are gripped (default 2) the player is lifted: wrists → upright, ankles → upside down, mixed/four-point → splayed. Works with any subset of limbs.
+- **Stable twist.** The old hinge roll was derived from the lower segment projected off the upper axis, which is noise on a near-straight limb. The retargeter uses incremental, rotation-minimizing aims from last frame's rotation, applies elbow/knee twist only in proportion to how bent the joint is (and rate-limited), and aims short bones (neck, feet) by solver direction. Bone lengths cannot change: only rigid subtree rotations/translations are used.
+- **Skin-aware wrap** (new, default on): tapered elliptical cross-section sized from the live segment length (forearm tapers, calf bulges), oriented by the bone's actual roll, with a start angle and winding direction that persist in the limb's own frame. The tube sits slightly inside the skin (`Press into the skin`), and the existing scene-depth composite hides the buried part. The wrap follows the *posed* limb (snapshot published by the hook after its own writes), not the animation baseline.
+- **No coil → pull feedback.** Anchors come from the controller (player frame, body proportions, tentacle roots, time), never from the coil or the posed limb.
+- **Leg chain** [Measured, from a live 4x report; corrects an earlier draft of these notes]: `Left shin (j_asi_d_l -> j_asi_c_l); segmentLength=0.410` means `c` sits at the knee and `d` is the ankle, so the original `a → c → d` chain was right and the old shin wrap covered the whole shin, not the foot. SlappyGrabby puts the knee at `j_asi_b` (a→b = 0.356), so `b` and `c` are probably both at the knee (b the thigh's end, c the calf's start). The rig searches three layouts by topology and measured lengths, prefers the deeper knee bone, logs thigh/shin/foot, and lets you force one.
+- Optional, off by default, **[Unverified in game]**: scale movement input by the per-limb slowdown (`TentacleMovementInputLock.SetInputScale`).
+- Fixed a real bug in `TentacleVisualPullTargetSolver` (an out-of-range coil index was clamped onto the strand's last segment instead of being rejected) and a bad test beside it.
+- Legacy limb-only IK and DrawOffset lift are kept behind the `Solve the whole body` checkbox.
+
+## New and changed files
+
+| File | Change |
+|---|---|
+| `TentacleModelPose.cs` | New. Dalamud-free model-space pose with rigid subtree rotate/translate and dirty tracking. |
+| `TentacleBodyRig.cs` | New. 20-joint rig, bone-name map, hierarchy checks, leg-convention auto-detect, elbow/knee fold math. |
+| `TentacleSuspensionSolver.cs` | New. Position-based body solver (gravity scaled by limpness, pins, limits, inelastic contacts, twist limits). |
+| `TentacleBodyRetarget.cs` | New. Solved joints → bone rotations. |
+| `TentacleSkinWrap.cs` | New. Limb profile, wrap solver with persistent phase/winding. |
+| `TentacleHoldController.cs` | New. Grip/tug/lift/release choreography, template anchors, movement slowdown. |
+| `TentacleGrabDriver.cs` | `GrabTentacleDriver` moved out of the lab (so it can be tested); skin-wrap hooks added. |
+| `TentacleVisualLimbPose.Suspension.cs` | New partial. Havok read → pure pipeline → journaled write-back; posed-limb snapshot; hold status. |
+| `TentacleVisualLimbPose.cs` | `partial`; `PoseRequest.RootWorld`; branch into the suspension path; reset on identity change. |
+| `TentacleGrabLab.cs` | Posed-limb sampling, skin inputs per driver, hold-status-driven restraint, new UI, report lines. |
+| `TentacleMovementInputLock.cs` | Optional input scale (fail-open). |
+| `TentacleVisualPullTargetSolver.cs` | Out-of-range coil index is rejected. |
+| `Tests/NativeTentacle/*` | New: `SyntheticHumanoid`, `SuspensionTests`, `RetargetTests`, `SkinWrapTests`, `HoldControllerTests`, `DriverTests`. Fixed `CoilPullTargetTests`. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.138. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Notes. |
+
+## Validation
+
+- **[Measured]** .NET 8 SDK installed in the sandbox; the headless suite builds and **271 checks pass, 0 fail** (groups A–S). The test project was retargeted net10.0 → net8.0 for the run only; your csproj is unchanged. The two pre-existing failures in group K are fixed (one code bug, one bad test).
+- **[Measured]** On the real strand driver, a limb whose axis swings through the direction to the tentacle's root made the old coil jump 11.7 cm and spin 30.9°/frame; the new wrap: 0.7 cm and 2.6°/frame. On the pure wrap the same sweep: 11.9 cm → 0.5 cm.
+- **[Measured]** Synthetic humanoid (random bone orientations, 0.6×–1.3× scale, player rotated and offset): held wrists/ankles land within 2.5 cm of their anchors end to end (≈1 cm in the retargeter alone); solver bone lengths stay within 1%; every bone's distance to its parent is preserved to floating-point precision (≤1e-6 yalms), so skinning cannot stretch; per-frame bone rotation steps peak at 13–19° for wrist hoist and ankle inversion and 29° in the harshest wrist + opposite-ankle transition; release falls, then returns to the exact animation pose.
+- **[Measured]** The Havok/Dalamud glue (`TentacleVisualLimbPose*.cs`, `TentacleMovementInputLock.cs`, `TentacleGrabLab.cs`) type-checks against stubs that mirror the real `FFXIVClientStructs` signatures (read from the cloned repo). Every line I edited in the lab compiles clean (the stubs' own mismatches in untouched code are ignored).
+- **[Unverified in game]** Everything that touches the live skeleton. Please check, in this order: (1) the `rig:` line in the report shows the chosen `legs=` convention and plausible `thigh ≈ shin > foot` lengths (thigh ≈ 0.36–0.40, shin ≈ 0.40–0.45 on a Midlander-sized body); (2) hold one wrist, then two; (3) two ankles; (4) release; (5) culling at screen edges while lifted ~2 yalms (the body is moved in model space, not via DrawOffset); (6) nameplate/target ring stay at the ground position (expected); (7) cloth/hair physics reaction on lift and release.
+
+## Port to RealDebuffs
+
+Dalamud-free, no namespace dependencies beyond `FPSBooster` (rename the namespace): `TentacleModelPose`, `TentacleBodyRig`, `TentacleSuspensionSolver`, `TentacleBodyRetarget`, `TentacleSkinWrap`, `TentacleHoldController`, `TentacleGrabDriver` (+ `TentacleRig3D`, `TentacleGrabWrapSolver`, `TentacleVisualPullTargetSolver`). Host-only: `TentacleVisualLimbPose*.cs`, `TentacleMovementInputLock.cs`, the lab. The suspension/skin sections of `TentacleGrabLab.cs` are the template for settings UI.
+
+---
+
+# FPSBooster 0.3.0.137 — Stronger, anatomically constrained limb IK
+
+- Raises the optional `j_sako_<side>` clavicle assist cap to 22° so the shoulder contributes more visibly to arm pulls. Downward clavicle response remains attenuated to 20%.
+- Tightens interior joint-angle limits to elbows 78–168° and knees 100–172°, preventing the extreme flexion allowed by the previous 44°/52° minimums. Angles are interior angles: 180° is straight.
+- Removes the independent 96° upper and 82° lower segment turn caps. The bounded two-bone solution now determines a reachable elbow/knee/endpoint, and both segment rotations align fully to that solution instead of leaving a residual gap for the joint to compensate.
+- Applies full reference-pose hinge-front alignment, following SlappyGrabby's `AlignElbow` structure, rather than capping the roll at 55°. The anti-parallel direction case uses the IK pole/limb axis as its preferred rotation axis.
+- Eases the bend pole 24% toward the current baseline animation pole after hemisphere correction, reducing sudden elbow/knee plane changes while retaining the previous side.
+- Reports achieved end-effector displacement in world-space yalms. New/updated headless tests cover joint-angle bounds, preserved segment lengths, pole-side continuity, and pole easing.
+- Keeps the pre-IK baseline pose snapshot and transform journal unchanged. Only local model-space skeleton transforms are edited; no player world-position, collision, hitbox, movement, velocity, or physics writes are introduced.
+
+## Changed files
+
+| File | Change |
+|---|---|
+| `TentacleVisualLimbPose.cs` | Stronger clavicle assist, unconstrained-to-solution segment turns, reference-pose hinge alignment, preferred anti-parallel axes, world-space diagnostics. |
+| `TentacleLimbIkMath.cs` | Smoothed bend-pole tracking and clearer interior-angle contract. |
+| `TentacleGrabLab.cs` | Updated user-facing explanation and angle ranges. |
+| `Tests/NativeTentacle/LimbIkMathTests.cs` | Revised elbow/knee limit, segment-length, and pole-easing tests. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.137. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Updated implementation and validation notes. |
+
+Validation: static XML/JSON/source/project/package checks only. This environment has no .NET SDK/compiler, so the plugin and headless tests have not been built or executed here; the Havok render hook and resulting pose must be tested in game.
+
+---
+
+# FPSBooster 0.3.0.135 — Stronger, adaptive visual limb pull
+
+- Increased default hand/foot pull cap to 0.48 yalms; UI range is 0.08–0.75 yalms.
+- The endpoint now advances toward the actual tentacle coil by up to 82% of the current endpoint-to-coil gap, limited by the user-selected cap and current easing weight. This produces a stronger visible pull without overshooting a nearby coil point.
+- Increased maximum rotation per IK joint from 58° to 72° while retaining two-bone length constraints and reachable-range clamping.
+- Each target's status reports requested and achieved end-effector movement.
+- Added headless tests for adaptive target movement, cap behavior, near-coil non-overshoot, weight scaling, and invalid target rejection.
+- Preserved pre-IK animation-pose snapshots, coil-only target selection, easing, transform journaling, and visual-only safety boundary. No GameObject.Position, collision, movement, velocity, or physics writes were added.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentaclePoseFeedbackMath.cs` | Added pure adaptive pull-goal calculation. |
+| `TentacleVisualLimbPose.cs` | Uses the adaptive goal; stronger default cap and joint-angle limit; reports requested/achieved movement. |
+| `TentacleGrabLab.cs` | Raises default pull setting and slider range; describes adaptive gap behavior. |
+| `Tests/NativeTentacle/PoseFeedbackTests.cs` | Adds adaptive pull tests. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.135. |
+| `README.md`, `MANIFEST.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Documents changes and validation. |
+
+## Validation status
+
+**Static source/package validation only; not compiled or run in-game in this environment.** The new pure helper and test cases are included in the .NET 10 headless test project. Run the plugin build and `posefeedback` test group locally. Confirm the report shows requested and achieved endpoint movement for the held arm/leg; if requested is high but achieved remains near zero, investigate the Havok chain/write path rather than increasing the pull cap again.
+
+---
+
+# FPSBooster 0.3.0.134 — Headless test framework alignment
+
+- `Tests/NativeTentacle/NativeTentacle.Tests.csproj` now targets `net10.0`, matching the installed SDK used for the main plugin build. This avoids requiring missing .NET 8.0.28 reference packs.
+- The test harness remains standalone and Dalamud-free; no runtime plugin behavior changed.
+- Build the plugin as usual with `dotnet build -c Release`; run focused tests with `dotnet run --project Tests\NativeTentacle\NativeTentacle.Tests.csproj -c Release -- posefeedback`.
+- Test execution was not available in the packaging environment; the source/project/archive checks are static only.
+
+---
+
+# FPSBooster 0.3.0.133 — Pre-IK animation-pose feedback isolation
+
+## 0.3.0.133 — Stop tentacles following their own visual IK output
+
+- Root cause: framework updates sampled LivePose positions after the post-animation hook had pulled the local Havok arm/leg pose. `BuildWrapGuide` then followed those already-modified bone positions and `GetVisualPullTarget` generated a new goal from the moving coil, creating a positive feedback loop.
+- The render hook now publishes an immutable snapshot of the unmodified animation pose after restoring the previous frame's still-owned transforms and before applying current-frame IK. It captures all four wrap pairs from the synchronized P0 model pose: `n_hhiji -> n_hte` (or `j_ude_b -> n_hte` fallback) for forearms, and `j_asi_d -> j_asi_c` for shins.
+- TentacleGrabLab consumes that pre-IK snapshot for target acquisition, wrap geometry, and coil target selection whenever the visual-pose hook is available. It never falls back to a post-IK LivePose read while the hook is active. If the snapshot is missing/stale or its player/DrawObject/skeleton identity differs, that limb is temporarily marked unavailable rather than reintroducing the feedback path.
+- Coil goals are smoothed over a 0.09-second time constant and limited to 5 yalms/second to reduce rapid changes caused by natural animation. Snapshot freshness limit is 0.50 seconds.
+- Added `TentaclePoseFeedbackMath` and headless `PoseFeedbackTests` for target-slot ordering, freshness, speed limiting, and convergence.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentacleVisualLimbPose.cs` | Publishes the immutable pre-IK P0 animation-pose snapshot before current-frame IK; validates player/DrawObject/skeleton identity and snapshot age; smooths coil targets. |
+| `TentacleGrabLab.cs` | Samples tentacle targets from the pre-IK snapshot while the visual-pose hook is active; reports snapshot status. |
+| `TentaclePoseFeedbackMath.cs` | New pure target-index, freshness, and smoothing helpers. |
+| `Tests/NativeTentacle/PoseFeedbackTests.cs` | Headless checks for snapshot target order, freshness, per-frame speed cap, and convergence. |
+| `Tests/NativeTentacle/NativeTentacle.Tests.csproj`, `Program.cs` | Include and register the feedback helper tests. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.133. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Document root cause, new data flow, and validation boundaries. |
+
+## Validation status
+
+**Source/package checks only; not compiled or run in-game.** The pure feedback helper has headless test cases, but they could not be executed here. The .NET SDK/compiler is unavailable in this environment, and the unsafe render/Havok integration is not compiled by the headless test project. Run the plugin build and the `posefeedback` test group on the development PC before loading. Watch the baseline-pose status and copied report for `4/4` snapshot coverage and fresh sequence updates.
+
+---
+
+# FPSBooster 0.3.0.132 — Havok visual-pose audit hardening
+
+## 0.3.0.132 — Read-only pose inspection and stable pose-slot journal
+
+- Synchronized pose reads now use the `hkaPose.ModelPose` backing array without calling the mutation accessor. `AccessBoneModelSpace` is used for writes, and only falls back to read access when `ModelInSync` is false. This mirrors the pattern documented in SlappyGrabby's `Hands.cs`.
+- The current local-player Havok pose pointer is tracked while a transform journal is active. A slot change discards the old journal rather than applying its saved bone transforms to another pose buffer.
+- The prior owned-pose journal is offered a restoration pass before an unsynchronized frame is skipped, but only when the same player, skeleton, and pose slot are still present.
+- Added validation of `ModelPose.Data` and `ModelPose.Length` against the skeleton bone count before pose reads/writes.
+- No change to coil targeting, limb chains, pull limits, easing, tentacle geometry, scene-depth rendering, all-four movement input filtering, visual draw-offset lift, or collision/physics behavior.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentacleVisualLimbPose.cs` | Separates synchronized read-only ModelPose inspection from AccessBoneModelSpace writes; pins the active pose slot and validates backing storage before pose access. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.132. |
+| `README.md`, `MANIFEST.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Documents the audit correction and validation boundaries. |
+
+## Validation status
+
+**Source/package checks only; not compiled or run in-game.** Project XML, JSON, version consistency, source structure, pose-access assertions, and ZIP integrity are checked. The headless test project covers pure tentacle/coil helpers; it does not compile or execute the unsafe `TentacleVisualLimbPose` Havok hook. The .NET SDK/compiler is unavailable in this environment; run the Windows/Dalamud build and existing headless tests locally.
+
+---
+
+# FPSBooster 0.3.0.131 — Tentacle coil-directed visual limb pull
+
+## 0.3.0.131 — Pull toward the actual wrap contact
+
+- Changed the visual IK goal from each tentacle's distant fixed world root to the closest point on its current wrap coil relative to the held limb midpoint.
+- Added `TentacleVisualPullTargetSolver`, which uses the exact `wrapStartIndex` returned by `TentacleGrabWrapSolver`, projects onto centerline segments, and rejects non-finite or more-than-1.5-yalm contact candidates. It never falls back to the distant root.
+- `GrabTentacleDriver` exposes a coil target only when a valid wrap guide is active. If the wrap solver falls back to a reaching guide or the strand is stale, that limb's visual IK fades out/skips rather than pulling in an unrelated direction.
+- Added `CoilPullTargetTests.cs` and included the helper in the headless test project. The new cases cover coil-only selection, ignoring the approach strand, rejecting distant targets, and skipping non-finite segments.
+- No change to the movement hooks, draw-offset lift, game-object position, collision, hitbox, velocity, or physics.
+
+Baseline: `FPSBooster_0_3_0_130_VisualLimbPullLab`.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentacleVisualPullTargetSolver.cs` | New pure helper for selecting a stable nearest point on the current coil polyline. |
+| `TentacleGrabLab.cs` | Carries the wrap start index and publishes coil-contact targets instead of fixed roots. |
+| `TentacleVisualLimbPose.cs` | Renames pose goal to coil target and reports unavailable coil points without applying a root-directed fallback. |
+| `Tests/NativeTentacle/CoilPullTargetTests.cs` | Adds headless tests for valid, stale, and invalid coil-point selection. |
+| `Tests/NativeTentacle/NativeTentacle.Tests.csproj`, `Program.cs` | Includes the helper and new test group. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.131. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Updated implementation notes and source map. |
+
+## In-game test sequence
+
+1. Build/load 0.3.0.131 and open `/fpsbooster` → **Tentacle Grab**.
+2. Leave **Pull held forearms and shins toward their tentacle coils** enabled. Start the depth renderer and spawn the four tentacles.
+3. Let one tentacle hold a forearm. Confirm the hand moves slightly toward the visible coil wrapped around the forearm, not down toward the distant floor root.
+4. Repeat with each shin and compare the foot movement toward the calf coil.
+5. Watch for IK becoming safely inactive if the strand loses its wrap guide, and confirm the limb eases back when the tentacle releases.
+6. Test the lowest pull setting first (0.04–0.10 yalms), then increase gradually. Inspect idle, walk, run, and emote transitions for jitter or accumulated pose changes.
+7. Copy diagnostics if a chain or coil target fails. The pose report identifies each active chain and whether its coil-contact point was available.
+
+## Validation status
+
+**Source/package checks only; not compiled or run in-game.** Project XML, JSON, version consistency, source structure, test inclusion, target-solver assertions, hook lifecycle assertions, and ZIP integrity are checked. The .NET SDK/compiler is unavailable in this environment; run the Windows/Dalamud build and headless tests locally.
+
+---
+
+# FPSBooster 0.3.0.130 — Tentacle Grab Visual Limb Pull
+
+## 0.3.0.130 — Render-only two-bone limb IK
+
+- Added `TentacleVisualLimbPose`, which uses the SlappyGrabby-style post-animation character render hook to apply a bounded two-bone IK pull to held local-player limbs.
+- Forearms use `j_ude_a` → `j_ude_b` → `j_te` (shoulder/upper arm → elbow → hand). Shins prefer `j_asi_a` → `j_asi_c` → `j_asi_d` (upper leg → confirmed calf → foot), with `j_asi_b` as a compatibility fallback only when the calf chain is unavailable or not a valid hierarchy.
+- The initial goal moved each distal endpoint toward its assigned tentacle's fixed world-space root, subject to an adjustable 0.04–0.35 yalm cap (default 0.18); version 0.3.0.131 now targets the actual coil contact point. Each joint turn is capped at 58 degrees.
+- The solver preserves the current elbow/knee bend side using the animated joint's current bend plane. It eases in over 0.22 seconds and releases over 0.32 seconds.
+- A per-frame transform journal restores only transforms that still match the values FPSBooster wrote. This avoids stacking the previous frame's pose onto the next one when the game animation has not refreshed a frozen pose. Invalid chains are rejected before any bone is changed; an exception rolls back the frame's partial write set and disables this hook.
+- This layer edits only the local P0 Havok model-space skeleton pose. It does not write `GameObject.Position`, `SetPosition`, movement input/state, hitbox, collision, velocity, or physics. It is independent of the all-four movement input filter and visual draw-offset lift.
+- The post-animation render signature and Havok pose layout are game-version-sensitive. Other plugins that modify the same character skeleton may compete with or overwrite this pose. Disable the visual pull checkbox or stop Tentacle Grab to release it.
+
+Baseline: `FPSBooster_0_3_0_129_IPlayerCharacterCompileFix`. This update adds only local visual limb posing to the existing world-anchored/depth-aware Tentacle Grab prototype. No native actor fixtures are used by the new pose layer.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentacleVisualLimbPose.cs` | Adds the optional post-animation pose hook, named-bone chains, bounded two-bone IK, easing, transform journal, rollback and diagnostics. |
+| `TentacleGrabLab.cs` | Publishes per-tentacle forearm/shin requests and exposes the visual pull toggle/distance and diagnostics. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.130. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Documents behavior, source map, research basis, and safety boundaries. |
+
+## In-game test sequence
+
+1. Build/load and open `/fpsbooster` → **Tentacle Grab**. The visual limb-pull checkbox is enabled by default but can be disabled independently of the tentacle/depth renderer.
+2. Confirm the four forearm/shin targets resolve. Start the scene-depth renderer and spawn four tentacles.
+3. Let a forearm tentacle acquire a limb. Verify that the hand and arm move a small amount toward that tentacle while the shoulder remains at its character root; release and confirm the arm returns smoothly.
+4. Repeat for each shin. Verify the leg chain resolves as `j_asi_a` → `j_asi_c` → `j_asi_d` (or reports the `j_asi_b` fallback). Check that the knee bends in the same direction as the current animation rather than flipping.
+5. Test idle, walk, run, and a few emotes. Check that the pose does not accumulate or jitter when animation is static, and that the tentacle mesh continues to wrap at the forearm/shin segment.
+6. Change `Maximum visual limb pull` gradually. Start around 0.10–0.18 yalms; keep the cap low until the arm/leg chain and skin deformation are reviewed on several races/skeleton mods.
+7. Toggle visual limb pull off while a tentacle holds and confirm the limb eases back. Also test release-distance, Stop / release all, player appearance redraw, zone transition, and plugin unload.
+8. Copy the Tentacle Grab report. It includes per-limb chain status, applied/skipped pose frames, failed targets, hook status, and the current safety notes.
+
+## Safety and compatibility
+
+- This is a render-pose edit, not a skin solver. It rotates the model-space bone subtrees but does not perform mesh-surface collision, skin contact, or per-vertex constraint solving. Clothing/body deformation is whatever FFXIV's normal skinning produces from the changed joints.
+- No authoritative player movement or world position is changed by this layer. The existing visual lift remains a separate `SetDrawOffset` effect; the existing movement hook remains a separate input filter.
+- The hook uses the post-animation render call signature researched in SlappyGrabby. A game update may invalidate the signature or the delegate shape. Hook installation fails closed if the signature cannot be resolved; a pose-update exception disables this hook and clears requests.
+- Only the main P0 skeleton is edited. Characters with altered/missing bone hierarchy may report a missing/non-parented chain and receive no pull for that limb. The calf chain is preferred because the user's live skeleton diagnostics identified `j_asi_c` as calf and `j_asi_d` as foot.
+- Other plugins such as Customize+ or SimpleHeels may modify the same pose or draw transform. The journal restores a transform only if it still matches FPSBooster's last written result, deliberately avoiding overwriting another plugin's later change. This can leave a residual pose until the game animates again if another plugin intervenes; test conflicts in-game.
+
+## Validation status
+
+**Source/package checks only; not compiled or run in-game.** Project XML, JSON, version consistency, source structure, target-chain assertions, hook lifecycle assertions, and ZIP integrity were checked. This environment has no .NET SDK/compiler, so the Windows/Dalamud build, hook signature, bone hierarchy and visual IK behavior still require testing on the development PC.
+
+---
+
+# FPSBooster 0.3.0.129 — All-Four Restraint and Visual Suspension
+
+## 0.3.0.129 build fix
+
+- Added `using Dalamud.Game.ClientState.Objects.SubKinds;` to `TentacleGrabLab.cs`, resolving the missing `IPlayerCharacter` type at both visual-lift method declarations. No runtime behavior was changed.
+
+Baseline: `FPSBooster_0_3_0_126_ForearmShinWrapLab`. This update adds an optional-by-UI (enabled by default) local locomotion input filter when all four distinct forearm/shin segments are held, plus a render-only lift using the character's dedicated draw-offset API. It intentionally does not move the player GameObject or alter physics.
+
+## What changed
+
+- All-four restraint is reached only when all four tentacle drivers are in `Holding` state and each still owns a distinct, valid forearm/shin target. The movement filter is inactive before that condition and is released as soon as any hold becomes invalid or ends.
+- Added `TentacleMovementInputLock`. It hooks the game's regular ground and flight movement input pipelines and calls the original functions first. The ground path zeros normal directional/turn axes only when both ordinary-input gates pass and preserves additive/scripted displacement. The flight path zeros its directional/vertical/turn axes while the restraint is active.
+- The movement filter is local-client input suppression, not a server-side lock. Knockbacks, server position corrections, teleports, forced/scripted movement, and separate action inputs (for example, any jump path outside these movement axes) are intentionally not intercepted. This is the safe boundary for this research pass; do not add `SetPosition`/`SetRotation` hooks for the local player.
+- Movement signatures are resolved through `ISigScanner.ScanText`, which already resolves signatures beginning with relative `CALL`/`JMP` instructions. The hook class does not manually reapply the relative displacement. If any signature is unavailable or hook initialization fails, the class fails open and does not leave a partial hook enabled.
+- Visual suspension eases to an adjustable height (default 0.80 yalms) while all four targets are held and eases down when a hold releases. When movement restraint is enabled, lift waits until both input hooks are confirmed active. It uses `GameObject.SetDrawOffset`, not `GameObject.Position`, `SetPosition`, or a direct world-transform write. The pre-existing `DrawOffset` is captured and restored.
+- The walk override remains enabled during partial restraint only; when all four segments are held, the prior walking flag is restored instead of forcing the walking state during suspension.
+- The existing four tentacle roots, forearm/shin-only LivePose targets, procedural mesh, depth occlusion, wrap solver, and optional walk-state behavior remain intact.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `TentacleMovementInputLock.cs` | Adds the gated ground/flight movement input hooks, fail-open initialization, diagnostics, and disposal. |
+| `TentacleGrabLab.cs` | Adds all-four-held gating, input-lock controls/status, smooth render-only lift, and exact draw-offset restoration. |
+| `Plugin.cs` | Supplies the interop provider and signature scanner to Tentacle Grab. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version bumped to 0.3.0.129. |
+| `README.md`, `RESEARCH_BUILD.md` | Documents the new behavior and the safety boundary. |
+
+## Setup and test
+
+1. Build/load the plugin and open `/fpsbooster` → **Tentacle Grab**.
+2. Initialize shared GPU resources and start read-only scene-depth capture. Confirm the four expected forearm/shin targets resolve.
+3. Spawn the four tentacles. Movement filtering is enabled by default but can be switched off in the All-four restraint section.
+4. Before all four are holding, verify normal movement remains available and the walk override is active only during partial restraint. Once all four are holding, verify ground directional/turn input is filtered when ordinary-input gates pass and flight directional/vertical/turn axes are suppressed.
+5. Confirm the rendered character rises smoothly while `GameObject.Position` and the collision/hitbox remain grounded. Check that the four tentacle targets continue following the visible limbs.
+6. Release any one tentacle or move beyond its release distance. Verify the model eases down, input resumes, and the previous draw offset and walk state are restored.
+7. Stop the test while restrained and verify the same cleanup. Also test a zone transition/player-object replacement before relying on this outside the research area.
+8. Copy the report. It includes whether the hook initialized, suppressed ground/flight frame counts, all-four state, draw-offset baseline, and visual lift progress. Check that visual lift waits rather than starting if the movement hook fails to initialize.
+
+## Safety boundary
+
+This version does **not** write `GameObject.Position`, call `GameObject.SetPosition`, change the player's movement velocity/state, alter hitbox/collision, or attempt to move the character's authoritative world position upward. The lift is a local rendered-model offset. It is still native client interop and must be verified in game; the draw offset may interact with other visual-offset plugins, so restoration of a pre-existing offset is explicitly tracked.
+
+The input filter blocks the normal movement axes only. It does not guarantee a complete freeze against server authority, knockbacks, scripted movement, teleports, or separate action inputs. If any unexpected movement/control behavior occurs, stop Tentacle Grab immediately; the plugin restores the captured offset and disables the input filter.
+
+## Validation status
+
+**Source/package checks only; not compiled or run in game.** ZIP integrity, project XML, JSON metadata, source structure, release version consistency, and targeted safety assertions were checked. This environment has no .NET SDK/compiler, so the Dalamud build and in-game hook/visual-offset behavior remain unverified.
+
+
+# FPSBooster 0.3.0.136 — Shoulder-assisted, hinge-stabilized limb pull
+
+- Adds a 10° maximum `j_sako` clavicle assist for forearm pulls, with downward-reach attenuation matching SlappyGrabby's `ShoulderDrop=0.2`.
+- Uses the skeleton's `ReferencePose` to find the anatomical front of each upper limb and aligns that front toward the solved lower segment, stabilizing elbow/knee twist.
+- Adds stable bend-pole continuity and explicit interior joint-angle ranges (elbows 44–166°, knees 52–170°) to prevent severe fold or hyperextension.
+- Keeps the prior pre-IK baseline snapshot and transform-journal ownership model, plus adaptive coil-gap pull. All changes remain local model-space pose only.
+- Adds `TentacleLimbIkMath.cs` and the `ik` headless test group.
+
+## Changed files
+
+| File | Change |
+|---|---|
+| `TentacleVisualLimbPose.cs` | Clavicle assist, reference-pose hinge alignment, stable poles, safe joint-angle ranges, extra diagnostics. |
+| `TentacleLimbIkMath.cs` | New pure two-bone IK geometry and angle/pole helpers. |
+| `TentacleGrabLab.cs` | Updated experimental IK description. |
+| `Tests/NativeTentacle/LimbIkMathTests.cs` | New safe-angle, stable-pole, hinge-angle, and degenerate-chain tests. |
+| `Tests/NativeTentacle/Program.cs`, `NativeTentacle.Tests.csproj` | Register and compile the `ik` helper tests. |
+| `FPSBooster.csproj`, `FPSBooster.json` | Version 0.3.0.136. |
+| `README.md`, `RESEARCH_BUILD.md`, `DLL_REFERENCE_NOTES.md` | Document changes and validation. |
+
+Validation: static project/source/package checks only; not compiled or executed in game in this environment.

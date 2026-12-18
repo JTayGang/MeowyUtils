@@ -1,0 +1,41 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <!-- Needs .NET 10 SDK 10.0.101+; DALAMUD_HOME = %APPDATA%\XIVLauncher\addon\Hooks\dev -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>FPSBooster</AssemblyName>
+    <RootNamespace>FPSBooster</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+
+    <!-- Bump before every release so Dalamud offers the update. -->
+    <Version>0.3.0.146</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Penumbra.Api" Version="5.19.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Tests/ is a separate headless test project (Tests/NativeTentacle) and must not be compiled into the plugin. -->
+    <Compile Remove="Tests/**" />
+    <EmbeddedResource Remove="Tests/**" />
+    <None Remove="Tests/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Tentacle/Gpu/Tentacle.hlsl" LogicalName="Tentacle.hlsl" />
+  </ItemGroup>
+  <!-- Project-wide usings: RealDebuffs.csproj's list, where DrawHelpers is the vendored copy (keep Tests/NativeTentacle in step).
+       MathF and DrawHelpers members are called unprefixed in the Tentacle/ files. -->
+  <ItemGroup>
+    <Using Include="System.Numerics" />
+    <Using Include="Dalamud.Bindings.ImGui" />
+    <Using Include="System.MathF" Static="true" />
+    <Using Include="RealDebuffs.Effects.Framework.DrawHelpers" Static="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="NativeSkeletalModelAssets/*" Exclude="NativeSkeletalModelAssets/*.md;NativeSkeletalModelAssets/*.txt">
+      <LogicalName>FPSBooster.NativeSkeletalModelAssets.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+</Project>

@@ -1,6 +1,6 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, and solids (drops, chain links). Layout is shared with Gpu3D.hlsl.
+/// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, solids (drops, chain links), and the liquid layer (ribbons, quads, the pool). A region that lies below everything else packs into Under, its own picture. Layout is shared with Gpu3D.hlsl.
 public sealed class GpuBatch
 {
     public const int MaxTubes = 32, MaxRows = 4096, MaxCups = 1024, MaxSolids = 1536, MaxFilms = 8, MaxLinkFilm = 256;
@@ -26,7 +26,16 @@ public sealed class GpuBatch
     // Liquids the films are made of, 3 x float4 each: (thin rgb, opacity) (deep rgb, edge opacity) (gloss, caustic, env, absorb)
     public readonly Vector4[] Liquids = new Vector4[MaxFilms * 3];
 
+    // Strips, one float4 texture (t6) shared by the three liquid-layer primitives: the pool's column strips, quads and ribbons (see the "strips" region below)
+    public const int StripField = 0, FieldFloats = 12, StripSurf = 1024, StripLux = 2048, MaxPoolCols = 1024, LuxPlanes = 8;
+    public const int StripQuads = 4096, QuadFloats = 8, MaxQuads = 640;
+    public const int StripHeads = 9216, HeadFloats = 12, MaxRibbons = 80;
+    public const int StripRows = 10240, RibbonRowFloats = 6, MaxRibbonRows = 32768;
+    public const int StripTexels = StripRows + MaxRibbonRows * RibbonRowFloats;  // 202 rows of 1024
+    public readonly Vector4[] Strips = new Vector4[StripTexels];
+
     public int RowCount, TubeCount, CupCount, SolidCount, DropCount, LiquidCount, LinkFilmCount;
+    public int QuadCount, RibbonCount, RibbonRowCount, PoolCols;
 
     /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
     public bool Ready;
@@ -35,7 +44,34 @@ public sealed class GpuBatch
     public Action<ImDrawListPtr>? Place;
     bool _placed;
 
-    public void Clear() { RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = 0; _placed = false; _shared.Clear(); }
+    public void Clear()
+    {
+        RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = 0;
+        _placed = false; _shared.Clear(); _open = -1;
+        _under?.Clear();
+    }
+
+    /// Where the next thing packed sits in depth: nearer than everything packed so far, as the painter's order had it.
+    public float NextZ => TubeCount * LayerPx + SolidCount * 2f + DropCount * 0.25f + RibbonCount * 0.25f;
+
+    /// True if the strips hold anything to draw.
+    public bool HasStrips => PoolCols > 0 || QuadCount > 0 || RibbonCount > 0;
+
+    /// A second picture drawn first, for what a region puts below everything else (Dropsy's water): it keeps the order the CPU draw list gave it, and has its own placement.
+    public GpuBatch Under { get { _under ??= new GpuBatch(); _under.Ready = Ready; return _under; } }
+    GpuBatch? _under;
+
+    /// True if the main picture has something to draw (a coat's bands count; a region's water is in the under picture).
+    public bool HasMain => TubeCount > 0 || SolidCount > 0 || DropCount > 0 || RibbonCount > 0;
+
+    /// True if there is anything for the GPU to draw this frame.
+    public bool HasContent => HasMain || HasUnder;
+
+    /// True if the under picture has something to draw.
+    public bool HasUnder => _under != null && _under.HasStrips;
+
+    /// Puts the under picture into the draw list, once per frame, where the calling region sits in the draw order.
+    public void PlaceUnderOnce(ImDrawListPtr dl) => Under.PlaceOnce(dl);
 
     readonly List<(Vector4 Recolour, int Group)> _shared = new();
 
@@ -247,12 +283,118 @@ public sealed class GpuBatch
         Solids[s + 6] = new(l.Window, d.Group, d.AttachFade, 0f);
         Solids[s + 7] = new(d.BeadAt, d.HalfLen, 0f, 0f);
     }
+
+    // ---- strips: the liquid layer ----
+    // Ribbons are a half-cylinder swept along a polyline, lit per pixel: a stream, a wet trail, a coat's film or snow bank, a filament. Quads are one-pixel-exact sprites (radial gradients, the air under a stream, a splash sheet).
+    // The pool is a pair of column strips (what is under the streams, and the waterline over them) read from a height table. All three live in Strips (t6): field header + height + light tables, quads, ribbon headers, ribbon rows.
+
+    public const int RibbonStream = 0, RibbonLiquid = 1, RibbonPowder = 2, RibbonFlat = 3, RibbonTrail = 4, RibbonGlow = 5, RibbonGash = 6, RibbonFibre = 7;
+    public const int QuadRadial = 0, QuadPlunge = 1, QuadSheet = 2;  // quad kinds
+    public const int QuadVerts = 6, RibbonVertsPerRow = 24;           // a quad is two triangles; a ribbon row pair is four quads (skirt, left, right, skirt)
+
+    /// What a ribbon needs besides its rows. A gash's A is (light strength, feather px). A stream's A..D are foam rgb + foam on, spark rgb + px, halo rgb + roughness, white rgb + fill-highlight strength; a flat or trail ribbon's A is its colour. Edge and LeftMul shape the across profile (1 at the middle, Edge at the sides; the left side times LeftMul).
+    public struct RibbonSpec
+    {
+        public int Style, Group, Material;  // Ribbon*; the recolour group (-1 none); a powder's surface slot
+        public bool Closed;                 // the last row joins the first
+        public bool NoBoost;                // recolour by hue only, without pulling the colour's saturation toward the override (glows, wounds)
+        public float Z, Alpha, Edge, LeftMul, Seed;
+        public LiquidSpec Liquid;
+        public Vector4 A, B, C, D;
+    }
+
+    /// One cross-section of a ribbon: centre P, unit direction D across it, half-widths either side (a stream's edges differ), the soft skirt beyond them, the slope that tilts a stream's normal along the flow.
+    /// Alpha scales the row's colour; Halo is the skirt's opacity; Born and Gain drive a stream's froth and Gate its glitter; Dark dims a liquid film. Key and Fill are a stream's two highlight lines (offset px, half-width px, opacity); C0 and C1 are a glow's colours at the middle and the edge (a fibre's colour is C0, its opacity Alpha).
+    public struct RibbonRow
+    {
+        public Vector2 P, D;
+        public float Wl, Wr, Skirt, Slope, Alpha, Halo, Born, Gain, Dark, Gate;
+        public bool Gap;                    // no ribbon between this row and the next
+        public Vector3 Key, Fill, C0, C1;
+    }
+
+    int _open = -1, _openRow0, _openStyle;
+
+    /// Starts a ribbon; false if the batch is full. Add its rows with AddRibbonRow, then EndRibbon.
+    public bool BeginRibbon(in RibbonSpec r)
+    {
+        if (RibbonCount >= MaxRibbons || _open >= 0) return false;
+        int h = StripHeads + RibbonCount * HeadFloats; var l = r.Liquid;
+        Strips[h] = new(r.Style, r.Alpha, r.Z, r.Group);
+        Strips[h + 1] = new(l.Thin, l.Opacity);
+        Strips[h + 2] = new(l.Deep, l.EdgeOpacity);
+        Strips[h + 3] = new(l.Gloss, l.Caustic, l.Env, l.Sheen);
+        Strips[h + 4] = new(l.Window, r.Seed, r.Edge, r.LeftMul);
+        Strips[h + 5] = r.A; Strips[h + 6] = r.B; Strips[h + 7] = r.C; Strips[h + 8] = r.D;
+        Strips[h + 9] = new(RibbonRowCount, 0f, r.Closed ? 1f : 0f, r.Material);
+        Strips[h + 10] = new(r.NoBoost ? 1f : 0f, 0f, 0f, 0f);
+        _open = RibbonCount; _openRow0 = RibbonRowCount; _openStyle = r.Style;
+        return true;
+    }
+
+    public bool AddRibbonRow(in RibbonRow w)
+    {
+        if (_open < 0 || RibbonRowCount >= MaxRibbonRows) return false;
+        int i = StripRows + RibbonRowCount++ * RibbonRowFloats;
+        Strips[i] = new(w.P.X, w.P.Y, w.D.X, w.D.Y);
+        Strips[i + 1] = new(w.Wl, w.Wr, w.Skirt, w.Slope);
+        Strips[i + 2] = new(w.Alpha, w.Halo, w.Born, _open);
+        Strips[i + 3] = new(w.Gain, w.Gap ? 0f : 1f, w.Dark, w.Gate);
+        if (_openStyle == RibbonGlow || _openStyle == RibbonFibre) { Strips[i + 4] = new(w.C0, 0f); Strips[i + 5] = new(w.C1, 0f); }
+        else { Strips[i + 4] = new(w.Key, w.Fill.X); Strips[i + 5] = new(w.Fill.Y, w.Fill.Z, 0f, 0f); }
+        return true;
+    }
+
+    /// Closes the ribbon; one that has fewer than two rows is dropped.
+    public void EndRibbon()
+    {
+        if (_open < 0) return;
+        int rows = RibbonRowCount - _openRow0;
+        if (rows < 2) { RibbonRowCount = _openRow0; _open = -1; return; }
+        Strips[StripHeads + _open * HeadFloats + 9].Y = rows;
+        RibbonCount++; _open = -1;
+    }
+
+    /// A quad record: bounds, kind and layer (0 under the streams, 1 over them), recolour group, then up to five float4 of its own. Returns its slot to fill (or -1 if full).
+    public int AddQuad(int kind, int layer, int group, Vector2 min, Vector2 max)
+    {
+        if (QuadCount >= MaxQuads) return -1;
+        int q = StripQuads + QuadCount++ * QuadFloats;
+        Strips[q] = new(min.X, min.Y, max.X, max.Y);
+        Strips[q + 1] = new(kind + 8 * layer, group, 0f, 0f);
+        for (int k = 2; k < QuadFloats; k++) Strips[q + k] = default;
+        return q;
+    }
+
+    /// A radial gradient: colour at the middle, then at three radii (straight RGBA each; beyond the last radius nothing).
+    public void AddRadial(int layer, int group, Vector2 at, float r0, float r1, float r2, Vector4 centre, Vector4 c0, Vector4 c1, Vector4 c2)
+    {
+        float ext = Math.Max(r2, Math.Max(r0, r1)) + 1f;
+        int q = AddQuad(QuadRadial, layer, group, at - new Vector2(ext), at + new Vector2(ext));
+        if (q < 0) return;
+        Strips[q + 2] = new(at.X, at.Y, r0, r1);
+        Strips[q + 3] = new(r2, 0f, 0f, 0f);
+        Strips[q + 4] = centre; Strips[q + 5] = c0; Strips[q + 6] = c1; Strips[q + 7] = c2;
+    }
+
+    /// Where the pool's surface table is written: one float4 per column, (y, slope, foam, 0). Sets how many columns there are.
+    public Span<Vector4> PoolSurface(int cols) { PoolCols = Math.Min(cols, MaxPoolCols); return Strips.AsSpan(StripSurf, PoolCols); }
+
+    /// One float4 of the pool's header (see Gpu3D.hlsl PoolBody and PoolSurface for what each holds).
+    public void SetField(int k, Vector4 v) => Strips[StripField + k] = v;
+
+    /// One value of the traced light table: plane 0..7 at column c.
+    public void SetLux(int plane, int c, float v)
+    {
+        ref Vector4 t = ref Strips[StripLux + (plane >> 2) * 1024 + c];
+        switch (plane & 3) { case 0: t.X = v; break; case 1: t.Y = v; break; case 2: t.Z = v; break; default: t.W = v; break; }
+    }
 }
 
 /// The GPU's material table, built from SurfacePresets so the shader and the matcaps cannot disagree. 4 x float4 per slot.
 public static class GpuMaterials
 {
-    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Manila = 10, HauntRamp = 11, Slots = 16;  // HauntRamp: slots 11 and 12 hold the eye palette's five stops at RampAt
+    public const int Flesh = 0, WetCoat = 1, BlackIron = 2, WornSteel = 3, AgedIron = 4, Hemp = 5, Tarred = 6, Horn = 7, Tallow = 8, Rust = 9, Manila = 10, HauntRamp = 11, Powder = 13, Slots = 16;  // HauntRamp: slots 11 and 12 hold the eye palette's five stops at RampAt
 
     static readonly SurfaceSpec[] Specs =
     {
@@ -263,18 +405,23 @@ public static class GpuMaterials
     /// Where on HauntColor.Glow the five stops sit (the shader's Ramp() interpolates between them, so these are the same numbers as there).
     public static readonly float[] RampAt = { 0f, 0.30f, 0.55f, 0.78f, 1f };
 
+    /// Snow and the like, as a bank of it lies along a strand.
+    public static readonly SurfaceSpec PowderSpec = new(new(0.80f, 0.86f, 0.95f), new(0.04f), 0f, 0.92f, 0.22f, 0.28f, 0.45f, new(0.35f, 0.50f, 0.80f));
+
     static Vector4 Rgb(uint c) => new((c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f, 0f);
+
+    static void Put(Vector4[] table, int slot, in SurfaceSpec s)
+    {
+        table[slot * 4] = new(s.Albedo, s.Metalness);
+        table[slot * 4 + 1] = new(s.F0, s.Roughness);
+        table[slot * 4 + 2] = new(s.EnvStrength, s.Ambient, s.Wrap, 0f);
+        table[slot * 4 + 3] = new(s.Scatter, 0f);
+    }
 
     public static void Fill(Vector4[] table)
     {
         for (int k = 0; k < RampAt.Length; k++) table[HauntRamp * 4 + k] = Rgb(HauntColor.Glow.SampleBase(RampAt[k]));
-        for (int i = 0; i < Specs.Length; i++)
-        {
-            ref readonly SurfaceSpec s = ref Specs[i];
-            table[i * 4] = new(s.Albedo, s.Metalness);
-            table[i * 4 + 1] = new(s.F0, s.Roughness);
-            table[i * 4 + 2] = new(s.EnvStrength, s.Ambient, s.Wrap, 0f);
-            table[i * 4 + 3] = new(s.Scatter, 0f);
-        }
+        for (int i = 0; i < Specs.Length; i++) Put(table, i, in Specs[i]);
+        Put(table, Powder, in PowderSpec);
     }
 }

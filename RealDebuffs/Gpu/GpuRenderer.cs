@@ -13,6 +13,7 @@ namespace RealDebuffs.Gpu;
 /// Draws a GpuBatch with Gpu3D.hlsl into a private target on the game's device (deferred context, game state restored); ImGui shows it as one image.
 internal sealed unsafe class GpuRenderer : IDisposable
 {
+    const uint StripHeight = GpuBatch.StripTexels / 1024;
     const int Samples = 4, Wide = 1024, CupVerts = GpuBatch.CupSegs * GpuBatch.CupRings * 6, SolidVerts = 16 * 48 * 6;
     const uint FrameBytes = 11 * 16, MaterialBytes = GpuMaterials.Slots * 4 * 16, LiquidBytes = GpuBatch.MaxFilms * 3 * 16;
 
@@ -27,15 +28,17 @@ internal sealed unsafe class GpuRenderer : IDisposable
     readonly IDalamudPluginInterface _pi;
     ID3D11Device? _device;
     ID3D11DeviceContext? _immediate, _deferred;
-    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull;
-    ID3D11PixelShader? _ps, _psResolve;
+    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull, _vsRibbon, _vsQuad, _vsStrip;
+    ID3D11PixelShader? _ps, _psResolve, _psLiquid;
     readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[5];            // rows, tubes, cups, solids, film
     readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[5];
     static readonly uint[] DataHeight = { 16, 1, 6, 28, 16 };   // the solids' 12 rows, then the drops' 16
-    ID3D11Buffer? _frameBody, _frameShadow, _materials, _liquids;
-    ID3D11Texture2D? _msaa, _depth, _out;
-    ID3D11RenderTargetView? _msaaRtv, _outRtv;
-    ID3D11ShaderResourceView? _msaaSrv, _outSrv;
+    ID3D11Texture2D? _strips;                                                // the liquid layer's tables (t6)
+    ID3D11ShaderResourceView? _stripsSrv;
+    ID3D11Buffer? _frameBody, _frameShadow, _frameOver, _materials, _liquids;  // _frameOver: the liquid layer that lies over the streams
+    ID3D11Texture2D? _msaa, _depth, _out, _outUnder;
+    ID3D11RenderTargetView? _msaaRtv, _outRtv, _outUnderRtv;
+    ID3D11ShaderResourceView? _msaaSrv, _outSrv, _outUnderSrv;
     ID3D11DepthStencilView? _dsv;
     ID3D11BlendState? _alphaBlend, _opaque;
     ID3D11DepthStencilState? _depthOn, _depthOff;
@@ -43,6 +46,9 @@ internal sealed unsafe class GpuRenderer : IDisposable
     int _w, _h, _lw, _lh;  // size of the target, and of the screen it is stretched over
     float _scale = 1f;     // the render scale the budget governor has settled on
     int _slow, _fast;
+    int _sweepStep = -1, _sweepSeen;  // the scale sweep (see Sweep): which scale it is on, and how many timings came since the last change
+    readonly List<double> _sweepMs = new();
+    readonly double[] _sweepMedians = new double[SweepScales.Length];
     readonly Vector4[] _materialTable = new Vector4[GpuMaterials.Slots * 4];
 
     // GPU time of the last finished frame, from timestamp queries (3 in flight so the CPU never waits).
@@ -70,6 +76,12 @@ internal sealed unsafe class GpuRenderer : IDisposable
         get { nint p = _outSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
     }
 
+    /// The picture of what a region puts below everything else (Dropsy's water), when the batch has one.
+    public ImTextureID TextureUnder
+    {
+        get { nint p = _outUnderSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
+    }
+
     /// Creates or resizes everything for this screen size. False = GPU effects are not drawn (the reason is in Error).
     public bool Prepare(int w, int h)
     {
@@ -85,73 +97,95 @@ internal sealed unsafe class GpuRenderer : IDisposable
         catch (Exception ex) { Error = ex.GetBaseException().Message; Release(); return false; }
     }
 
-    /// Draws the batch and leaves the picture in Texture.
+    /// Draws the batch and leaves the picture in Texture; a batch's under picture (a region's water, which lies below everything else) goes in TextureUnder.
     public void Render(GpuBatch b, StudioLightRig rig, float time)
     {
         if (_device == null || _out == null) return;
-        var imm = _immediate!; var ctx = _deferred!;
+        var imm = _immediate!;
         Poll(imm);
-
-        for (int i = 0; i < 5; i++) Upload(imm, _data[i]!, i switch { 0 => b.Rows, 1 => b.Tubes, 2 => b.Cups, 3 => b.Solids, _ => b.Film });
-        Frame(imm, _frameBody!, rig, time, 0f);
-        Frame(imm, _frameShadow!, rig, time, 1f);
+        Frame(imm, _frameBody!, rig, time, 0f, 0f);
+        Frame(imm, _frameShadow!, rig, time, 1f, 0f);
+        Frame(imm, _frameOver!, rig, time, 0f, 1f);
         fixed (Vector4* m = _materialTable) imm.UpdateSubresource(_materials!, 0u, null, (IntPtr)m, 0u, 0u);
+
+        int? slot = NextTimer();
+        if (slot is int s0) { imm.Begin(_timers[s0].disjoint); imm.End(_timers[s0].start); }
+        if (b.HasUnder) RenderPicture(b.Under, _outUnderRtv!, true);
+        if (b.HasMain) RenderPicture(b, _outRtv!, false);
+        if (slot is int s1) { imm.End(_timers[s1].end); imm.End(_timers[s1].disjoint); _timers[s1].pending = true; }
+    }
+
+    // One picture: its tables up, the pass recorded and executed at once (the next picture reuses the tables). The under picture has no depth: it is painter's order, as the CPU drew it.
+    void RenderPicture(GpuBatch b, ID3D11RenderTargetView target, bool under)
+    {
+        var imm = _immediate!; var ctx = _deferred!;
+        for (int i = 0; i < 5; i++) Upload(imm, _data[i]!, i switch { 0 => b.Rows, 1 => b.Tubes, 2 => b.Cups, 3 => b.Solids, _ => b.Film });
+        UploadStrips(imm, _strips!, b);
         fixed (Vector4* l = b.Liquids) imm.UpdateSubresource(_liquids!, 0u, null, (IntPtr)l, 0u, 0u);
 
         int tubeVerts = 0;
         for (int t = 0; t < b.TubeCount; t++) tubeVerts = Math.Max(tubeVerts, (int)(b.Tubes[t * 8 + 1].X * b.Tubes[t * 8 + 1].Y) * 6);
 
         ctx.ClearRenderTargetView(_msaaRtv!, new Color4(0f, 0f, 0f, 0f));
-        ctx.ClearDepthStencilView(_dsv!, DepthStencilClearFlags.Depth, 1f, 0);
-        ctx.OMSetRenderTargets(_msaaRtv!, _dsv);
+        if (!under) ctx.ClearDepthStencilView(_dsv!, DepthStencilClearFlags.Depth, 1f, 0);
+        ctx.OMSetRenderTargets(_msaaRtv!, under ? null : _dsv);
         ctx.RSSetViewport(0f, 0f, _w, _h);
         ctx.RSSetState(_raster);
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         ctx.VSSetShaderResources(0, _dataSrv!);                           // t0-t4: rows, tubes, cups, solids, film
+        ctx.VSSetShaderResources(6, new[] { _stripsSrv! });               // t6: the liquid layer
         ctx.PSSetShaderResources(1, new[] { _dataSrv[1]!, _dataSrv[2]!, _dataSrv[3]!, _dataSrv[4]! });  // the pixels read the tube and solid tables too (recolour, film, an eye's record)
+        ctx.PSSetShaderResources(6, new[] { _stripsSrv! });
         ctx.PSSetShader(_ps);
         ctx.PSSetConstantBuffer(1, _materials);
         ctx.PSSetConstantBuffer(2, _liquids);
         ctx.OMSetBlendState(_alphaBlend);
 
-        if (b.TubeCount > 0 || b.SolidCount > 0)  // the shadow first, under everything
+        if (!under)
         {
-            SetFrame(ctx, _frameShadow!); ctx.OMSetDepthStencilState(_depthOff);
+            if (b.TubeCount > 0 || b.SolidCount > 0)  // the shadow first, under everything
+            {
+                SetFrame(ctx, _frameShadow!); ctx.OMSetDepthStencilState(_depthOff);
+                if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }
+                if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
+            }
+            SetFrame(ctx, _frameBody!); ctx.OMSetDepthStencilState(_depthOn);
             if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }
+            if (b.CupCount > 0) { ctx.VSSetShader(_vsCup); ctx.DrawInstanced(CupVerts, (uint)b.CupCount, 0, 0); }
             if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
+            if (b.DropCount > 0) { ctx.VSSetShader(_vsDrop); ctx.DrawInstanced(GpuBatch.DropVerts, (uint)b.DropCount, 0, 0); }   // drops have a small grid of their own, and no shadow
+            if (b.RibbonRowCount > 0) { ctx.PSSetShader(_psLiquid); ctx.VSSetShader(_vsRibbon); ctx.Draw((uint)b.RibbonRowCount * GpuBatch.RibbonVertsPerRow, 0); }   // a coat's bands, sharing the depth
         }
-        SetFrame(ctx, _frameBody!); ctx.OMSetDepthStencilState(_depthOn);
-        if (b.TubeCount > 0) { ctx.VSSetShader(_vsTube); ctx.DrawInstanced((uint)tubeVerts, (uint)b.TubeCount, 0, 0); }
-        if (b.CupCount > 0) { ctx.VSSetShader(_vsCup); ctx.DrawInstanced(CupVerts, (uint)b.CupCount, 0, 0); }
-        if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
-        if (b.DropCount > 0) { ctx.VSSetShader(_vsDrop); ctx.DrawInstanced(GpuBatch.DropVerts, (uint)b.DropCount, 0, 0); }   // drops have a small grid of their own, and no shadow
+        else
+        {
+            ctx.OMSetDepthStencilState(_depthOff); ctx.PSSetShader(_psLiquid);
+            for (int layer = 0; layer < 2; layer++)   // layer 0 lies under the streams (the pool, the air, bubbles, trails, the streams), layer 1 over them (the waterline, foam, splashes)
+            {
+                SetFrame(ctx, layer == 0 ? _frameBody! : _frameOver!);
+                if (b.PoolCols > 1) { ctx.VSSetShader(_vsStrip); ctx.Draw((uint)(b.PoolCols - 1) * 6, 0); }
+                if (b.QuadCount > 0) { ctx.VSSetShader(_vsQuad); ctx.Draw((uint)b.QuadCount * GpuBatch.QuadVerts, 0); }
+                if (layer == 0 && b.RibbonRowCount > 0) { ctx.VSSetShader(_vsRibbon); ctx.Draw((uint)b.RibbonRowCount * GpuBatch.RibbonVertsPerRow, 0); }
+            }
+        }
 
-        ctx.OMSetRenderTargets(_outRtv!, null);  // resolve: average the samples, hand ImGui straight alpha
+        ctx.OMSetRenderTargets(target, null);  // resolve: average the samples, hand ImGui straight alpha
         ctx.OMSetBlendState(_opaque); ctx.OMSetDepthStencilState(_depthOff);
         ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psResolve);
         ctx.PSUnsetShaderResources(1, 4);
         ctx.PSSetShaderResources(5, new[] { _msaaSrv! });
         ctx.Draw(3, 0);
 
-        ctx.PSUnsetShaderResources(5, 1); ctx.VSUnsetShaderResources(0, 5); ctx.UnsetRenderTargets();
+        ctx.PSUnsetShaderResources(5, 2); ctx.VSUnsetShaderResources(0, 7); ctx.UnsetRenderTargets();
         using ID3D11CommandList list = ctx.FinishCommandList(false);
-
-        if (NextTimer() is int k)
-        {
-            imm.Begin(_timers[k].disjoint); imm.End(_timers[k].start);
-            imm.ExecuteCommandList(list, true);
-            imm.End(_timers[k].end); imm.End(_timers[k].disjoint);
-            _timers[k].pending = true;
-        }
-        else imm.ExecuteCommandList(list, true);
+        imm.ExecuteCommandList(list, true);
     }
 
     static void SetFrame(ID3D11DeviceContext ctx, ID3D11Buffer frame) { ctx.VSSetConstantBuffer(0, frame); ctx.PSSetConstantBuffer(0, frame); }
 
-    void Frame(ID3D11DeviceContext imm, ID3D11Buffer buffer, StudioLightRig r, float time, float shadowPass)
+    void Frame(ID3D11DeviceContext imm, ID3D11Buffer buffer, StudioLightRig r, float time, float shadowPass, float layer)
     {
         Span<Vector4> f = stackalloc Vector4[11];
-        f[0] = new(_lw, _lh, 1f / _lw, 1f / _lh); f[1] = new(time, GpuBatch.DepthRange, 0f, r.ShadowStrength);
+        f[0] = new(_lw, _lh, 1f / _lw, 1f / _lh); f[1] = new(time, GpuBatch.DepthRange, layer, r.ShadowStrength);   // z: the liquid layer (0 under the streams, 1 over)
         f[2] = new(r.Key, 0); f[3] = new(r.Fill, 0); f[4] = new(r.Rim, 0);
         f[5] = new(r.KeyColor, 0); f[6] = new(r.FillColor, 0); f[7] = new(r.RimColor, 0);
         f[8] = new(r.ShadowDirection, 0.6f, shadowPass);
@@ -161,6 +195,18 @@ internal sealed unsafe class GpuRenderer : IDisposable
     static void Upload(ID3D11DeviceContext imm, ID3D11Texture2D tex, Vector4[] src)
     {
         fixed (Vector4* p = src) imm.UpdateSubresource(tex, 0u, null, (IntPtr)p, Wide * 16u, 0u);
+    }
+
+    // The strips' tables are small except the ribbon rows (up to 3 MB), so the rows of the texture that hold something go up and no more.
+    static void UploadStrips(ID3D11DeviceContext imm, ID3D11Texture2D tex, GpuBatch b)
+    {
+        const int head = GpuBatch.StripRows / Wide;  // texture rows before the ribbon rows: the pool tables, quads and ribbon headers
+        int rows = (b.RibbonRowCount * GpuBatch.RibbonRowFloats + Wide - 1) / Wide;
+        fixed (Vector4* p = b.Strips)
+        {
+            imm.UpdateSubresource(tex, 0u, new Box(0, 0, 0, Wide, head, 1), (IntPtr)p, Wide * 16u, 0u);
+            if (rows > 0) imm.UpdateSubresource(tex, 0u, new Box(0, head, 0, Wide, head + rows, 1), (IntPtr)(p + GpuBatch.StripRows), Wide * 16u, 0u);
+        }
     }
 
     // ---- setup ----
@@ -182,8 +228,12 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _vsSolid = _device.CreateVertexShader(Compile(source, "VSSolid", "vs_5_0"));
         _vsDrop = _device.CreateVertexShader(Compile(source, "VSDrop", "vs_5_0"));
         _vsFull = _device.CreateVertexShader(Compile(source, "VSFull", "vs_5_0"));
+        _vsRibbon = _device.CreateVertexShader(Compile(source, "VSRibbon", "vs_5_0"));
+        _vsQuad = _device.CreateVertexShader(Compile(source, "VSQuad", "vs_5_0"));
+        _vsStrip = _device.CreateVertexShader(Compile(source, "VSStrip", "vs_5_0"));
         _ps = _device.CreatePixelShader(Compile(source, "PSMain", "ps_5_0"));
         _psResolve = _device.CreatePixelShader(Compile(source, "PSResolve", "ps_5_0"));
+        _psLiquid = _device.CreatePixelShader(Compile(source, "PSLiquid", "ps_5_0"));
 
         for (int i = 0; i < 5; i++)
         {
@@ -191,7 +241,11 @@ internal sealed unsafe class GpuRenderer : IDisposable
                 initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
             _dataSrv[i] = _device.CreateShaderResourceView(_data[i]!, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
         }
+        _strips = _device.CreateTexture2D(Format.R32G32B32A32_Float, (uint)Wide, StripHeight, arraySize: 1, mipLevels: 1,
+            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+        _stripsSrv = _device.CreateShaderResourceView(_strips, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
         _frameBody = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
+        _frameOver = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
         _frameShadow = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
         _materials = _device.CreateBuffer(new BufferDescription(MaterialBytes, BindFlags.ConstantBuffer));
         _liquids = _device.CreateBuffer(new BufferDescription(LiquidBytes, BindFlags.ConstantBuffer));
@@ -210,7 +264,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
 
     void CreateTargets(int w, int h)
     {
-        Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out);
+        Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out); Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder);
         _w = w; _h = h;
         _msaa = _device!.CreateTexture2D(new Texture2DDescription(Format.R8G8B8A8_UNorm, (uint)w, (uint)h, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource, ResourceUsage.Default, CpuAccessFlags.None, Samples, 0));
         _msaaRtv = _device.CreateRenderTargetView(_msaa, new RenderTargetViewDescription(RenderTargetViewDimension.Texture2DMultisampled, Format.R8G8B8A8_UNorm));
@@ -220,6 +274,9 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _out = _device.CreateTexture2D(Format.R8G8B8A8_UNorm, (uint)w, (uint)h, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget, usage: ResourceUsage.Default);
         _outSrv = _device.CreateShaderResourceView(_out, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
         _outRtv = _device.CreateRenderTargetView(_out, new RenderTargetViewDescription(RenderTargetViewDimension.Texture2D, Format.R8G8B8A8_UNorm));
+        _outUnder = _device.CreateTexture2D(Format.R8G8B8A8_UNorm, (uint)w, (uint)h, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget, usage: ResourceUsage.Default);
+        _outUnderSrv = _device.CreateShaderResourceView(_outUnder, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
+        _outUnderRtv = _device.CreateRenderTargetView(_outUnder, new RenderTargetViewDescription(RenderTargetViewDimension.Texture2D, Format.R8G8B8A8_UNorm));
     }
 
     // ---- timing ----
@@ -245,7 +302,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
             if (!imm.GetData(_timers[k].start, AsyncGetDataFlags.DoNotFlush, out ulong s)) continue;
             if (!imm.GetData(_timers[k].end, AsyncGetDataFlags.DoNotFlush, out ulong e)) continue;
             _timers[k].pending = false;
-            if (dj.Disjoint == 0 && dj.Frequency > 0 && e >= s) { GpuMs = (e - s) * 1000d / dj.Frequency; Govern(); }
+            if (dj.Disjoint == 0 && dj.Frequency > 0 && e >= s) { GpuMs = (e - s) * 1000d / dj.Frequency; if (_sweepStep >= 0) Sweep(); else Govern(); }
         }
     }
 
@@ -254,6 +311,45 @@ internal sealed unsafe class GpuRenderer : IDisposable
         if (GpuMs > BudgetMs) { _fast = 0; if (++_slow >= 20) { _scale = Math.Max(0.5f, _scale * 0.85f); _slow = 0; } }
         else if (GpuMs < BudgetMs * 0.5 && _scale < 1f) { _slow = 0; if (++_fast >= 120) { _scale = Math.Min(1f, _scale / 0.85f); _fast = 0; } }
         else _slow = _fast = 0;
+    }
+
+    // ---- scale sweep: GPU time against render scale tells fixed cost (uploads, vertices, clears) from fill (pixels, which go as scale squared) ----
+
+    static readonly float[] SweepScales = { 1f, 0.85f, 0.72f, 0.61f, 0.5f };
+    const int SweepSettle = 20, SweepKeep = 60;  // timings dropped after a change (the target is rebuilt and three are in flight), then timings whose median is kept
+
+    /// Where a running sweep is, or null.
+    public string? SweepProgress => _sweepStep >= 0 ? $"sweeping {_sweepStep + 1}/{SweepScales.Length} (scale {_scale:0.00}, keep the effects on screen)" : null;
+
+    /// The last finished sweep, as text, or null.
+    public string? SweepReport { get; private set; }
+
+    /// Holds the render scale at each of SweepScales in turn, off the governor, until a median GPU time is read at each. Needs the batch to have content on screen, or no timings arrive.
+    public void StartSweep() { _sweepStep = 0; _sweepSeen = 0; _sweepMs.Clear(); SweepReport = null; _scale = SweepScales[0]; _slow = _fast = 0; }
+
+    void Sweep()
+    {
+        if (++_sweepSeen <= SweepSettle) return;
+        _sweepMs.Add(GpuMs);
+        if (_sweepMs.Count < SweepKeep) return;
+        _sweepMs.Sort(); _sweepMedians[_sweepStep] = _sweepMs[_sweepMs.Count / 2];
+        _sweepMs.Clear(); _sweepSeen = 0;
+        if (++_sweepStep < SweepScales.Length) { _scale = SweepScales[_sweepStep]; return; }
+        _sweepStep = -1; _scale = 1f; _slow = _fast = 0;  // the governor takes over again, from the top
+        SweepReport = Fit();
+    }
+
+    string Fit()  // ms = fixed + fill * scale^2, least squares over the medians
+    {
+        int n = SweepScales.Length; double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (int i = 0; i < n; i++) { double x = SweepScales[i] * SweepScales[i], y = _sweepMedians[i]; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+        double fill = (n * sxy - sx * sy) / (n * sxx - sx * sx), fixedMs = (sy - fill * sx) / n, miss = 0;
+        for (int i = 0; i < n; i++) miss = Math.Max(miss, Math.Abs(_sweepMedians[i] - (fixedMs + fill * SweepScales[i] * SweepScales[i])));
+        string pts = string.Join(", ", SweepScales.Select((sc, i) => $"{sc:0.00}: {_sweepMedians[i]:0.00}"));
+        string holds = fixedMs >= BudgetMs ? "; the fixed cost alone is over the budget, so no scale meets it"
+            : fill <= 1e-6 || Math.Sqrt((BudgetMs - fixedMs) / fill) >= 1.0 ? "; the budget is met at scale 1.0"
+            : $"; the budget is met at scale {Math.Sqrt((BudgetMs - fixedMs) / fill):0.00} and below";
+        return $"sweep, median GPU ms at render scale {pts}; fit {fixedMs:0.00} ms fixed + {fill:0.00} ms fill at scale 1.0 (worst miss {miss:0.00}){holds}";
     }
 
     // ---- shader source ----
@@ -312,12 +408,13 @@ internal sealed unsafe class GpuRenderer : IDisposable
 
     void Release()
     {
+        _sweepStep = -1;
         foreach (var t in _timers) { t.end?.Dispose(); t.start?.Dispose(); t.disjoint?.Dispose(); }
         Array.Clear(_timers);
-        Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out);
+        Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out); Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder);
         Drop(ref _alphaBlend); Drop(ref _opaque); Drop(ref _depthOn); Drop(ref _depthOff); Drop(ref _raster);
-        Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _materials); Drop(ref _liquids);
-        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve);
+        Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _frameOver); Drop(ref _materials); Drop(ref _liquids);
+        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve); Drop(ref _vsRibbon); Drop(ref _vsQuad); Drop(ref _vsStrip); Drop(ref _psLiquid); Drop(ref _stripsSrv); Drop(ref _strips);
         for (int i = 0; i < 5; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
         Drop(ref _deferred); Drop(ref _device); _immediate = null; _w = _h = 0;
     }

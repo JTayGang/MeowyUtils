@@ -104,7 +104,7 @@ public sealed class ParticleEye : IParticleMaterial
 
         // Eyes sit in the order they were drawn: later ones nearer, as the painter's order had it.
         int group = gpu.SharedGroup(ColorOverrideParams);
-        gpu.AddEye(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f), w, p.Rotation, (int)style, open, k, haze, forward, gaze, light3, toward, mirror, p.Seed, time, w / ctx.ScreenScale, ctx.ScreenScale, group);
+        gpu.AddEye(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f), w, p.Rotation, (int)style, open, k, haze, forward, gaze, light3, toward, mirror, p.Seed, time, w / ctx.ScreenScale, ctx.ScreenScale, group);
         gpu.PlaceOnce(dl);
     }
 

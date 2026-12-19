@@ -38,7 +38,7 @@ internal static class GoopDraw
             Alpha = alpha > 1f ? 1f : alpha,
             Feather = Max(0.8f, ctx.ScreenScale * 0.9f),
             Group = gpu.SharedGroup(ColorOverrideParams),
-            Z = gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.DropCount * 0.25f,   // drawn later is nearer, as the painter's order had it
+            Z = gpu.NextZ,   // drawn later is nearer, as the painter's order had it
         };
 
         if (p.Variant == Speck) { SpeckDraw(gpu, in p, in look); gpu.PlaceOnce(dl); return; }

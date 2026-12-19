@@ -218,9 +218,7 @@ public sealed class BleedingEffect : SceneEffect, IHasSwappableSlots
 /// Bleeding's palette: a near-black opening, torn flesh lips, and wet blood with a pale sheen.
 internal static class BleedColor
 {
-    public static readonly Vector3 Void = new(0.035f, 0.000f, 0.008f), WallDark = new(0.15f, 0.010f, 0.020f), WallLit = new(0.46f, 0.070f, 0.070f);
-    public static readonly Vector3 LipLit = new(0.82f, 0.33f, 0.31f), LipDark = new(0.42f, 0.070f, 0.080f);
-    public static readonly Vector3 Wet = new(0.42f, 0.012f, 0.020f), WetHot = new(0.72f, 0.040f, 0.050f), Sheen = new(1.00f, 0.74f, 0.70f);
+    // The wound's other colours (opening, walls, lips, blood, sheen) live with its shading, in Gpu3D.hlsl.
     public static readonly Vector3 Bruise = new(0.30f, 0.020f, 0.040f);
 }
 
@@ -230,14 +228,10 @@ public sealed class StrokeGash : IStrokeMaterial
     public string Name => "stroke.gash";
     public string[] NaturalLanguageWords { get; } = { "gash", "gashes", "wound", "wounds", "laceration", "lacerations", "slash", "slashes" };
 
-    // Columns across a cut: feather, lip, then the opening from one edge to the other (seven), lip, feather.
-    const int Cols = 11;
+    // The opening is HalfOpen of the stroke's width either side; a lip is LipFrac of that again (plus a pixel).
     const float HalfOpen = 0.30f, LipFrac = 0.55f;
-    static readonly float[] Across = { -1f, -0.66f, -0.33f, 0f, 0.33f, 0.66f, 1f };
 
     static readonly LightStrand Strand = new();
-    static readonly MeshBuilder Mb = new();
-    static readonly float[] HalfA = new float[LightStrand.MaxSamples], HalfB = new float[LightStrand.MaxSamples], Reach = new float[LightStrand.MaxSamples];
 
     /// Lens-shaped across the cut's length: sharp at both ends, fullest a little before the middle.
     static float Profile(float t)
@@ -272,9 +266,10 @@ public sealed class StrokeGash : IStrokeMaterial
 
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
     {
+        var gpu = ctx.Gpu;
         var path = s.Path;
         float alpha = s.Brightness * ctx.Alpha;
-        if (path.Count < 2 || alpha <= 0.004f || s.Reveal <= 0.001f) return;
+        if (gpu is not { Ready: true } || path.Count < 2 || alpha <= 0.004f || s.Reveal <= 0.001f) return;
         float total = path.Length;
         if (total < 3f) return;
 
@@ -282,100 +277,49 @@ public sealed class StrokeGash : IStrokeMaterial
         float visible = total * Saturate(s.Reveal);
         float open = Max(2f * px, s.WidthHint) * HalfOpen;
         float agit = Saturate(s.Agitation);
-        bool overridden = ColorOverrideActive;
         Vector2 light = -StudioLighting.ShadowDirection;
-        float lightStrength = StudioLighting.ShadowStrength;
         float phA = Hash01(s.Seed + 3) * Tau, phB = Hash01(s.Seed + 5) * Tau, phF = Hash01(s.Seed + 7) * Tau;
 
         var st = Strand;
         st.Resample(path, visible, Math.Clamp(9f * px, 6f, 14f));
         int n = st.Count;
         if (n < 2) return;
+        int group = gpu.SharedGroup(ColorOverrideParams);
 
-        for (int i = 0; i < n; i++)
+        // The bruise first, under everything: a soft tent across the cut's reach.
+        if (gpu.BeginRibbon(new GpuBatch.RibbonSpec { Style = GpuBatch.RibbonTrail, Z = gpu.NextZ, Group = group, NoBoost = true, Alpha = alpha * 0.32f, A = new(BleedColor.Bruise, 0f) }))
         {
-            float a = st.Arc[i];
-            float prof = Open(a, total, s.Reveal, px);
-            float h = open * prof;
-            HalfA[i] = h * Torn(a, phA);
-            HalfB[i] = h * Torn(a, phB);
-            Reach[i] = prof * (open * (1f + LipFrac) * 2.4f + 4f * px);
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 nm = st.Nrm[i];
+                float prof = Open(st.Arc[i], total, s.Reveal, px), reach = prof * (open * (1f + LipFrac) * 2.4f + 4f * px) * nm.Length();
+                gpu.AddRibbonRow(new GpuBatch.RibbonRow { P = st.Pts[i], D = nm.LengthSquared() > 1e-8f ? Vector2.Normalize(nm) : Vector2.UnitY, Wl = reach, Wr = reach, Alpha = 1f });
+            }
+            gpu.EndRibbon();
         }
 
-        Mb.Clear();
-        Mb.Reserve(n * (Cols + 3), (n - 1) * (6 * (Cols - 1) + 12));
-
-        // The bruise first, under everything.
-        Mb.Tent(st.Pts.AsSpan(0, n), st.Nrm.AsSpan(0, n), Reach.AsSpan(0, n), Tint(Pack(BleedColor.Bruise), alpha * 0.32f, overridden));
-
-        int first = Mb.Vertices;
-        float fe = 1.6f * px;
+        // The cut: its opening, lips and feather are one ribbon the GPU shades across (WoundInside, WoundLip in Gpu3D.hlsl).
+        if (!gpu.BeginRibbon(new GpuBatch.RibbonSpec { Style = GpuBatch.RibbonGash, Z = gpu.NextZ, Group = group, NoBoost = true, Alpha = alpha, A = new(StudioLighting.ShadowStrength, 1.6f * px, 0f, 0f) })) return;
         for (int i = 0; i < n; i++)
         {
-            Vector2 p = st.Pts[i], nm = st.Nrm[i];
+            Vector2 nm = st.Nrm[i];
             float nl = nm.Length();
             Vector2 unit = nl > 1e-4f ? nm / nl : new Vector2(0f, 1f);
-            float a = st.Arc[i];
-            float prof = Open(a, total, s.Reveal, px);
-            float fade = Smooth(prof * 4f);
-
-            float sD = unit.Y >= 0f ? 1f : -1f;                       // which side of the cut is downhill
-            float sL = Vector2.Dot(unit, light) >= 0f ? 1f : -1f;     // which side faces the light
-            float sheenGain = 0.55f + 0.45f * Sin(a * 0.021f - ctx.Time * 1.4f + phF);
-            float fill = 0.52f + 0.10f * Sin(a * 0.013f + phF) + 0.20f * agit;
-
-            float hA = HalfA[i], hB = HalfB[i];
-            float lipA = LipFrac * hA + 0.7f * px * (prof > 0.02f ? 1f : 0f), lipB = LipFrac * hB + 0.7f * px * (prof > 0.02f ? 1f : 0f);
-
-            // lips and feathers
-            Vertex(p - unit * (hA + lipA + fe), Lip(-1f, sD, sL, fill, lightStrength), 0f, alpha, overridden);
-            Vertex(p - unit * (hA + lipA), Lip(-1f, sD, sL, fill, lightStrength), 0.85f * fade, alpha, overridden);
-
-            for (int c = 0; c < Across.Length; c++)
+            float a = st.Arc[i], prof = Open(a, total, s.Reveal, px), h = open * prof;
+            gpu.AddRibbonRow(new GpuBatch.RibbonRow
             {
-                float u = Across[c];
-                float half = u < 0f ? hA : hB;
-                Vertex(p + unit * (u * half), Inside(u, sD, sL, fill, agit, sheenGain, lightStrength), fade, alpha, overridden);
-            }
-
-            Vertex(p + unit * (hB + lipB), Lip(1f, sD, sL, fill, lightStrength), 0.85f * fade, alpha, overridden);
-            Vertex(p + unit * (hB + lipB + fe), Lip(1f, sD, sL, fill, lightStrength), 0f, alpha, overridden);
+                P = st.Pts[i], D = unit, Wl = h * Torn(a, phA), Wr = h * Torn(a, phB),
+                Skirt = prof > 0.02f ? 0.7f * px : 0f,                                  // a lip is a share of the opening plus this
+                Alpha = Smooth(prof * 4f),
+                Slope = unit.Y >= 0f ? 1f : -1f,                                        // which side of the cut is downhill
+                Gate = Vector2.Dot(unit, light) >= 0f ? 1f : -1f,                       // which side faces the light
+                Born = 0.55f + 0.45f * Sin(a * 0.021f - ctx.Time * 1.4f + phF),         // the sheen's travel along the blood
+                Gain = 0.52f + 0.10f * Sin(a * 0.013f + phF) + 0.20f * agit,            // how much of the opening has blood pooled in it
+                Dark = agit,
+            });
         }
-        Mb.StitchGrid(first, n, Cols);
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-    }
-
-    static void Vertex(Vector2 pos, Vector3 rgb, float a, float alpha, bool overridden)
-    {
-        float k = a * alpha;
-        Mb.VertexReserved(pos, VertexColor(rgb, k, AlphaBits(k), overridden));
-    }
-
-    /// A point in the opening at u (-1..1 across): dark and deep centrally, lit on the wall facing the light, blood pooled below.
-    static Vector3 Inside(float u, float sD, float sL, float fill, float agit, float sheenGain, float lightStrength)
-    {
-        float m = Abs(u);
-        Vector3 c = Vector3.Lerp(BleedColor.Void, BleedColor.WallDark, Pow(m, 1.6f));
-        if (u * sL < 0f) c += BleedColor.WallLit * (0.55f * m * m * lightStrength);
-        c = Vector3.Lerp(c, BleedColor.WallDark * 0.6f, 0.6f * Smooth(0.75f, 1f, m));
-
-        float v = u * sD;  // -1 uphill edge, +1 downhill edge
-        float blood = Smooth((v - (1f - 2f * fill)) / 0.8f);
-        Vector3 wet = Vector3.Lerp(BleedColor.Wet, BleedColor.WetHot, 0.30f + 0.45f * agit + 0.25f * sheenGain);
-        c = Vector3.Lerp(c, wet, 0.92f * blood);
-
-        float band = (v - 0.5f) / 0.22f;
-        c += BleedColor.Sheen * (0.30f * Exp(-band * band) * sheenGain * blood);
-        return c;
-    }
-
-    /// A lip on one side (-1 or 1): paler on the side the light finds, stained by blood spilling over the lower one.
-    static Vector3 Lip(float side, float sD, float sL, float fill, float lightStrength)
-    {
-        Vector3 neutral = (BleedColor.LipLit + BleedColor.LipDark) * 0.5f;
-        Vector3 directional = side * sL > 0f ? BleedColor.LipLit : BleedColor.LipDark;
-        Vector3 c = Vector3.Lerp(neutral, directional, lightStrength);
-        return side * sD > 0f ? Vector3.Lerp(c, BleedColor.Wet, 0.45f * fill) : c;
+        gpu.EndRibbon();
+        gpu.PlaceOnce(dl);
     }
 
     // what it sheds, and what happens when it is hit

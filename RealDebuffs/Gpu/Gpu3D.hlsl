@@ -1,4 +1,5 @@
-// The one GPU pass: swept tubes, tube-attached cups, solids (drops, chain links), one surface model. Batch layout: GpuBatch.cs. Entry points: VSTube VSCup VSSolid PSMain VSFull PSResolve.
+// The one GPU pass: swept tubes, tube-attached cups, solids (drops, chain links), one surface model. Batch layout: GpuBatch.cs. Entry points: VSTube VSCup VSSolid PSMain VSFull PSResolve;
+// and the liquid layer (strips, at the end): VSRibbon VSQuad VSStrip PSLiquid.
 // Space: pixels, x right, y down, z toward the viewer, orthographic.
 
 #define PI  3.14159265
@@ -7,7 +8,7 @@
 cbuffer Frame : register(b0)
 {
     float4 Screen;                    // W, H, 1/W, 1/H
-    float4 Env;                       // time, depth range (px), rain, shadow strength
+    float4 Env;                       // time, depth range (px), liquid layer (0 under the streams, 1 over them), shadow strength
     float4 Key, Fill, Rim;            // xyz: direction toward the light, view space
     float4 KeyCol, FillCol, RimCol;   // rgb
     float4 Shadow;                    // xy: direction the shadow falls, z: px of offset per px of height, w: 1 in the shadow pass
@@ -22,6 +23,7 @@ Texture2D<float4> Tubes  : register(t1);
 Texture2D<float4> Cups   : register(t2);
 Texture2D<float4> Solids : register(t3);
 Texture2D<float4> Film   : register(t4);
+Texture2D<float4> Strips : register(t6);  // the liquid layer: pool tables, quads, ribbons (GpuBatch strips)
 
 float4 Fetch(Texture2D<float4> t, uint i) { return t.Load(int3(i & 1023u, i >> 10, 0)); }
 
@@ -1460,4 +1462,351 @@ float4 PSResolve(float4 p : SV_Position) : SV_Target
     [unroll] for (int s = 0; s < 4; s++) sum += Scene.Load(int2(p.xy), s);
     sum *= 0.25;
     return sum.a > 1e-4 ? float4(sum.rgb / sum.a, sum.a) : 0;
+}
+
+// ---- the liquid layer: ribbons (streams, trails, films, snow banks, filaments), quads (sprites, the air under a stream, splash sheets) and the pool's column strips ----
+// Drawn painter's order with no depth, into the picture a region owns; Env.z picks the layer (0: under the streams, 1: over them).
+
+static const uint StripField = 0u, StripSurf = 1024u, StripLux = 2048u, StripQuads = 4096u, StripHeads = 9216u, StripRowAt = 10240u;  // GpuBatch.Strip*
+
+float4 StripAt(uint i) { return Fetch(Strips, i); }
+float SNoise(float x, float y) { return VNoise(float2(x, y)) * 2.0 - 1.0; }  // Noise.Value's -1..1: its lattice is not the CPU's, its statistics are
+float Soft(float x, float edge) { float x2 = x * x; return lerp(1.0, edge, x2 * x2); }  // CoatDraw.Soft: 1 across the middle, `edge` at the sides
+float4 RecolourOf(float g) { return g >= 0.0 ? Fetch(Tubes, (uint)(g + 0.5) * 8u + 4u) : float4(0, 0, 0, 0); }  // a group's colour override
+
+float4 Finish(float4 acc, float group, bool boost)  // premultiplied in; the hue override (with the dye's saturation boost, or without), premultiplied out
+{
+    float a = saturate(acc.a);
+    clip(a - 0.004);
+    return float4(Recolour(acc.rgb / a, RecolourOf(group), boost) * a, a);
+}
+
+// ribbon: a row pair is four quads, [skirt | left half | right half | skirt]; row layout in GpuBatch.AddRibbonRow
+V2P VSRibbon(uint vid : SV_VertexID)
+{
+    V2P o = (V2P)0; o.pos = Cull();
+    if (Shadow.w > 0.5) return o;
+    uint cell = vid / 6u, row = cell >> 2, qd = cell & 3u;
+    uint rb = StripRowAt + row * 6u;
+    float4 a2 = StripAt(rb + 2u), a3 = StripAt(rb + 3u);
+    uint id = (uint)(a2.w + 0.5), hb = StripHeads + id * 12u;
+    float4 h0 = StripAt(hb), h9 = StripAt(hb + 9u);
+    uint row0 = (uint)(h9.x + 0.5), rows = (uint)(h9.y + 0.5);
+    bool last = row + 1u >= row0 + rows;
+    if (a3.y < 0.5 || (last && h9.z < 0.5)) return o;  // a gap here, or the open end
+    uint2 g = Corner(vid % 6u, 0u, qd);                 // g.x: this row or the next, g.y: the column 0..4
+    uint rr = g.x == 0u ? row : (last ? row0 : row + 1u), rv = StripRowAt + rr * 6u;
+    float4 b0 = StripAt(rv), b1 = StripAt(rv + 1u), b2 = StripAt(rv + 2u), b3 = StripAt(rv + 3u), b4 = StripAt(rv + 4u), b5 = StripAt(rv + 5u);
+    float skL = b1.z, skR = b1.z, split = b2.y;
+    if (abs(h0.x - 6.0) < 0.5)  // a wound: the lip (a share of the opening, plus a pixel) then a feather; split is where the lip ends in the skirt
+    {
+        float fe = StripAt(hb + 5u).y, lipL = 0.55 * b1.x + b1.z, lipR = 0.55 * b1.y + b1.z;
+        skL = lipL + fe; skR = lipR + fe;
+        split = g.y < 2u ? lipL / max(skL, 1e-4) : lipR / max(skR, 1e-4);
+    }
+    float off = 0.0, xs = 0.0, skirt = 0.0;
+    if (g.y == 0u)      { xs = -1.0; off = -(b1.x + skL); skirt = 1.0; }
+    else if (g.y == 1u) { xs = -1.0; off = -b1.x; }
+    else if (g.y == 3u) { xs = 1.0; off = b1.y; }
+    else if (g.y == 4u) { xs = 1.0; off = b1.y + skR; skirt = 1.0; }
+    o.pos = ToClip(float3(b0.xy + b0.zw * off, h0.z));
+    o.n = float3(b0.zw, b1.w);            // direction across, slope along
+    o.a = float4(10, 0, 0, 0);
+    o.b = float4(id, 0, 0, 0);
+    o.c = float4(b2.z, b3.x, b2.x, split);  // born, froth, opacity, skirt opacity (a wound: where its lip ends)
+    o.d = float4(xs, skirt, off, b3.z);   // across (-1..1), skirt (0..1), px across, dark
+    o.e = b4; o.ax = b5.xyz;              // a stream's highlight lines, or a glow's two colours
+    o.ar = float3(b3.w, 0, 0);            // a stream's glitter gate
+    return o;
+}
+
+// the wound's palette (Bleeding's BleedColor)
+static const float3 BVoid = float3(0.035, 0.000, 0.008), BWallDark = float3(0.15, 0.010, 0.020), BWallLit = float3(0.46, 0.070, 0.070), BLipLit = float3(0.82, 0.33, 0.31), BLipDark = float3(0.42, 0.070, 0.080);
+static const float3 BWet = float3(0.42, 0.012, 0.020), BWetHot = float3(0.72, 0.040, 0.050), BSheen = float3(1.00, 0.74, 0.70);
+
+float3 WoundInside(float u, float sD, float sL, float fill, float agit, float sheen, float lightStrength)  // a point in the opening at u (-1..1): dark and deep centrally, lit on the wall facing the light, blood pooled below
+{
+    float m = abs(u);
+    float3 c = lerp(BVoid, BWallDark, pow(m, 1.6));
+    if (u * sL < 0.0) c += BWallLit * (0.55 * m * m * lightStrength);
+    c = lerp(c, BWallDark * 0.6, 0.6 * smoothstep(0.75, 1.0, m));
+    float v = u * sD, blood = Smooth((v - (1.0 - 2.0 * fill)) / 0.8);
+    c = lerp(c, lerp(BWet, BWetHot, 0.30 + 0.45 * agit + 0.25 * sheen), 0.92 * blood);
+    float band = (v - 0.5) / 0.22;
+    return c + BSheen * (0.30 * exp(-band * band) * sheen * blood);
+}
+
+float3 WoundLip(float side, float sD, float sL, float fill, float lightStrength)  // a lip: paler on the side the light finds, stained by blood spilling over the lower one
+{
+    float3 c = lerp((BLipLit + BLipDark) * 0.5, side * sL > 0.0 ? BLipLit : BLipDark, lightStrength);
+    return side * sD > 0.0 ? lerp(c, BWet, 0.45 * fill) : c;
+}
+
+float4 RibbonPixel(V2P i)
+{
+    uint hb = StripHeads + (uint)(i.b.x + 0.5) * 12u;
+    float4 h0 = StripAt(hb), h1 = StripAt(hb + 1u), h2 = StripAt(hb + 2u), h3 = StripAt(hb + 3u), h4 = StripAt(hb + 4u), h5 = StripAt(hb + 5u), h9 = StripAt(hb + 9u), h10 = StripAt(hb + 10u);
+    int style = (int)(h0.x + 0.5);
+    float x = i.d.x, skirt = i.d.y, alpha = h0.y, rowA = i.c.z;
+    float2 perp = normalize(i.n.xy);
+    float cs = sqrt(max(0.0, 1.0 - x * x));
+    float4 acc;
+
+    if (style == 0)   // a stream: the liquid lit as a half-cylinder, white water over it, a soft dark halo, then the key and fill highlight lines
+    {
+        float4 h6 = StripAt(hb + 6u), h7 = StripAt(hb + 7u), h8 = StripAt(hb + 8u);
+        float born = i.c.x, gain = i.c.y, seed = h4.y;
+        float2 dir = float2(perp.y, -perp.x);
+        float3 n = normalize(float3(perp * x - dir * i.n.z, cs) + float3(0, 0, 1e-5));
+        float4 lit = LiquidShade(n, h1, h2, h3, h3.w, h4.x);
+        float3 col = lit.rgb; float a = lit.a;
+        if (gain > 0.01)  // white water: streaks that stretch along the flow, at three scales
+        {
+            float w = 0.5 + 0.30 * SNoise(x * 2.1 + seed * 0.37, born * 4.0) + 0.22 * SNoise(x * 4.7 - seed * 0.21, born * 11.0) + 0.16 * SNoise(x * 9.3 + seed, born * 27.0);
+            float ae = smoothstep(0.38, 0.85, w) * gain;
+            col = lerp(col, h5.rgb, ae * 0.85);
+            a += (1.0 - a) * ae * 0.70;
+            a *= 1.0 - 0.45 * smoothstep(0.82, 0.97, 0.5 + 0.5 * SNoise(x * 3.3 + seed * 0.6, born * 19.0)) * gain;  // gaps in the froth
+        }
+        if (h5.w > 0.5)
+        {
+            float sp = smoothstep(0.80, 0.97, 0.5 + 0.5 * SNoise(x * 6.5 + seed * 0.3, born * 33.0 + 3.0)) * i.ar.x * h3.x;
+            if (sp > 0.01) { col = lerp(col, h6.rgb, sp * 0.85); a = max(a, 0.55 * sp); }
+        }
+        a *= rowA;
+        col = lerp(col, h7.rgb, skirt); a = lerp(a, i.c.w, skirt);  // the skirt: from the edge's colour to the dark line where the water bends the scene behind it
+        acc = float4(col * a * alpha, a * alpha);
+        float tk = 1.0 - abs(i.d.z - i.e.x) / max(i.e.y, 1e-3), tf = 1.0 - abs(i.d.z - i.e.w) / max(i.ax.x, 1e-3);
+        if (tk > 0.0) Over(acc, h8.rgb, i.e.z * tk * alpha);
+        if (tf > 0.0) Over(acc, ToDisplay(float3(0.78, 0.92, 1.0) * 1.2), i.ax.y * tf * alpha);
+    }
+    else if (style == 6)   // a wound: the opening's colour at x, and beyond its edge the lip (from the opening's colour to the lip's) then a feather
+    {
+        float sD = i.n.z, sL = i.ar.x, fill = i.c.y, agit = i.d.w, sheen = i.c.x, fade = rowA, ls = h5.x;
+        float3 col; float a;
+        if (skirt <= 0.0) { col = WoundInside(x, sD, sL, fill, agit, sheen, ls); a = fade; }
+        else
+        {
+            float side = x < 0.0 ? -1.0 : 1.0, split = i.c.w;
+            float3 lip = WoundLip(side, sD, sL, fill, ls);
+            if (skirt < split) { float t = skirt / max(split, 1e-4); col = lerp(WoundInside(side, sD, sL, fill, agit, sheen, ls), lip, t); a = lerp(fade, 0.85 * fade, t); }
+            else { col = lip; a = 0.85 * fade * (1.0 - (skirt - split) / max(1.0 - split, 1e-4)); }
+        }
+        a *= alpha;
+        acc = float4(col * a, a);
+    }
+    else if (style == 7)   // a fibre (a frost crystal): the row's own colour, flat across the body and falling to nothing across the skirt
+    {
+        float a = rowA * alpha * (skirt > 0.0 ? 1.0 - skirt : 1.0);
+        acc = float4(i.e.xyz * a, a);
+    }
+    else
+    {
+        float3 n = normalize(float3(perp * x, cs) + float3(0, 0, 1e-5));  // the band's section is a half-cylinder too
+        float3 col; float a = rowA * alpha;
+        if (style == 1) { float4 lit = LiquidShade(n, h1, h2, h3, h3.w, h4.x); col = lit.rgb * i.d.w; a *= lit.a * Soft(x, h4.z) * (x < 0.0 ? h4.w : 1.0); }
+        else if (style == 2) { col = Shade(n, LoadSurf((uint)(h9.w + 0.5)), 1.0, 0.0, 1.0, 0.0, 0.0); a *= Soft(x, h4.z); }
+        else if (style == 3) { col = h5.rgb; a *= Soft(x, h4.z); }
+        else if (style == 4) { col = h5.rgb; a *= 1.0 - abs(x); }
+        else { col = lerp(i.e.xyz, i.ax, x * x); a *= Soft(x, h4.z); }
+        acc = float4(col * a, a);
+    }
+    return Finish(acc, h0.w, h10.x < 0.5);   // a glow or a wound takes the hue but not the saturation boost, as its CPU colours did
+}
+
+// quads: one impostor each; record layout in GpuBatch.AddQuad
+V2P VSQuad(uint vid : SV_VertexID)
+{
+    V2P o = (V2P)0; o.pos = Cull();
+    if (Shadow.w > 0.5) return o;
+    uint q = vid / 6u, qb = StripQuads + q * 8u;
+    float4 q0 = StripAt(qb), q1 = StripAt(qb + 1u);
+    if (((uint)(q1.x + 0.5) >> 3) != (uint)(Env.z + 0.5)) return o;  // the other layer's
+    uint2 g = Corner(vid % 6u, 0u, 0u);
+    float2 p = float2(g.y == 0u ? q0.x : q0.z, g.x == 0u ? q0.y : q0.w);
+    o.pos = ToClip(float3(p, 0.0));
+    o.a = float4(11, 0, 0, 0);
+    o.b = float4(q, 0, 0, 0);
+    o.d = float4(p, 0, 0);
+    return o;
+}
+
+float PoolY(float x)  // the surface at x, from the table
+{
+    float4 f0 = StripAt(0u);
+    float u = clamp(x / f0.y, 0.0, f0.x - 1.001); uint k = (uint)u;
+    return lerp(StripAt(StripSurf + k).x, StripAt(StripSurf + k + 1u).x, u - (float)k);
+}
+
+float4 QuadPixel(V2P i)
+{
+    uint qb = StripQuads + (uint)(i.b.x + 0.5) * 8u;
+    float4 q1 = StripAt(qb + 1u), q2 = StripAt(qb + 2u), q3 = StripAt(qb + 3u), q4 = StripAt(qb + 4u);
+    uint kind = (uint)(q1.x + 0.5) & 7u;
+    float2 p = i.d.xy;
+    float3 col = 0; float a = 0;
+
+    if (kind == 0u)   // a radial gradient: colour at the middle, then at three radii
+    {
+        float4 q5 = StripAt(qb + 5u), q6 = StripAt(qb + 6u), q7 = StripAt(qb + 7u);
+        float d = length(p - q2.xy), r0 = max(q2.z, 1e-3), r1 = max(q2.w, r0 + 1e-3), r2 = max(q3.x, r1 + 1e-3);
+        if (d >= r2) discard;
+        float4 c = d < r0 ? lerp(q4, q5, d / r0) : d < r1 ? lerp(q5, q6, (d - r0) / (r1 - r0)) : lerp(q6, q7, (d - r1) / (r2 - r1));
+        col = c.rgb; a = c.a;
+    }
+    else if (kind == 1u)   // the air a landing stream drags under: a streaky column that widens, slows and thins with depth
+    {
+        float reach = q2.w, z = p.y - q2.y;
+        if (z <= 0.0 || z >= reach) discard;
+        float u = pow(z / reach, 1.0 / 1.2);
+        float w = q2.z * (0.8 + 0.9 * u), cx = q2.x + q3.x * reach * 0.5 * (1.0 - exp(-u * 2.5)), qq = (p.x - cx) / w;
+        if (abs(qq) >= 1.0) discard;
+        float fade = exp(-1.9 * u) * (1.0 - u) * Smooth(z / (3.0 * q3.w));
+        float streak = 0.55 + 0.45 * SNoise(qq * 2.6 + q3.z * 0.37, z / (16.0 * q3.w) - q4.w * 1.5);  // bubbles stream down the column
+        col = q4.rgb; a = q3.y * fade * pow(1.0 - qq * qq, 1.3) * streak;
+    }
+    else   // a splash sheet either side of a landing stream: tallest against it, lower and raggeder further out
+    {
+        float x0 = q2.x, halfW = q2.y, reach = q2.z, height = q2.w, seed = q3.x, px = q3.z;
+        float dxp = p.x - x0, side = dxp < 0.0 ? -1.0 : 1.0, ad = abs(dxp) - halfW;
+        if (ad < 0.0 || ad > reach) discard;
+        float cf = min(ad / reach * 6.0, 5.999); float c0 = floor(cf), fr = cf - c0;
+        float yb = 0, h = 0;
+        [unroll] for (int k = 0; k < 2; k++)
+        {
+            float c = c0 + (float)k, u = c / 6.0;
+            float yk = PoolY(x0 + side * (halfW + reach * u));
+            float hk = height * pow(1.0 - u, 0.9) * (0.75 + 0.25 * SNoise(seed * 0.1 + c * 1.7 + side * 5.0, q4.w * 5.0));
+            float wk = k == 0 ? 1.0 - fr : fr;
+            yb += yk * wk; h += hk * wk;
+        }
+        float yA = yb - h - 1.6 * px, yB = yb - h, yC = yb - 0.55 * h, yD = yb + px;
+        if (p.y < yA || p.y > yD) discard;
+        a = p.y < yB ? lerp(0.0, 0.70, (p.y - yA) / max(yB - yA, 1e-3)) : p.y < yC ? lerp(0.70, 0.30, (p.y - yB) / max(yC - yB, 1e-3)) : lerp(0.30, 0.10, (p.y - yC) / max(yD - yC, 1e-3));
+        a *= q3.y; col = q4.rgb;
+    }
+    return Finish(float4(col * a, a), q1.y, true);
+}
+
+// pool: one quad per pair of columns. Layer 0 is what lies under the streams (body, light shafts), layer 1 what lies over them (the waterline, foam).
+V2P VSStrip(uint vid : SV_VertexID)
+{
+    V2P o = (V2P)0; o.pos = Cull();
+    if (Shadow.w > 0.5) return o;
+    float4 f0 = StripAt(0u), f1 = StripAt(1u);
+    uint n = (uint)(f0.x + 0.5), col = vid / 6u;
+    if (col + 1u >= n) return o;
+    float dx = f0.y, H = f0.z, px = f0.w, time = f1.x;
+    bool over = Env.z > 0.5;
+    if (over && StripAt(StripField + 11u).x < 0.5) return o;  // no waterline yet: the pool is empty
+    uint2 g = Corner(vid % 6u, 0u, 0u);
+    float4 s0 = StripAt(StripSurf + col), s1 = StripAt(StripSurf + col + 1u), sj = g.y == 0u ? s0 : s1;
+    float top = over ? min(s0.x, s1.x) - 14.0 * px : min(s0.x, s1.x), bot = over ? max(s0.x, s1.x) + 22.0 * px : H;
+    float x = (float)(col + g.y) * dx, y = g.x == 0u ? top : bot;
+    o.pos = ToClip(float3(x, y, 0.0));
+    o.a = float4(over ? 13 : 12, 0, 0, 0);
+    o.d = float4(x, y, 0, 0);
+    o.c = float4(0, 0, 0, sj.x);   // the surface's y here
+    if (over)   // the waterline's look at this column: line colour and opacity, the band under it, and the foam's thickness and opacity
+    {
+        float4 f7 = StripAt(StripField + 7u), f8 = StripAt(StripField + 8u), f9 = StripAt(StripField + 9u), f10 = StripAt(StripField + 10u);
+        float s = sj.y + 0.14 * SNoise(x * 0.55 / px, time * 2.6);  // ripples too fine for the mesh still sparkle
+        float glint = exp(-sq((s + 0.30) / 0.20)) + 0.10;
+        float lit = clamp(1.0 - f9.w * s - 0.5, 0.0, 1.2);  // a face turned to the light is brighter
+        float broken = 0.55 + 0.45 * smoothstep(-0.2, 0.7, SNoise(x * 0.03 / px, time * 0.35));
+        float fade = Smooth((H - sj.x) / (30.0 * px)), sheen = f7.w;
+        o.b = float4(lerp(f7.rgb, f8.rgb, min(1.0, glint * sheen)), clamp(0.26 + 0.50 * glint * sheen + 0.18 * lit, 0.0, 0.95));
+        float th = 0.0, aF = 0.0;
+        if (f10.w > 0.5 && sj.z >= 0.02)
+        {
+            float cell = 0.5 + 0.35 * SNoise(x * 0.035 / px, time * 0.6) + 0.15 * SNoise(x * 0.09 / px, time * 1.3);
+            float body = smoothstep(0.04, 0.95, min(sj.z, 1.4) * (0.45 + 0.8 * cell));
+            th = (1.4 + 9.0 * body) * px; aF = body * 0.78;
+        }
+        o.c = float4((0.10 + 0.22 * sheen * lit) * f8.w * broken * fade, th, aF, sj.x);
+    }
+    return o;
+}
+
+float LuxAt(uint plane, float c, float cols)  // the traced light at a (fractional) column of a plane, 1 = the plain key light
+{
+    float u = clamp(c, 0.0, cols - 1.001); uint k = (uint)u; float fr = u - (float)k;
+    uint b = StripLux + (plane >> 2) * 1024u + k, lane = plane & 3u;
+    return lerp(StripAt(b)[lane], StripAt(b + 1u)[lane], fr);
+}
+
+float4 PoolBody(V2P i)   // layer 0: the water, tinted toward the deep colour as the light is absorbed, with the light shafts the waves focus
+{
+    float4 f0 = StripAt(0u), f1 = StripAt(1u), f2 = StripAt(2u), f3 = StripAt(3u), f4 = StripAt(4u), f5 = StripAt(5u), f6 = StripAt(6u);
+    float x = i.d.x, y = i.d.y, y0 = i.c.w, H = f0.z, px = f0.w, reach = f4.x;
+    if (y < y0) discard;
+    float z = 1.0 - exp(-(y - y0) / reach), fade = Smooth((H - y0) / (7.0 * px));
+    float4 acc;
+    { float a = lerp(f2.w, f3.w, z) * fade; acc = float4(lerp(f2.rgb, f3.rgb, z) * a, a); }
+
+    if (f4.y > 0.0)   // shafts: the key light traced through the real surface to eight depth slices; each slice is drawn on the line from the surface (t 0) to the floor (t 1)
+    {
+        float level = f1.y, dx = f0.y, tilt = f4.z, ext = f4.w, cols = f5.w;
+        float t = saturate((y - y0) / max(H - y0, 1e-3)), pf = 7.0 * pow(t, 1.0 / 1.35);
+        uint pj = min((uint)pf, 6u); float fr = pf - (float)pj;
+        float3 rgb = 0; float a = 0;
+        [unroll] for (int k = 0; k < 2; k++)
+        {
+            uint pl = pj + (uint)k;
+            float d = level * pow((float)pl / 7.0, 1.35);
+            float lux = LuxAt(pl, (x - d * tilt) / dx + ext, cols);
+            float strength = f4.y * exp(-d / (0.9 * reach)) * Smooth(d / (4.0 * px));
+            float over = min(max(lux - 1.0, 0.0), 2.5);
+            float lift = min(0.32, strength * 0.42 * over / (1.0 + 0.3 * over)), dim = strength * 0.30 * min(max(1.0 - lux, 0.0), 1.0);
+            float3 c = lift >= dim ? f5.rgb : f6.rgb; float ca = lift >= dim ? lift : dim;
+            float w = k == 0 ? 1.0 - fr : fr;
+            rgb += c * w; a += ca * w;
+        }
+        Over(acc, rgb, a);
+    }
+    return Finish(acc, f6.w, true);
+}
+
+float4 PoolSurface(V2P i)   // layer 1: the waterline (the meniscus, and the silvery band under it) and the foam on it
+{
+    float4 f0 = StripAt(0u), f9 = StripAt(9u), f10 = StripAt(10u), f6 = StripAt(6u);
+    float y = i.d.y, y0 = i.c.w, px = f0.w, dy = (y - y0) / px;
+    float3 lc = i.b.rgb, under = f9.rgb, mid = lerp(lc, under, 0.5);
+    float aLine = i.b.w, aBand = i.c.x;
+    float4 acc = 0;
+    if (dy > -3.2 && dy < 14.0)
+    {
+        float3 c; float a;
+        if (dy < -0.5)     { c = lc; a = aLine * (dy + 3.2) / 2.7; }
+        else if (dy < 1.0) { float t = (dy + 0.5) / 1.5; c = lerp(lc, mid, t); a = lerp(aLine, aLine * 0.75, t); }
+        else if (dy < 2.6) { float t = (dy - 1.0) / 1.6; c = lerp(mid, under, t); a = lerp(aLine * 0.75, aBand, t); }
+        else if (dy < 6.5) { float t = (dy - 2.6) / 3.9; c = under; a = lerp(aBand, aBand * 0.45, t); }
+        else               { float t = (dy - 6.5) / 7.5; c = under; a = lerp(aBand * 0.45, 0.0, t); }
+        a *= StripAt(1u).w;
+        acc = float4(c * a, a);
+    }
+    float th = i.c.y, aF = i.c.z;
+    if (th > 0.0)   // foam: ragged patches that sit on the surface and thin out below it
+    {
+        float u = (y - y0) / th;
+        if (u > -1.0 && u < 2.0)
+        {
+            float a, k = 1.0;
+            if (u < -0.55)     a = 0.85 * aF * (u + 1.0) / 0.45;
+            else if (u < 0.15) a = lerp(0.85 * aF, aF, (u + 0.55) / 0.70);
+            else if (u < 1.10) { float t = (u - 0.15) / 0.95; a = lerp(aF, 0.25 * aF, t); k = lerp(1.0, 0.85, t); }
+            else               { a = lerp(0.25 * aF, 0.0, (u - 1.10) / 0.90); k = 0.85; }
+            Over(acc, f10.rgb * k, a * StripAt(1u).w);
+        }
+    }
+    return Finish(acc, f6.w, true);
+}
+
+float4 PSLiquid(V2P i) : SV_Target
+{
+    uint k = (uint)(i.a.x + 0.5);
+    if (k == 10u) return RibbonPixel(i);
+    if (k == 11u) return QuadPixel(i);
+    if (k == 12u) return PoolBody(i);   // real branches: ?: runs both sides, and each side may discard
+    return PoolSurface(i);
 }

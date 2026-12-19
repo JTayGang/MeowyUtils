@@ -107,6 +107,10 @@ public sealed class Plugin : IDalamudPlugin
             case "gpu":
                 _log.Information($"RealDebuffs GPU: {_effects.GpuStatus}");
                 break;
+            case "gpu sweep":  // holds each render scale in turn (about 6 s with something on screen); '/realdebuffs gpu' then reports the fit
+                _effects.StartGpuSweep();
+                _log.Information("RealDebuffs GPU: sweep started. Keep the effects on screen, then run '/realdebuffs gpu' after about 10 seconds.");
+                break;
             case "probe":  // first call starts recording frame costs, the second stops and logs them
                 if (FrameProbe.Armed)
                 {

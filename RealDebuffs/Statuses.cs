@@ -40,25 +40,39 @@ public sealed class StatusCatalog
             }
         }
 
+        var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // the roster names that some Status row carries
         foreach (var row in dataManager.GetExcelSheet<Lumina.Excel.Sheets.Status>(ClientLanguage.English))
         {
             var name = row.Name.ToString();
             if (string.IsNullOrEmpty(name)) continue;
             if (nameMap.TryGetValue(name, out var kind))
             {
+                matched.Add(name);
                 float strength = strengths.TryGetValue(name, out var s) ? s : 1f;
                 _idToInfo[row.RowId] = (kind, strength, row.MaxStacks);
             }
         }
 
-        int found = _idToInfo.Values.Select(v => v.Kind).Distinct().Count();
+        var foundKinds = _idToInfo.Values.Select(v => v.Kind).ToHashSet();
+        int found = foundKinds.Count;
         int expected = nameMap.Values.Distinct().Count();
         log.Debug($"RealDebuffs: resolved {_idToInfo.Count} row(s) covering {found}/{expected} kinds.");
+
+        // Names that matched no row, by kind: a kind with none never triggers; one with some only lost an alias.
+        var neverTriggers = new List<string>(); var lostAlias = new List<string>();
+        foreach (var group in nameMap.Where(p => !matched.Contains(p.Key)).GroupBy(p => p.Value))
+        {
+            string text = $"{group.Key} ({string.Join(", ", group.Select(p => $"\"{p.Key}\""))})";
+            (foundKinds.Contains(group.Key) ? lostAlias : neverTriggers).Add(text);
+        }
+        if (lostAlias.Count > 0)
+            log.Debug($"RealDebuffs: names with no Status row, though their kind still resolves: {string.Join("; ", lostAlias)}.");
 
         if (found < expected)
             log.Warning("RealDebuffs: not every name in the effect roster's TriggerStatuses was found " +
                          "in the Status sheet, so some effects may never trigger. A status's English " +
-                         "name may have changed in a recent patch.");
+                         "name may have changed in a recent patch. Never triggers: " +
+                         string.Join("; ", neverTriggers) + ".");
     }
 
     public bool TryGetEffect(uint statusId, out DebuffKind kind, out float strength) => TryGetEffect(statusId, out kind, out strength, out _);

@@ -653,34 +653,30 @@ internal sealed class Dendrite
         Palette Core, uint Shadow, Vector2 ShadowOffset, float ShadowAlpha,
         uint Body, float BodyAlpha, float WidthScale, float Alpha, float Time);
 
-    /// Static scratch (single-threaded UI draw), so a Dendrite allocates nothing per frame.
-    static readonly MeshBuilder Mesh = new();
-
-    // Crystal colours per frame by [generation][shimmer step]: 4 x 17 lookups instead of one per chain.
     /// Deepest generation that gets a shadow underlay (0 = stems, 1 = branches); 0 saves about a fifth of the geometry.
     const int ShadowMaxGen = 1;
 
     const int ShimmerSteps = 16;
-    static readonly uint[] CoreLut = new uint[4 * (ShimmerSteps + 1)];
+    static readonly Vector3[] CoreRgb = new Vector3[4 * (ShimmerSteps + 1)];
 
-    /// Draws everything grown by age seconds, batched into a few meshes.
-    public void Draw(ImDrawListPtr dl, Vector2 uv, float age, in DrawStyle st)
+    /// Packs everything grown by age seconds as three GPU ribbons (shadow, body, crystal) of fibres in the batch's under picture, in the layer order the mesh had; a null or not-ready batch draws nothing.
+    public void Draw(ImDrawListPtr dl, GpuBatch? gpu, float age, in DrawStyle st)
     {
-        if (st.Alpha <= 0.002f) return;
+        if (st.Alpha <= 0.002f || gpu is not { Ready: true }) return;
 
-        MeshBuilder mesh = Mesh;
-        mesh.Clear();
+        var b = gpu.Under;
+        var spec = new GpuBatch.RibbonSpec { Style = GpuBatch.RibbonFibre, Group = -1, Alpha = 1f };  // the ice's own tint is applied here, not by the GPU's recolour
+        static Vector3 Rgb(uint c) => CoatDraw.Rgb(WithAlpha(c, 1f));
         Span<Vector2> buf = stackalloc Vector2[MaxChainPoints];
         Span<Vector2> nrm = stackalloc Vector2[MaxChainPoints];
         Span<float> hw = stackalloc float[MaxChainPoints];
         float px = st.WidthScale;
-
-        // Layers are written bottom to top; MeshBuilder keeps triangle order, so one pass per layer.
+        bool any = false;
 
         // Layer 1: shadow under stems and branches gives the crystals relief.
-        if (st.ShadowAlpha > 0.002f)
+        if (st.ShadowAlpha > 0.002f && b.BeginRibbon(spec))
         {
-            uint shade = WithAlpha(st.Shadow, st.ShadowAlpha * st.Alpha);
+            float a = st.ShadowAlpha * st.Alpha; Vector3 shadow = Rgb(st.Shadow);
             for (int c = 0; c < Count; c++)
             {
                 if (_gen[c] > ShadowMaxGen) continue;
@@ -688,16 +684,15 @@ internal sealed class Dendrite
                 if (n < 2) continue;
                 for (int i = 0; i < n; i++) buf[i] += st.ShadowOffset;
                 Taper(hw, n, _width[c] * px * 0.95f + 1.3f * px, 0.55f);
-                mesh.Tent(buf[..n], nrm[..n], hw[..n], shade);
-                if (mesh.Full) mesh.Flush(dl, uv);
+                Tent(b, buf, nrm, hw, n, shadow, a);
             }
+            b.EndRibbon(); any = true;
         }
 
         // Layer 2: the milky body around stems and branches.
-        if (st.BodyAlpha > 0.002f)
+        if (st.BodyAlpha > 0.002f && b.BeginRibbon(spec))
         {
-            uint body0 = WithAlpha(st.Body, st.BodyAlpha * st.Alpha);
-            uint body1 = WithAlpha(st.Body, st.BodyAlpha * 0.8f * st.Alpha);
+            float a0 = st.BodyAlpha * st.Alpha, a1 = st.BodyAlpha * 0.8f * st.Alpha; Vector3 body = Rgb(st.Body);
             for (int c = 0; c < Count; c++)
             {
                 if (_gen[c] > 1) continue;
@@ -705,59 +700,78 @@ internal sealed class Dendrite
                 if (n < 2) continue;
                 float w = _width[c] * px;
                 Taper(hw, n, Max(1.1f * px, w * 1.5f) + (1.4f + w * 0.8f) * px, 0.45f);
-                mesh.Tent(buf[..n], nrm[..n], hw[..n], _gen[c] == 0 ? body0 : body1);
-                if (mesh.Full) mesh.Flush(dl, uv);
+                Tent(b, buf, nrm, hw, n, body, _gen[c] == 0 ? a0 : a1);
             }
+            b.EndRibbon(); any = true;
         }
 
         // Layer 3: the crystal itself - bright and thin, brightest while it is still growing.
         for (int g = 0; g < 4; g++)
-        {
-            float genA = g == 0 ? 0.95f : (g == 1 ? 0.85f : (g == 2 ? 0.65f : 0.45f));
             for (int k = 0; k <= ShimmerSteps; k++)
-            {
-                float bright = 0.6f + 0.4f * k / ShimmerSteps;
-                CoreLut[g * (ShimmerSteps + 1) + k] = WithAlpha(st.Core.Sample(0.55f + 0.45f * bright), genA * st.Alpha);
-            }
-        }
+                CoreRgb[g * (ShimmerSteps + 1) + k] = Rgb(st.Core.Sample(0.55f + 0.45f * (0.6f + 0.4f * k / ShimmerSteps)));
         // sin(t*1.3 + phase) from the chain's stored sin/cos: two multiplies instead of a sin per chain.
         float sinT = Sin(st.Time * 1.3f), cosT = Cos(st.Time * 1.3f);
 
-        for (int c = 0; c < Count; c++)
+        if (b.BeginRibbon(spec))
         {
-            int n = Visible(c, age, buf, nrm, out bool growing);
-            if (n < 2) continue;
+            for (int c = 0; c < Count; c++)
+            {
+                int n = Visible(c, age, buf, nrm, out bool growing);
+                if (n < 2) continue;
 
-            int step = ShimmerSteps;  // growing chains are at full brightness
-            if (!growing)
-            {
-                float shimmer = 0.80f + 0.20f * (sinT * _cosP[c] + cosT * _sinP[c]);
-                step = Math.Clamp((int)((shimmer - 0.6f) * (ShimmerSteps / 0.4f) + 0.5f), 0, ShimmerSteps);
-            }
-            int gen = _gen[c];
-            uint col = CoreLut[gen * (ShimmerSteps + 1) + step];
-            float half = Max(0.5f, _width[c] * px * 0.5f);
+                int step = ShimmerSteps;  // growing chains are at full brightness
+                if (!growing)
+                {
+                    float shimmer = 0.80f + 0.20f * (sinT * _cosP[c] + cosT * _sinP[c]);
+                    step = Math.Clamp((int)((shimmer - 0.6f) * (ShimmerSteps / 0.4f) + 0.5f), 0, ShimmerSteps);
+                }
+                int gen = _gen[c];
+                Vector3 col = CoreRgb[gen * (ShimmerSteps + 1) + step];
+                float a = (gen == 0 ? 0.95f : (gen == 1 ? 0.85f : (gen == 2 ? 0.65f : 0.45f))) * st.Alpha;
+                float half = Max(0.5f, _width[c] * px * 0.5f);
 
-            if (n == 2 && gen >= 2)
-            {
-                // A twig or needle: one tapering spike, half the vertices of a strip.
-                uint tip = (col & 0x00FFFFFFu) | (((col >> 24) * 3u / 5u) << 24);
-                mesh.Sliver(buf[0], buf[1], half + 0.55f, col, tip);
+                if (n == 2 && gen >= 2)
+                {
+                    // A twig or needle: one tapering spike.
+                    Vector2 d = buf[1] - buf[0]; float len = d.Length();
+                    if (len < 1e-3f) continue;
+                    Vector2 perp = new Vector2(-d.Y, d.X) / len;
+                    b.AddRibbonRow(new GpuBatch.RibbonRow { P = buf[0], D = perp, Skirt = half + 0.55f, Alpha = a, C0 = col });
+                    b.AddRibbonRow(new GpuBatch.RibbonRow { P = buf[1], D = perp, Alpha = a * 0.6f, C0 = col, Gap = true });
+                }
+                else if (gen == 0)
+                {
+                    Taper(hw, n, half, 0.5f);
+                    Fibre(b, buf, nrm, hw, n, 0.8f, col, a, flat: true);  // the stem is thick enough to need a flat core
+                }
+                else
+                {
+                    Taper(hw, n, half + 0.55f, 0.55f);
+                    Tent(b, buf, nrm, hw, n, col, a);
+                }
             }
-            else if (gen == 0)
-            {
-                Taper(hw, n, half, 0.5f);
-                mesh.Ribbon(buf[..n], nrm[..n], hw[..n], col, 0.8f);  // the stem is thick enough to need a flat core
-            }
-            else
-            {
-                Taper(hw, n, half + 0.55f, 0.55f);
-                mesh.Tent(buf[..n], nrm[..n], hw[..n], col);
-            }
-            if (mesh.Full) mesh.Flush(dl, uv);
+            b.EndRibbon(); any = true;
         }
+        if (any) gpu.PlaceUnderOnce(dl);
+    }
 
-        mesh.Flush(dl, uv);
+    /// A soft strip: alpha falling linearly from the strand to nothing reach px either side.
+    static void Tent(GpuBatch b, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> nrm, ReadOnlySpan<float> reach, int n, Vector3 rgb, float a) => Fibre(b, pts, nrm, reach, n, 0f, rgb, a, flat: false);
+
+    // One chain as rows of a fibre ribbon: a flat core of half-width hw (or none) and a skirt that fades out over `feather` (or over hw, for a tent).
+    static void Fibre(GpuBatch b, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> nrm, ReadOnlySpan<float> hw, int n, float feather, Vector3 rgb, float a, bool flat)
+    {
+        if (a < 0.004f) return;
+        for (int i = 0; i < n; i++)
+        {
+            float nl = nrm[i].Length(), w = Max(0f, hw[i]) * nl;
+            Vector2 d = nl > 1e-6f ? nrm[i] / nl : Vector2.UnitX;
+            b.AddRibbonRow(new GpuBatch.RibbonRow
+            {
+                P = pts[i], D = d, Wl = flat ? w : 0f, Wr = flat ? w : 0f, Skirt = flat ? feather : w,
+                Alpha = a, C0 = rgb, Gap = i == n - 1,   // the chain ends here: no strip to the next chain's first row
+            });
+        }
     }
 
     /// Half-widths easing from root at the first point to root * tipFraction at the last.
@@ -825,7 +839,7 @@ internal sealed class RegionFrost : RegionMaterial<FrostField>
             ShadowAlpha: 0.22f * StudioLighting.ShadowStrength,
             Body: IceColor.Pack(0.88f, 0.94f, 1.00f), BodyAlpha: 0.20f,
             WidthScale: ctx.ScreenScale, Alpha: a, Time: ctx.Time);
-        f.Ferns.Draw(dl, MeshDraw.WhiteUv(ctx.Time), f.Age, style);
+        f.Ferns.Draw(dl, ctx.Gpu, f.Age, style);
     }
 
     static void DrawHaze(ImDrawListPtr dl, FrostField f, float a, in MaterialContext ctx)

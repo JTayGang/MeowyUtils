@@ -172,49 +172,55 @@ internal static class TubeChart
     }
 }
 
-/// One band of film along a coat: where it lies across the strand and what colour each point is.
+/// One band of film along a coat, drawn as a GPU ribbon: where it lies across the strand, and the look of its rows.
 internal interface IBand
 {
     /// For cell i: side (+1 underside, -1 upper), where the band starts and ends in px from the strand's centre, and how strongly it shows (0..1).
     float Extent(Coat c, int i, out float uIn, out float uOut, out float sign);
 
-    /// Colour at x across the band (-1 inner edge .. 1 outer edge); dir is the screen direction of the side.
-    uint Color(Coat c, int i, float x, Vector2 dir, float show);
+    /// The ribbon's style, colours and profile across it (1 at the middle, Edge at the sides).
+    GpuBatch.RibbonSpec Spec();
+
+    /// Cell i's row: its opacity, and for a film its darkening or for a glow its two colours (middle and edge).
+    void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row);
 
     /// True for a band that spans the strand: it takes the side that varies smoothly, not the underside.
     bool Continuous => false;
+
+    /// False for a band whose colour a colour override must not touch (soot stays black).
+    bool Recolours => true;
 }
 
 internal static class CoatDraw
 {
-    const int Cols = 7;
-    internal static readonly MeshBuilder Mb = new();
-
-    /// Lays a band of vertices along the cells and stitches them into one lit strip.
+    /// Lays a band along the cells as one ribbon: a half-cylinder across it, lit per pixel by the GPU. Cells where it does not show are skipped.
     public static void Band<T>(ImDrawListPtr dl, Coat c, ref T band, in MaterialContext ctx) where T : struct, IBand
     {
+        var gpu = ctx.Gpu;
         int n = c.Live;
-        if (n < 2) return;
+        if (gpu is not { Ready: true } || n < 2) return;
         bool wrap = c.Closed && n == c.N;
         Span<Vector2> sp = stackalloc Vector2[TubeChart.MaxU], ssd = stackalloc Vector2[TubeChart.MaxU], snm = stackalloc Vector2[TubeChart.MaxU];
+        Span<float> shown = stackalloc float[TubeChart.MaxU], uIn = stackalloc float[TubeChart.MaxU], uOut = stackalloc float[TubeChart.MaxU], side = stackalloc float[TubeChart.MaxU];
         Interpolate(c, n, wrap, sp, ssd, snm);
-        Mb.Reserve(n * Cols, (n + 1) * Cols * 6);
-        int first = Mb.Vertices;
+        for (int i = 0; i < n; i++) shown[i] = band.Extent(c, i, out uIn[i], out uOut[i], out side[i]);
+
+        var spec = band.Spec();
+        spec.Z = gpu.NextZ; spec.Closed = wrap; spec.Alpha = 1f;   // each row carries its own opacity
+        spec.Group = band.Recolours ? gpu.SharedGroup(ColorOverrideParams) : -1;
+        if (!gpu.BeginRibbon(in spec)) return;
         for (int i = 0; i < n; i++)
         {
-            float show = band.Extent(c, i, out float uIn, out float uOut, out float sign);
-            Vector2 d = (band.Continuous ? ssd[i] : snm[i]) * sign;
-            for (int j = 0; j < Cols; j++)
-            {
-                float x = -1f + 2f * j / (Cols - 1);
-                Mb.VertexReserved(sp[i] + d * (uIn + (uOut - uIn) * (x + 1f) * 0.5f), band.Color(c, i, x, d, show));
-            }
+            Vector2 d = (band.Continuous ? ssd[i] : snm[i]) * side[i];
+            float half = (uOut[i] - uIn[i]) * 0.5f;
+            var row = new GpuBatch.RibbonRow { P = sp[i] + d * (uIn[i] + half), D = d, Wl = half, Wr = half };
+            band.Row(c, i, shown[i], ref row);
+            int next = i + 1 < n ? i + 1 : (wrap ? 0 : -1);
+            row.Gap = next < 0 || (shown[i] < 0.004f && shown[next] < 0.004f);   // nothing to draw between two cells it does not show on
+            gpu.AddRibbonRow(row);
         }
-        Mb.StitchGrid(first, n, Cols);
-        if (wrap)
-            for (int j = 0; j + 1 < Cols; j++)
-                Mb.QuadReserved(first + (n - 1) * Cols + j, first + (n - 1) * Cols + j + 1, first + j, first + j + 1);
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
+        gpu.EndRibbon();
+        gpu.PlaceOnce(dl);
     }
 
     /// Smooths the drawn strand (positions, then side and underside) so bands don't show polyline corners; the simulation keeps the host's samples.
@@ -252,20 +258,8 @@ internal static class CoatDraw
         }
     }
 
-    /// A lit colour and opacity as a vertex colour, recoloured when the effect carries a colour override.
-    public static uint Pack(Vector3 rgb, float alpha)
-    {
-        float dye = ColorOverrideChroma;
-        if (dye > 0f) rgb = BoostSaturation(rgb, dye, SoftDye);
-        return Tint(DrawHelpers.Pack(rgb), alpha, ColorOverrideActive);
-    }
-
-    /// 1 across the middle of a band falling to `edge` at its sides.
-    public static float Soft(float x, float edge)
-    {
-        float x2 = x * x;
-        return Lerp(1f, edge, x2 * x2);
-    }
+    /// A packed colour (ABGR, as Palette hands it out) as linear-looking rgb.
+    internal static Vector3 Rgb(uint c) => new((c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f);
 
     /// Film thickness per cell (mass over area) into thick, whose length is the cell count; returns the thickest.
     internal static float FilmThickness(Coat coat, Span<float> thick)

@@ -30,18 +30,6 @@ public sealed class LiquidMatter : CoatMatter
     internal LiquidPhysics Physics => _liq.Phys;
     internal LiquidSpec Look => _liq.Look;
 
-    /// Film colour where the surface faces n, th px thick: lit by the host's surface frame, darker where thick. Below dry px it stays bare; fades in over the next 0.3 hold.
-    internal uint FilmShade(Vector3 n, float th, float px, float alpha, float soft, float dry = 0f)
-    {
-        Vector4 lit = _liq.Matcap.Sample(n.X, n.Y);
-        float show = Smooth(th / (_liq.Phys.Hold * px * 0.9f));
-        float dark = 0.5f + 0.5f * Exp(-_liq.Phys.Absorb * th / px);
-        float spec = Max(0f, lit.X + lit.Y + lit.Z - 1.9f) * 1.4f;  // the matcap's highlights read as a wet sheen
-        float a = Saturate(lit.W * (0.45f + 0.55f * show) * 0.85f + spec * 0.35f) * alpha * soft * soft;
-        if (dry > 0f) a *= Smooth((th - dry) / (0.3f * _liq.Phys.Hold * px));
-        return CoatDraw.Pack(Vector3.Min(new Vector3(lit.X, lit.Y, lit.Z) * dark + new Vector3(spec * 0.35f), Vector3.One), a);
-    }
-
     internal LiquidMatter(string material, Liquid liquid, float? index = null) : base(material)
     {
         _liq = liquid;
@@ -207,7 +195,7 @@ public sealed class LiquidMatter : CoatMatter
     /// A string between two hosts: a lit tube along a drooping curve, thinnest in the middle where it is stretched.
     internal void DrawFilament(ImDrawListPtr dl, in CoatSet.Bridge br, Vector2[] pts, float alpha, in MaterialContext ctx)
     {
-        const int N = 14, Cols = 5;
+        const int N = 14;
         Vector2 mid = (br.Pa + br.Pb) * 0.5f + new Vector2(0f, br.Sag * 2f);  // a quadratic curve peaks halfway to its control point
         for (int i = 0; i < N; i++)
         {
@@ -215,23 +203,18 @@ public sealed class LiquidMatter : CoatMatter
             pts[i] = u * u * br.Pa + 2f * u * t * mid + t * t * br.Pb;
         }
         float r0 = Math.Clamp(0.5f * br.Thick, 0.7f, 3.4f * (br.A.Px));
-        var mb = CoatDraw.Mb;
-        mb.Reserve(N * Cols, N * Cols * 6);
-        int first = mb.Vertices;
+        var gpu = ctx.Gpu;
+        if (gpu is not { Ready: true }) return;
+        if (!gpu.BeginRibbon(new GpuBatch.RibbonSpec { Style = GpuBatch.RibbonLiquid, Liquid = _liq.Look, Alpha = 1f, Edge = 0.4f, LeftMul = 1f, Z = gpu.NextZ, Group = gpu.SharedGroup(ColorOverrideParams) })) return;
         for (int i = 0; i < N; i++)
         {
             Vector2 d = pts[Math.Min(i + 1, N - 1)] - pts[Math.Max(i - 1, 0)];
             Vector2 n = d.LengthSquared() > 1e-6f ? new Vector2(-d.Y, d.X) / d.Length() : new Vector2(1f, 0f);
             float r = r0 * (0.65f + 0.35f * Abs(2f * i / (N - 1f) - 1f));
-            for (int j = 0; j < Cols; j++)
-            {
-                float x = -1f + 2f * j / (Cols - 1);
-                Vector4 lit = _liq.Matcap.Sample(x * n.X, x * n.Y);
-                mb.VertexReserved(pts[i] + n * (x * r), CoatDraw.Pack(new(lit.X, lit.Y, lit.Z), lit.W * alpha * CoatDraw.Soft(x, 0.4f)));
-            }
+            gpu.AddRibbonRow(new GpuBatch.RibbonRow { P = pts[i], D = n, Wl = r, Wr = r, Alpha = alpha, Dark = 1f });
         }
-        mb.StitchGrid(first, N, Cols);
-        mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
+        gpu.EndRibbon();
+        gpu.PlaceOnce(dl);
     }
 
     /// True if a pendant of this chart or of charts a few places either side in the stroke hangs within r of the point.
@@ -303,11 +286,8 @@ public sealed class LiquidMatter : CoatMatter
             return Smooth(th / (L.Phys.Hold * c.Px * 0.6f));
         }
 
-        public uint Color(Coat c, int i, float x, Vector2 dir, float show)
-        {
-            Vector4 lit = L.Matcap.Sample(x * dir.X, x * dir.Y);
-            return CoatDraw.Pack(new(lit.X, lit.Y, lit.Z), lit.W * show * Alpha * 0.45f * CoatDraw.Soft(x, 0.2f));
-        }
+        public GpuBatch.RibbonSpec Spec() => new() { Style = GpuBatch.RibbonLiquid, Liquid = L.Look, Edge = 0.2f, LeftMul = 1f };
+        public void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row) { row.Alpha = show * Alpha * 0.45f; row.Dark = 1f; }
     }
 
     // The matter hanging off the lower edge: thick where pooled, fading as the surface turns from facing down.
@@ -325,12 +305,13 @@ public sealed class LiquidMatter : CoatMatter
             return Smooth(th / (L.Phys.Hold * c.Px * 0.9f)) * Smooth(c.Face[i] / 0.3f);
         }
 
-        public uint Color(Coat c, int i, float x, Vector2 dir, float show)
+        // a half-cylinder across the band (the shader leans the normal toward the side's edge); the outer side is weaker
+        public GpuBatch.RibbonSpec Spec() => new() { Style = GpuBatch.RibbonLiquid, Liquid = L.Look, Edge = 0.3f, LeftMul = 0.7f };
+
+        public void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row)
         {
-            // a half-cylinder across the band: the normal leans toward the side's edge
-            Vector4 lit = L.Matcap.Sample(x * dir.X, x * dir.Y);
-            float dark = 0.5f + 0.5f * Exp(-L.Phys.Absorb * Min(c.M[i] / c.Ds, c.R[i]) / c.Px);  // Beer-Lambert: a thicker film is darker
-            return CoatDraw.Pack(new Vector3(lit.X, lit.Y, lit.Z) * dark, lit.W * show * Alpha * CoatDraw.Soft(x, 0.3f) * (x < 0f ? 0.7f : 1f));
+            row.Alpha = show * Alpha;
+            row.Dark = 0.5f + 0.5f * Exp(-L.Phys.Absorb * Min(c.M[i] / c.Ds, c.R[i]) / c.Px);  // Beer-Lambert: a thicker film is darker
         }
     }
 }
@@ -441,8 +422,9 @@ public sealed class FlameMatter : CoatMatter
         public float Alpha;
         public bool Continuous => true;
         public float Extent(Coat c, int i, out float uIn, out float uOut, out float sign) { uIn = -c.R[i] * 0.9f; uOut = c.R[i] * 0.9f; sign = 1f; return c.Char[i]; }
-        public uint Color(Coat c, int i, float x, Vector2 dir, float show) =>
-            Tint(Pack(0.05f, 0.045f, 0.04f), show * 0.55f * Alpha * CoatDraw.Soft(x, 0f), false);
+        public bool Recolours => false;   // soot is black whatever the flame's colour
+        public GpuBatch.RibbonSpec Spec() => new() { Style = GpuBatch.RibbonFlat, A = new(0.05f, 0.045f, 0.04f, 0f), Edge = 0f, LeftMul = 1f };
+        public void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row) => row.Alpha = show * 0.55f * Alpha;
     }
 
     struct Glow : IBand
@@ -451,10 +433,15 @@ public sealed class FlameMatter : CoatMatter
         public Palette Ramp;
         public bool Continuous => true;
         public float Extent(Coat c, int i, out float uIn, out float uOut, out float sign) { uIn = -c.R[i] * 0.8f; uOut = c.R[i] * 0.8f; sign = 1f; return c.Heat[i]; }
-        public uint Color(Coat c, int i, float x, Vector2 dir, float show)
+        public GpuBatch.RibbonSpec Spec() => new() { Style = GpuBatch.RibbonGlow, Edge = 0f, LeftMul = 1f, NoBoost = true };
+
+        // the ramp at the middle (hottest) and at the edge; the shader blends them across the band
+        public void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row)
         {
             float flicker = 0.85f + 0.15f * Sin(c.Time * 9f + i * 1.7f);
-            return WithAlpha(Ramp.Sample(0.30f + 0.55f * show * (1f - x * x * 0.6f)), show * 0.42f * Alpha * flicker * CoatDraw.Soft(x, 0f));
+            row.Alpha = show * 0.42f * Alpha * flicker;
+            row.C0 = CoatDraw.Rgb(Ramp.SampleBase(0.30f + 0.55f * show));
+            row.C1 = CoatDraw.Rgb(Ramp.SampleBase(0.30f + 0.55f * show * 0.4f));
         }
     }
 }
@@ -462,8 +449,6 @@ public sealed class FlameMatter : CoatMatter
 /// Snow and the like: settles on what faces up, banks into drifts, creeps off steep slopes, drops lumps when overloaded.
 public sealed class GranularMatter : CoatMatter
 {
-    static readonly Matcap Powder = new(new SurfaceSpec(new(0.80f, 0.86f, 0.95f), new(0.04f), 0f, 0.92f, 0.22f, 0.28f, 0.45f, new(0.35f, 0.50f, 0.80f)));
-
     internal GranularMatter(string material) : base(material)
     {
         Supply = 40f; Hold = 3.0f; MaxThick = 9f; Run = 6f; Settles = true;
@@ -511,7 +496,7 @@ public sealed class GranularMatter : CoatMatter
             return Smooth(th / (0.8f * c.Px)) * Smooth(c.Face[i] / 0.3f);
         }
 
-        public uint Color(Coat c, int i, float x, Vector2 dir, float show) =>
-            CoatDraw.Pack(Powder.Sample(x * dir.X, x * dir.Y), show * 0.96f * Alpha * CoatDraw.Soft(x, 0.25f));
+        public GpuBatch.RibbonSpec Spec() => new() { Style = GpuBatch.RibbonPowder, Material = GpuMaterials.Powder, Edge = 0.25f, LeftMul = 1f };
+        public void Row(Coat c, int i, float show, ref GpuBatch.RibbonRow row) => row.Alpha = show * 0.96f * Alpha;
     }
 }

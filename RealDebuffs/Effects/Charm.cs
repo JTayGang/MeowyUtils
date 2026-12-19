@@ -53,9 +53,10 @@ public sealed class CharmEffect : SceneEffect, IHasSwappableSlots
     int _seed;
     float _density, _beatEvery;
 
+    // Vanilla English status is "Seduced"; "Charmed" is also an emote name, not this status row.
     public CharmEffect() : base(DebuffKind.Charm, "Charm",
         "A rose-scented fog closes in and whispers sweet nothings from every direction, in slow script that comes into focus and fades back into the haze.",
-        10, new Dictionary<string, float> { ["Charm"] = 1f, ["Charmed"] = 1f },
+        10, "Seduced",
         keywords: ["charm", "charmed", "enthralled", "bewitched", "beguiled", "infatuated", "smitten", "entranced"], envelope: true)
     {
     }

@@ -100,6 +100,27 @@ Cells Worley(float2 p)
 static const float VentralSmoothCos = 0.21394485;  // cos(SuckerRowAngle + asin(SuckerRadiusFrac) + 0.10)
 static const float VentralFadeCos   = 0.55;
 
+float PapillaCell(float x, float y, int cellX, int iy, float rowShift)
+{
+    const float pitchAlong = 1.48, pitchAround = 0.62;
+    uint h = (uint)cellX * 73856093u ^ (uint)iy * 19349663u ^ 0x45D9F3Bu;
+    float cx = (cellX + 0.5) * pitchAlong + rowShift + (Hash01(h + 11u) - 0.5) * (pitchAlong * 0.32);
+    float cy = (iy + 0.5) * pitchAround + (Hash01(h + 17u) - 0.5) * (pitchAround * 0.30);
+    float shear = (Hash01(h + 29u) - 0.5) * 0.45;
+    float dx = x - cx, dy = y - cy;
+    float along = dx + shear * dy, around = dy - shear * dx;
+    float halfLength = (0.58 + 0.04 * Hash01(h + 37u)) * 0.80;
+    float halfWidth = 0.19 + 0.025 * Hash01(h + 41u);
+    float widthTaper = 1.0 - 0.08 * clamp(along / halfLength, -1.0, 1.0);
+    float halfSegment = max(0.0, halfLength - halfWidth);
+    float endDistance = along - clamp(along, -halfSegment, halfSegment);
+    float d2 = endDistance * endDistance + around * around / (widthTaper * widthTaper);
+    float radius2 = halfWidth * halfWidth;
+    if (d2 >= radius2) return 0.0;
+    float t2 = d2 / radius2, dome = (1.0 - t2) * (1.0 - t2);
+    return dome * (0.70 + 0.30 * Hash01(h + 53u));
+}
+
 float PapillaHeight(float wx, float wring, float oy, float cosPhi, float sinPhi)
 {
     float dorsal = Smooth((VentralSmoothCos - cosPhi) / VentralFadeCos);
@@ -112,26 +133,60 @@ float PapillaHeight(float wx, float wring, float oy, float cosPhi, float sinPhi)
     int ix = (int)floor((x - rowShift) / pitchAlong);
     float best = 0.0;
     [unroll] for (int k = -1; k <= 1; k++)
+        best = max(best, PapillaCell(x, y, ix + k, iy, rowShift));
+    return best * dorsal;
+}
+
+// Evaluates PapillaHeight at wx and wx + 0.05 in one loop, sharing row shift and capsule setup.
+void PapillaPair(float wx, float wring, float oy, float cosPhi, float sinPhi, float dorsal, out float h0, out float hs)
+{
+    float x0 = wx + cosPhi * wring, x1 = x0 + 0.05;
+    float y = oy + sinPhi * wring;
+    const float pitchAlong = 1.48, pitchAround = 0.62;
+    int iy = (int)floor(y / pitchAround);
+    float rowShift = (Hash01((uint)iy * 83492791u ^ 0x2C1B3C6Du) - 0.5) * pitchAlong;
+    int ix0 = (int)floor((x0 - rowShift) / pitchAlong);
+    int ix1 = (int)floor((x1 - rowShift) / pitchAlong);
+    float b0 = 0.0, b1 = 0.0;
+    [unroll] for (int k = -1; k <= 1; k++)
     {
-        int cellX = ix + k;
+        int cellX = ix0 + k;
         uint h = (uint)cellX * 73856093u ^ (uint)iy * 19349663u ^ 0x45D9F3Bu;
         float cx = (cellX + 0.5) * pitchAlong + rowShift + (Hash01(h + 11u) - 0.5) * (pitchAlong * 0.32);
         float cy = (iy + 0.5) * pitchAround + (Hash01(h + 17u) - 0.5) * (pitchAround * 0.30);
         float shear = (Hash01(h + 29u) - 0.5) * 0.45;
-        float dx = x - cx, dy = y - cy;
-        float along = dx + shear * dy, around = dy - shear * dx;
         float halfLength = (0.58 + 0.04 * Hash01(h + 37u)) * 0.80;
         float halfWidth = 0.19 + 0.025 * Hash01(h + 41u);
-        float widthTaper = 1.0 - 0.08 * clamp(along / halfLength, -1.0, 1.0);
         float halfSegment = max(0.0, halfLength - halfWidth);
-        float endDistance = along - clamp(along, -halfSegment, halfSegment);
-        float d2 = endDistance * endDistance + around * around / (widthTaper * widthTaper);
         float radius2 = halfWidth * halfWidth;
-        if (d2 >= radius2) continue;
-        float t2 = d2 / radius2, dome = (1.0 - t2) * (1.0 - t2);  // zero slope at the rim, rounded crest
-        best = max(best, dome * (0.70 + 0.30 * Hash01(h + 53u)));
+        float dy = y - cy, ampC = -1.0;
+        float dx0 = x0 - cx, al0 = dx0 + shear * dy, ar0 = dy - shear * dx0;
+        float wt0 = 1.0 - 0.08 * clamp(al0 / halfLength, -1.0, 1.0);
+        float ed0 = al0 - clamp(al0, -halfSegment, halfSegment);
+        float d20 = ed0 * ed0 + ar0 * ar0 / (wt0 * wt0);
+        if (d20 < radius2)
+        {
+            ampC = 0.70 + 0.30 * Hash01(h + 53u);
+            float t2 = d20 / radius2, dome = (1.0 - t2) * (1.0 - t2);
+            b0 = max(b0, dome * ampC);
+        }
+        if (k != -1 || ix1 == ix0)
+        {
+            float dx1 = x1 - cx, al1 = dx1 + shear * dy, ar1 = dy - shear * dx1;
+            float wt1 = 1.0 - 0.08 * clamp(al1 / halfLength, -1.0, 1.0);
+            float ed1 = al1 - clamp(al1, -halfSegment, halfSegment);
+            float d21 = ed1 * ed1 + ar1 * ar1 / (wt1 * wt1);
+            if (d21 < radius2)
+            {
+                if (ampC < 0.0) ampC = 0.70 + 0.30 * Hash01(h + 53u);
+                float t2 = d21 / radius2, dome = (1.0 - t2) * (1.0 - t2);
+                b1 = max(b1, dome * ampC);
+            }
+        }
     }
-    return best * dorsal;
+    if (ix1 > ix0) b1 = max(b1, PapillaCell(x1, y, ix0 + 2, iy, rowShift));
+    h0 = b0 * dorsal;
+    hs = b1 * dorsal;
 }
 
 // ---- colour: the per-effect hue override (DrawHelpers.ComputeColorOverride) and saturation boost ----
@@ -1243,14 +1298,16 @@ float4 PSMain(V2P i) : SV_Target
         if (amp > 0.0)  // the ribs: slopes of the papilla field, and the shade they throw toward the key light
         {
             float oy = i.d.y, wave = i.d.x, wx = i.b.x, wring = i.b.y;
-            const float dphi = 0.02;
-            float h0 = PapillaHeight(wx, wring, oy, cphi, sphi);
-            float hs = PapillaHeight(wx + 0.05, wring, oy, cphi, sphi);
-            float hp = PapillaHeight(wx, wring, oy, cos(phi + dphi), sin(phi + dphi));
+            const float dphi = 0.02, cosDphi = 0.99980001, sinDphi = 0.01999867;
+            float h0 = 0.0, hs = 0.0;
+            if (dorsal > 0.0) PapillaPair(wx, wring, oy, cphi, sphi, dorsal, h0, hs);
+            float cpP = cphi * cosDphi - sphi * sinDphi, spP = sphi * cosDphi + cphi * sinDphi;
+            float hp = cpP < VentralSmoothCos ? PapillaHeight(wx, wring, oy, cpP, spP) : 0.0;
             tiltS = clamp(0.40 * amp * (hs - h0) / (0.05 * wave), -0.8, 0.8);
             tiltT = clamp(0.40 * amp * (hp - h0) / (dphi * rad), -0.8, 0.8);
             float3 L = normalize(Key.xyz); float ls = dot(L, i.ax), lt = dot(L, i.ar), reach = 0.7 * wave;
-            float hL = PapillaHeight(wx + ls * reach / wave, wring, oy, cos(phi + lt * reach / rad), sin(phi + lt * reach / rad));
+            float aL = phi + lt * reach / rad, cpL = cos(aL);
+            float hL = cpL < VentralSmoothCos ? PapillaHeight(wx + ls * reach / wave, wring, oy, cpL, sin(aL)) : 0.0;
             float horiz = reach * length(float2(ls, lt)) + 1e-3;
             keyVis = 1.0 - 0.85 * Smooth(((hL - h0) * amp - 0.35 * horiz) / (0.5 * amp + 0.5));
             ao = lerp(0.74, 1.0, Smooth(h0 / 0.8));

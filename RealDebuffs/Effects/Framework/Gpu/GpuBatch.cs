@@ -425,3 +425,108 @@ public static class GpuMaterials
         Put(table, Powder, in PowderSpec);
     }
 }
+
+/// Dynamic render-scale controller: 0.05 rungs, filtered timestamps, settle samples, and empirical one-rung probes.
+/// A probe is attempted only after sustained headroom at the current scale; a failed probe is rolled back and backed off.
+internal struct RenderScaleGovernor
+{
+    public const float MinScale = 0.50f, MaxScale = 1.00f, Step = 0.05f;
+    public const int SettleSamples = 8, DownSamples = 20, UpSamples = 120, ProbeWatchSamples = 180;
+    public const double EmaAlpha = 0.12, UpSafety = 0.95;
+
+    readonly double _budget;
+    float _scale;
+    double _ema, _m0, _m1;
+    bool _hasEma;
+    int _hist, _settle, _slow, _fast, _backoff, _probeWatch;
+
+    public readonly float Scale => _scale;
+    public readonly double SmoothedMs => _ema;
+
+    public RenderScaleGovernor(double budgetMs)
+    {
+        _budget = budgetMs;
+        _scale = MaxScale;
+        _ema = _m0 = _m1 = 0;
+        _hasEma = false;
+        _hist = _settle = _slow = _fast = _backoff = _probeWatch = 0;
+    }
+
+    public void Reset(float scale = MaxScale, bool settle = true)
+    {
+        _scale = Math.Clamp(scale, MinScale, MaxScale);
+        _ema = _m0 = _m1 = 0;
+        _hasEma = false;
+        _hist = _slow = _fast = _backoff = _probeWatch = 0;
+        _settle = settle ? SettleSamples : 0;
+    }
+
+    /// Feeds one completed GPU timestamp (ms); true if Scale changed.
+    public bool Update(double ms)
+    {
+        if (!double.IsFinite(ms) || ms < 0.0) return false;
+        if (_settle > 0) { _settle--; return false; }
+
+        if (_hist < 2)
+        {
+            if (_hist == 0) _m0 = ms; else _m1 = ms;
+            _hist++;
+            return false;
+        }
+
+        double a = _m0, b = _m1, c = ms;
+        _m0 = b; _m1 = c;
+        double med = Math.Max(Math.Min(a, b), Math.Min(Math.Max(a, b), c));
+
+        if (!_hasEma) { _ema = med; _hasEma = true; }
+        else _ema += EmaAlpha * (med - _ema);
+
+        if (_probeWatch > 0 && --_probeWatch == 0) _backoff = 0;
+
+        if (_ema > _budget)
+        {
+            _fast = Math.Max(0, _fast - 2);
+            if (++_slow >= DownSamples && _scale > MinScale)
+            {
+                _backoff = _probeWatch > 0 ? Math.Min(_backoff + 1, 4) : 0;
+                _probeWatch = 0;
+                ChangeTo(Rung(-1));
+                return true;
+            }
+            return false;
+        }
+
+        _slow = Math.Max(0, _slow - 1);
+        if (_scale >= MaxScale) { _fast = 0; return false; }
+
+        // This is an empirical probe, not a prediction that all GPU time scales with pixel area.
+        // Fixed upload/vertex/clear cost does not shrink with render scale. Require 5% headroom
+        // at the current rung, then test exactly one 0.05 rung and roll back if it misses budget.
+        if (_ema <= _budget * UpSafety)
+        {
+            if (++_fast >= (UpSamples << _backoff))
+            {
+                ChangeTo(Rung(+1));
+                _probeWatch = ProbeWatchSamples;
+                return true;
+            }
+        }
+        else _fast = Math.Max(0, _fast - 1);
+        return false;
+    }
+
+    readonly float Rung(int delta)
+    {
+        int k = (int)MathF.Round(_scale / Step) + delta;
+        return Math.Clamp(MathF.Round(k * Step, 2), MinScale, MaxScale);
+    }
+
+    void ChangeTo(float next)
+    {
+        _scale = next;
+        _ema = 0; _hasEma = false;
+        _hist = 0;
+        _settle = SettleSamples;
+        _slow = _fast = 0;
+    }
+}

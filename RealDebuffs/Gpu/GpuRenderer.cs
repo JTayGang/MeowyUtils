@@ -45,7 +45,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
     ID3D11RasterizerState? _raster;
     int _w, _h, _lw, _lh;  // size of the target, and of the screen it is stretched over
     float _scale = 1f;     // the render scale the budget governor has settled on
-    int _slow, _fast;
+    RenderScaleGovernor _governor = new(BudgetMs);
     int _sweepStep = -1, _sweepSeen;  // the scale sweep (see Sweep): which scale it is on, and how many timings came since the last change
     readonly List<double> _sweepMs = new();
     readonly double[] _sweepMedians = new double[SweepScales.Length];
@@ -119,7 +119,13 @@ internal sealed unsafe class GpuRenderer : IDisposable
     void RenderPicture(GpuBatch b, ID3D11RenderTargetView target, bool under)
     {
         var imm = _immediate!; var ctx = _deferred!;
-        for (int i = 0; i < 5; i++) Upload(imm, _data[i]!, i switch { 0 => b.Rows, 1 => b.Tubes, 2 => b.Cups, 3 => b.Solids, _ => b.Film });
+        UploadRows(imm, _data[0]!, b.Rows, 0, b.RowCount * 4);
+        UploadRows(imm, _data[1]!, b.Tubes, 0, b.TubeCount * 8);
+        UploadRows(imm, _data[2]!, b.Cups, 0, b.CupCount * 6);
+        UploadRows(imm, _data[3]!, b.Solids, 0, b.SolidCount * GpuBatch.SolidFloats);
+        UploadRows(imm, _data[3]!, b.Solids, GpuBatch.DropBase, b.DropCount * GpuBatch.DropFloats);
+        UploadRows(imm, _data[4]!, b.Film, 0, b.RowCount * 3);
+        UploadRows(imm, _data[4]!, b.Film, GpuBatch.MaxRows * 3, b.LinkFilmCount * 16);
         UploadStrips(imm, _strips!, b);
         fixed (Vector4* l = b.Liquids) imm.UpdateSubresource(_liquids!, 0u, null, (IntPtr)l, 0u, 0u);
 
@@ -192,20 +198,25 @@ internal sealed unsafe class GpuRenderer : IDisposable
         fixed (Vector4* p = f) imm.UpdateSubresource(buffer, 0u, null, (IntPtr)p, 0u, 0u);
     }
 
-    static void Upload(ID3D11DeviceContext imm, ID3D11Texture2D tex, Vector4[] src)
+    // texelOffset is aligned to a 1024-texel row boundary (all GpuBatch sub-tables are).
+    static void UploadRows(ID3D11DeviceContext imm, ID3D11Texture2D tex, Vector4[] src, int texelOffset, int texelCount)
     {
-        fixed (Vector4* p = src) imm.UpdateSubresource(tex, 0u, null, (IntPtr)p, Wide * 16u, 0u);
+        if (texelCount <= 0) return;
+        int startRow = texelOffset / Wide;
+        int rows = (texelCount + Wide - 1) / Wide;
+        fixed (Vector4* p = src)
+            imm.UpdateSubresource(tex, 0u, new Box(0, startRow, 0, Wide, startRow + rows, 1), (IntPtr)(p + startRow * Wide), Wide * 16u, 0u);
     }
 
-    // The strips' tables are small except the ribbon rows (up to 3 MB), so the rows of the texture that hold something go up and no more.
+    // Upload only table regions referenced by this picture; inactive rows may retain old data but are never indexed.
     static void UploadStrips(ID3D11DeviceContext imm, ID3D11Texture2D tex, GpuBatch b)
     {
-        const int head = GpuBatch.StripRows / Wide;  // texture rows before the ribbon rows: the pool tables, quads and ribbon headers
-        int rows = (b.RibbonRowCount * GpuBatch.RibbonRowFloats + Wide - 1) / Wide;
-        fixed (Vector4* p = b.Strips)
+        if (b.PoolCols > 0) UploadRows(imm, tex, b.Strips, 0, 4 * Wide);  // field, surface and traced-light tables
+        if (b.QuadCount > 0) UploadRows(imm, tex, b.Strips, GpuBatch.StripQuads, b.QuadCount * GpuBatch.QuadFloats);
+        if (b.RibbonCount > 0)
         {
-            imm.UpdateSubresource(tex, 0u, new Box(0, 0, 0, Wide, head, 1), (IntPtr)p, Wide * 16u, 0u);
-            if (rows > 0) imm.UpdateSubresource(tex, 0u, new Box(0, head, 0, Wide, head + rows, 1), (IntPtr)(p + GpuBatch.StripRows), Wide * 16u, 0u);
+            UploadRows(imm, tex, b.Strips, GpuBatch.StripHeads, b.RibbonCount * GpuBatch.HeadFloats);
+            UploadRows(imm, tex, b.Strips, GpuBatch.StripRows, b.RibbonRowCount * GpuBatch.RibbonRowFloats);
         }
     }
 
@@ -306,12 +317,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         }
     }
 
-    void Govern()  // slow for 20 frames: scale down 15%; fast (under half the budget) for 120: scale back up
-    {
-        if (GpuMs > BudgetMs) { _fast = 0; if (++_slow >= 20) { _scale = Math.Max(0.5f, _scale * 0.85f); _slow = 0; } }
-        else if (GpuMs < BudgetMs * 0.5 && _scale < 1f) { _slow = 0; if (++_fast >= 120) { _scale = Math.Min(1f, _scale / 0.85f); _fast = 0; } }
-        else _slow = _fast = 0;
-    }
+    void Govern() { if (_governor.Update(GpuMs)) _scale = _governor.Scale; }
 
     // ---- scale sweep: GPU time against render scale tells fixed cost (uploads, vertices, clears) from fill (pixels, which go as scale squared) ----
 
@@ -325,7 +331,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
     public string? SweepReport { get; private set; }
 
     /// Holds the render scale at each of SweepScales in turn, off the governor, until a median GPU time is read at each. Needs the batch to have content on screen, or no timings arrive.
-    public void StartSweep() { _sweepStep = 0; _sweepSeen = 0; _sweepMs.Clear(); SweepReport = null; _scale = SweepScales[0]; _slow = _fast = 0; }
+    public void StartSweep() { _sweepStep = 0; _sweepSeen = 0; _sweepMs.Clear(); SweepReport = null; _scale = SweepScales[0]; _governor.Reset(SweepScales[0], settle: false); }
 
     void Sweep()
     {
@@ -335,7 +341,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _sweepMs.Sort(); _sweepMedians[_sweepStep] = _sweepMs[_sweepMs.Count / 2];
         _sweepMs.Clear(); _sweepSeen = 0;
         if (++_sweepStep < SweepScales.Length) { _scale = SweepScales[_sweepStep]; return; }
-        _sweepStep = -1; _scale = 1f; _slow = _fast = 0;  // the governor takes over again, from the top
+        _sweepStep = -1; _scale = 1f; _governor.Reset(1f, settle: true);  // resume after in-flight timestamps and resized targets settle
         SweepReport = Fit();
     }
 
@@ -408,7 +414,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
 
     void Release()
     {
-        _sweepStep = -1;
+        _sweepStep = -1; _scale = 1f; _governor.Reset(1f, settle: false);
         foreach (var t in _timers) { t.end?.Dispose(); t.start?.Dispose(); t.disjoint?.Dispose(); }
         Array.Clear(_timers);
         Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out); Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder);

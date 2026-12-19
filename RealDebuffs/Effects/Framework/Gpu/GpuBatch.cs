@@ -34,6 +34,18 @@ public sealed class GpuBatch
     public const int StripTexels = StripRows + MaxRibbonRows * RibbonRowFloats;  // 202 rows of 1024
     public readonly Vector4[] Strips = new Vector4[StripTexels];
 
+    // Per-billow fog tiles: an 8x8 atlas of 96x96 non-MSAA sprites (768x768), emitted at the original ImGui draw call.
+    public const int MaxFogTiles = 64, FogAtlasCols = 8, FogTilePx = 96, FogAtlasPx = FogAtlasCols * FogTilePx;
+    public const int FogTilePad = 2, FogTileFloats = 7, MaxFogPalettes = 8, FogPaletteBase = 512;
+    // Tile float4s (0..447): (ox, oy, freq, seedPhase), (upx, upy, lx, ly), (side, squash, age, alphaScale),
+    // (time, ext, irregular, quadPx), (palette, styleId, 0, 0), (recolour), (parent patch bounds: u0, v0, u1, v1).
+    // Four float4 palette stops per slot occupy 512..543; the 64-tile record area ends at texel 448.
+    public readonly Vector4[] FogTiles = new Vector4[1024];
+    public int FogCount, FogPaletteCount;
+    public bool FogReady;
+    public Func<bool>? EnsureFog;
+    public Action<ImDrawListPtr, int, Vector2, Vector2, Vector2, Vector2, uint>? PlaceFogTile;
+
     public int RowCount, TubeCount, CupCount, SolidCount, DropCount, LiquidCount, LinkFilmCount;
     public int QuadCount, RibbonCount, RibbonRowCount, PoolCols;
 
@@ -46,7 +58,7 @@ public sealed class GpuBatch
 
     public void Clear()
     {
-        RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = 0;
+        RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = FogCount = FogPaletteCount = 0;
         _placed = false; _shared.Clear(); _open = -1;
         _under?.Clear();
     }
@@ -65,7 +77,7 @@ public sealed class GpuBatch
     public bool HasMain => TubeCount > 0 || SolidCount > 0 || DropCount > 0 || RibbonCount > 0;
 
     /// True if there is anything for the GPU to draw this frame.
-    public bool HasContent => HasMain || HasUnder;
+    public bool HasContent => HasMain || HasUnder || FogCount > 0;
 
     /// True if the under picture has something to draw.
     public bool HasUnder => _under != null && _under.HasStrips;
@@ -77,6 +89,131 @@ public sealed class GpuBatch
 
     /// Puts the picture into the draw list, once per frame, where the first GPU stroke sits in the draw order.
     public void PlaceOnce(ImDrawListPtr dl) { if (_placed) return; _placed = true; Place?.Invoke(dl); }
+
+    /// Slot of a 1-4 stop palette, or -1 if the ramp cannot be represented or the table is full.
+    internal int FogPalette(Palette ramp)
+    {
+        int n = ramp.StopCount;
+        if (n is < 1 or > 4) return -1;
+        Vector4 s0 = ramp.StopAt(0);
+        Vector4 s1 = n > 1 ? ramp.StopAt(1) : new(s0.X, s0.Y, s0.Z, 1f);
+        Vector4 s2 = n > 2 ? ramp.StopAt(2) : new(s1.X, s1.Y, s1.Z, 1f);
+        Vector4 s3 = n > 3 ? ramp.StopAt(3) : new(s2.X, s2.Y, s2.Z, 1f);
+        for (int i = 0; i < FogPaletteCount; i++)
+        {
+            int b = FogPaletteBase + i * 4;
+            if (FogTiles[b] == s0 && FogTiles[b + 1] == s1 && FogTiles[b + 2] == s2 && FogTiles[b + 3] == s3) return i;
+        }
+        if (FogPaletteCount >= MaxFogPalettes) return -1;
+        int slot = FogPaletteCount++;
+        int dst = FogPaletteBase + slot * 4;
+        FogTiles[dst] = s0; FogTiles[dst + 1] = s1; FogTiles[dst + 2] = s2; FogTiles[dst + 3] = s3;
+        return slot;
+    }
+
+    /// Minimum projected width eligible for a spare-capacity 2x2 upgrade.
+    internal const float FogRefineMinQuadPx = 768f;
+
+    /// Standalone fallback grid when a fog material is drawn outside SceneRenderer's frame-wide budget prepass.
+    internal static int FogSubdivisionFor(float quadPx)
+    {
+        if (!float.IsFinite(quadPx) || quadPx <= 0f) return 1;
+        return quadPx > 2304f ? 3 : quadPx > 2048f ? 2 : 1;
+    }
+
+    /// Plans per-particle grids before drawing: reserve one base tile per visible fog billow, honor the existing
+    /// large-billow tiers, then spend remaining complete 2x2 upgrades on the largest eligible billows first.
+    /// The grids stay aligned with quadSizes; counts above atlas capacity stay 1x1 for safe draw-time fallback.
+    internal static int PlanFogSubdivisions(ReadOnlySpan<float> quadSizes, Span<byte> grids)
+    {
+        int count = quadSizes.Length;
+        if (grids.Length < count) throw new ArgumentException("Grid output is shorter than the fog candidate list.", nameof(grids));
+        grids[..count].Fill(1);
+        if (count == 0) return 0;
+        if (count > MaxFogTiles) return count; // Drawing will retain painter order and CPU-fallback after the atlas fills.
+
+        Span<int> order = stackalloc int[count];
+        for (int i = 0; i < count; i++) order[i] = i;
+        // Stable insertion sort: fog candidate lists are small and this avoids per-frame comparer/list allocations.
+        for (int i = 1; i < count; i++)
+        {
+            int item = order[i];
+            float size = float.IsFinite(quadSizes[item]) ? quadSizes[item] : 0f;
+            int j = i - 1;
+            while (j >= 0)
+            {
+                float prior = float.IsFinite(quadSizes[order[j]]) ? quadSizes[order[j]] : 0f;
+                if (prior >= size) break;
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = item;
+        }
+
+        int extra = MaxFogTiles - count;
+        // Preserve the existing 3x3 intro-bloom and >2048px behavior first, always in largest-first order.
+        for (int n = 0; n < count; n++)
+        {
+            int i = order[n];
+            float size = quadSizes[i];
+            if (!float.IsFinite(size) || size <= 2048f) continue;
+            if (size > 2304f && extra >= 8) { grids[i] = 3; extra -= 8; }
+            else if (extra >= 3) { grids[i] = 2; extra -= 3; }
+        }
+
+        // Use otherwise-idle atlas capacity to refine the next-largest remaining billows. A 2x2 upgrade costs
+        // three additional slots; leave a one- or two-slot remainder unused rather than creating asymmetric patches.
+        for (int n = 0; n < count && extra >= 3; n++)
+        {
+            int i = order[n];
+            if (grids[i] != 1 || !float.IsFinite(quadSizes[i]) || quadSizes[i] < FogRefineMinQuadPx) continue;
+            grids[i] = 2;
+            extra -= 3;
+        }
+
+        int used = count;
+        for (int i = 0; i < count; i++) used += grids[i] * grids[i] - 1;
+        return used;
+    }
+
+    /// Normalized parent-field bounds for one subdivision, in [-1, 1]. Stored as (u0, v0, u1, v1).
+    internal static Vector4 FogPatchBounds(int grid, int x, int y)
+    {
+        if (grid is < 1 or > 3 || (uint)x >= (uint)grid || (uint)y >= (uint)grid)
+            throw new ArgumentOutOfRangeException(nameof(grid));
+        float u0 = -1f + 2f * x / grid, u1 = -1f + 2f * (x + 1) / grid;
+        float v0 = -1f + 2f * y / grid, v1 = -1f + 2f * (y + 1) / grid;
+        return new(u0, v0, u1, v1);
+    }
+
+    /// Checks capacity before palette allocation or any tile writes, so a parent billow can fall back atomically.
+    internal bool CanReserveFogTiles(int count) => count > 0 && count <= MaxFogTiles - FogCount;
+
+    /// Reserves every slot for one parent billow before its first patch is emitted.
+    internal bool TryReserveFogTiles(int count, out int firstSlot)
+    {
+        firstSlot = FogCount;
+        if (!CanReserveFogTiles(count)) return false;
+        FogCount += count;
+        return true;
+    }
+
+    /// Writes a previously reserved tile record. patchBounds maps this tile's image back into the parent field.
+    internal void WriteFogTile(int slot, float ox, float oy, float freq, float seedPhase,
+                               float upx, float upy, float lx, float ly,
+                               float side, float squash, float age, float alphaScale,
+                               float time, float ext, float irregular, float quadPx,
+                               int palette, int styleId, int parentSlot, int grid, Vector4 recolour, Vector4 patchBounds)
+    {
+        int i = slot * FogTileFloats;
+        FogTiles[i] = new(ox, oy, freq, seedPhase);
+        FogTiles[i + 1] = new(upx, upy, lx, ly);
+        FogTiles[i + 2] = new(side, squash, age, alphaScale);
+        FogTiles[i + 3] = new(time, ext, irregular, quadPx);
+        FogTiles[i + 4] = new(palette, styleId, parentSlot, grid);
+        FogTiles[i + 5] = recolour;
+        FogTiles[i + 6] = patchBounds;
+    }
 
     /// Slot of a liquid in this frame's table (added if new; the last slot is reused when the table is full).
     public int Liquid(in Vector4 thin, in Vector4 deep, in Vector4 look)

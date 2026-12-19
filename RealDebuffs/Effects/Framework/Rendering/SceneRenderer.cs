@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using RealDebuffs.Effects.Framework.Materials;
 
 namespace RealDebuffs.Effects.Framework;
 
@@ -11,12 +12,16 @@ public sealed class SceneRenderer
     int[] _host = new int[2048];
     int[] _coatHost = new int[16];
     IParticleMaterial?[] _material = new IParticleMaterial?[2048];
+    int[] _fogCandidateIndex = new int[64];
+    float[] _fogCandidateSize = new float[64];
+    byte[] _fogCandidateGrid = new byte[64];
 
     public void Render(ImDrawListPtr dl, EffectScene scene, Vector2 screenSize, float time, float globalAlpha)
     {
         StudioLighting.Tick(time);
         EnvironmentLighting.Refresh(time);
         var ctx = new MaterialContext(time, PixelScale(screenSize), globalAlpha, (int)screenSize.X, (int)screenSize.Y, scene.Gpu);
+        PrepareFogSubdivisions(scene, in ctx);
         MeshDraw.AbortBatch();
 
         if (!scene.Vignette.Over) DrawVignette(dl, scene, screenSize, globalAlpha);
@@ -26,6 +31,39 @@ public sealed class SceneRenderer
         if (scene.Vignette.Over) DrawVignette(dl, scene, screenSize, globalAlpha);
         DrawStrokesAndParticles(dl, scene, in ctx);
         FrameProbe.EndFrame(scene);
+    }
+
+    void PrepareFogSubdivisions(EffectScene scene, in MaterialContext ctx)
+    {
+        var particles = CollectionsMarshal.AsSpan(scene.Particles);
+        if (_fogCandidateIndex.Length < particles.Length)
+        {
+            int n = Math.Max(particles.Length, _fogCandidateIndex.Length * 2);
+            Array.Resize(ref _fogCandidateIndex, n);
+            Array.Resize(ref _fogCandidateSize, n);
+            Array.Resize(ref _fogCandidateGrid, n);
+        }
+
+        bool gpuFogReady = scene.Gpu.Ready && scene.Gpu.FogReady;
+        int count = 0;
+        for (int i = 0; i < particles.Length; i++)
+        {
+            ref var p = ref particles[i];
+            p.FogSubdivision = 0;
+            if (!gpuFogReady || p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)
+                || (p.Role != PrimitiveRole.Mist && p.MaterialName is null)
+                || scene.Materials.Particle(in p) is not ParticlePuff puff
+                || !puff.TryGetFogQuadPx(in p, in ctx, out float quadPx)) continue;
+            _fogCandidateIndex[count] = i;
+            _fogCandidateSize[count] = quadPx;
+            count++;
+        }
+
+        if (count == 0) return;
+        GpuBatch.PlanFogSubdivisions(_fogCandidateSize.AsSpan(0, count), _fogCandidateGrid.AsSpan(0, count));
+        // Only the chosen subdivision is written back; particles are still submitted later in their original order.
+        for (int i = 0; i < count; i++)
+            particles[_fogCandidateIndex[i]].FogSubdivision = _fogCandidateGrid[i];
     }
 
     static void DrawVignette(ImDrawListPtr dl, EffectScene scene, Vector2 screenSize, float globalAlpha)

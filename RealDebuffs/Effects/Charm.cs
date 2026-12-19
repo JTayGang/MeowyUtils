@@ -235,7 +235,7 @@ internal sealed class CharmMaterials : IMaterialPack
             new ParticlePuff.Look(
                 Warm: Pack(0.72f, 0.26f, 0.47f), Cool: 0, CoolSpan: 0f,
                 GrowFrom: 0.80f, GrowBy: 0.28f, FadeIn: 0.20f, FadeOutAt: 0.72f,
-                Alpha: 0.50f, Squash: 0.74f, Irregular: 0.30f, MinSize: 6f, Ramp: CharmColor.Fog),
+                Alpha: 0.50f, Squash: 0.74f, Irregular: 0.30f, MinSize: 6f, Ramp: CharmColor.Fog, GpuTile: true, FogStyle: 1),
             new StrokeEmission(Role: PrimitiveRole.Mist,
                 DensityPer100px: 0.30f,
                 SpeedMin: 5f, SpeedMax: 12f,

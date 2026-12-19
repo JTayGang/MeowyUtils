@@ -1,5 +1,6 @@
 // The one GPU pass: swept tubes, tube-attached cups, solids (drops, chain links), one surface model. Batch layout: GpuBatch.cs. Entry points: VSTube VSCup VSSolid PSMain VSFull PSResolve;
 // and the liquid layer (strips, at the end): VSRibbon VSQuad VSStrip PSLiquid.
+// The isolated non-MSAA fog-tile pass: VSFog PSFog.
 // Space: pixels, x right, y down, z toward the viewer, orthographic.
 
 #define PI  3.14159265
@@ -24,6 +25,7 @@ Texture2D<float4> Cups   : register(t2);
 Texture2D<float4> Solids : register(t3);
 Texture2D<float4> Film   : register(t4);
 Texture2D<float4> Strips : register(t6);  // the liquid layer: pool tables, quads, ribbons (GpuBatch strips)
+Texture2D<float4> FogData : register(t7);  // per-billow fog metadata and palette stops
 
 float4 Fetch(Texture2D<float4> t, uint i) { return t.Load(int3(i & 1023u, i >> 10, 0)); }
 
@@ -1866,4 +1868,302 @@ float4 PSLiquid(V2P i) : SV_Target
     if (k == 11u) return QuadPixel(i);
     if (k == 12u) return PoolBody(i);   // real branches: ?: runs both sides, and each side may discard
     return PoolSurface(i);
+}
+
+// ---- fog tiles: 8x8 atlas of 96x96 non-MSAA curl-advected atmospheric billow sprites ----
+
+#define FOG_TILE_PX     96.0
+#define FOG_ATLAS_COLS  8.0
+#define FOG_ATLAS_PX    768.0
+#define FOG_TILE_PAD    2.0
+#define FOG_TILE_FLOATS 7u
+#define FOG_PAL_BASE    512u
+
+struct FogV2P
+{
+    float4 pos                : SV_Position;
+    float2 s                  : TEXCOORD0;
+    nointerpolation uint slot : TEXCOORD1;
+};
+
+static const float2 FogGrad16[16] =
+{
+    float2( 1.0000000,  0.0000000), float2( 0.9238795,  0.3826834),
+    float2( 0.7071068,  0.7071068), float2( 0.3826834,  0.9238795),
+    float2( 0.0000000,  1.0000000), float2(-0.3826834,  0.9238795),
+    float2(-0.7071068,  0.7071068), float2(-0.9238795,  0.3826834),
+    float2(-1.0000000,  0.0000000), float2(-0.9238795, -0.3826834),
+    float2(-0.7071068, -0.7071068), float2(-0.3826834, -0.9238795),
+    float2( 0.0000000, -1.0000000), float2( 0.3826834, -0.9238795),
+    float2( 0.7071068, -0.7071068), float2( 0.9238795, -0.3826834),
+};
+
+float FogSmoothRange(float e0, float e1, float x) { return Smooth((x - e0) / max(e1 - e0, 1e-5)); }
+
+uint FogHash(uint h)
+{
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+float2 FogG2(int x, int y) { return FogGrad16[FogHash(Lattice(x, y)) & 15u]; }
+
+// 2D simplex noise returning (value in ~[-1, 1], d/dx, d/dy); 100.0 normalizes the (0.5 - r^2)^4 kernel with unit gradients.
+float3 FogSimplexGrad(float2 p)
+{
+    const float K1 = 0.366025404;
+    const float K2 = 0.211324865;
+    float2 i = floor(p + (p.x + p.y) * K1);
+    float2 a = p - i + (i.x + i.y) * K2;
+    float m = step(a.y, a.x);
+    float2 o = float2(m, 1.0 - m);
+    float2 b = a - o + K2;
+    float2 c = a - 1.0 + 2.0 * K2;
+
+    float3 h = max(0.5 - float3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
+    float3 h2 = h * h;
+    float3 h3 = h2 * h;
+    float3 h4 = h2 * h2;
+
+    int ix = (int)i.x, iy = (int)i.y;
+    int ox = (int)o.x, oy = (int)o.y;
+    float2 g0 = FogG2(ix, iy);
+    float2 g1 = FogG2(ix + ox, iy + oy);
+    float2 g2 = FogG2(ix + 1, iy + 1);
+
+    float3 d = float3(dot(a, g0), dot(b, g1), dot(c, g2));
+    float val = dot(h4, d);
+    float2 grad = h4.x * g0 - 8.0 * h3.x * d.x * a
+                + h4.y * g1 - 8.0 * h3.y * d.y * b
+                + h4.z * g2 - 8.0 * h3.z * d.z * c;
+    return float3(val, grad) * 100.0;
+}
+
+float FogSimplexVal(float2 p)
+{
+    const float K1 = 0.366025404;
+    const float K2 = 0.211324865;
+    float2 i = floor(p + (p.x + p.y) * K1);
+    float2 a = p - i + (i.x + i.y) * K2;
+    float m = step(a.y, a.x);
+    float2 o = float2(m, 1.0 - m);
+    float2 b = a - o + K2;
+    float2 c = a - 1.0 + 2.0 * K2;
+
+    float3 h = max(0.5 - float3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
+    float3 h2 = h * h;
+    float3 h4 = h2 * h2;
+
+    int ix = (int)i.x, iy = (int)i.y;
+    int ox = (int)o.x, oy = (int)o.y;
+    float3 d = float3(dot(a, FogG2(ix, iy)), dot(b, FogG2(ix + ox, iy + oy)), dot(c, FogG2(ix + 1, iy + 1)));
+    return dot(h4, d) * 100.0;
+}
+
+// Softly compressed divergence-free 2D curl from an analytic simplex gradient.
+float2 FogSoftCurl(float2 g)
+{
+    float2 c = float2(g.y, -g.x);
+    return c / (3.2 + 0.45 * length(c));
+}
+
+float3 FogTintable(float3 c)
+{
+    float mx = max(c.r, max(c.g, c.b)), cap = mx * 0.84;
+    if (c.r <= c.g && c.r <= c.b) c.r = min(c.r, cap);
+    else if (c.g <= c.b) c.g = min(c.g, cap);
+    else c.b = min(c.b, cap);
+    return c;
+}
+
+float3 FogRamp(uint pal, float t)
+{
+    t = saturate(t);
+    uint b = FOG_PAL_BASE + pal * 4u;
+    float4 s0 = Fetch(FogData, b), s1 = Fetch(FogData, b + 1u), s2 = Fetch(FogData, b + 2u), s3 = Fetch(FogData, b + 3u);
+    if (t <= s1.w) return lerp(s0.rgb, s1.rgb, saturate((t - s0.w) / max(s1.w - s0.w, 1e-5)));
+    if (t <= s2.w) return lerp(s1.rgb, s2.rgb, saturate((t - s1.w) / max(s2.w - s1.w, 1e-5)));
+    return lerp(s2.rgb, s3.rgb, saturate((t - s2.w) / max(s3.w - s2.w, 1e-5)));
+}
+
+FogV2P VSFog(uint vid : SV_VertexID)
+{
+    FogV2P o = (FogV2P)0;
+    o.pos = Cull();
+    uint slot = vid / 6u, lv = vid % 6u;
+    if (slot >= 64u) return o;
+    uint col = slot & 7u, row = slot >> 3u;
+    uint2 g = Corner(lv, 0u, 0u);
+    float gx = (float)g.x, gy = (float)g.y;
+    float4 t3 = Fetch(FogData, slot * FOG_TILE_FLOATS + 3u);
+    float4 patch = Fetch(FogData, slot * FOG_TILE_FLOATS + 6u);  // parent field bounds: u0, v0, u1, v1
+    float2 px = float2((float)col * FOG_TILE_PX + gx * FOG_TILE_PX, (float)row * FOG_TILE_PX + gy * FOG_TILE_PX);
+    o.pos = float4(px.x * (2.0 / FOG_ATLAS_PX) - 1.0, 1.0 - px.y * (2.0 / FOG_ATLAS_PX), 0.0, 1.0);
+
+    // AddImageQuad samples only the tile interior [pad, tile-pad]. Map that region exactly to the
+    // requested parent-field subrange; the two-pixel border extrapolates the same continuous field
+    // so bilinear filtering cannot expose seams between adjacent patches.
+    float2 interior = (float2(gx, gy) * FOG_TILE_PX - FOG_TILE_PAD) / (FOG_TILE_PX - 2.0 * FOG_TILE_PAD);
+    o.s = lerp(patch.xy, patch.zw, interior) * t3.y;
+    o.slot = slot;
+    return o;
+}
+
+float4 PSFog(FogV2P i) : SV_Target
+{
+    uint base = i.slot * FOG_TILE_FLOATS;
+    float4 t0 = Fetch(FogData, base + 0u);  // ox, oy, freq, seedPhase
+    float4 t1 = Fetch(FogData, base + 1u);  // upx, upy, lx, ly
+    float4 t2 = Fetch(FogData, base + 2u);  // side, squash, age, alphaScale
+    float4 t3 = Fetch(FogData, base + 3u);  // time, ext, irregular, quadPx
+    float4 t4 = Fetch(FogData, base + 4u);  // palette, styleId, parentFirstSlot, subdivisionGrid
+    float4 ov = Fetch(FogData, base + 5u);  // recolour (hue, sat, valuePower, valueScale)
+
+    float2 oxoy = t0.xy;
+    float freq = t0.z;
+    float seedPh = t0.w;
+    float2 up = t1.xy / max(length(t1.xy), 1e-5);
+    float2 right = float2(-up.y, up.x);
+    float2 lLocal = t1.zw;
+    float side = t2.x;
+    float squash = max(t2.y, 0.01);
+    float alphaScale = t2.w;
+    float time = t3.x;
+    float ext = t3.y;
+    float irregular = t3.z;
+    uint pal = (uint)(t4.x + 0.5);
+    bool isCharm = t4.y > 0.5;
+
+    float2 s = i.s;
+    float2 sPhys = float2(s.x, s.y * squash);
+    float hCoord = dot(sPhys, right);
+    float vCoord = dot(sPhys, up);
+    float hShifted = isCharm ? hCoord + sin(vCoord * 2.1 + seedPh - time * 0.14) * 0.14 : hCoord;
+
+    float2 anisoM = isCharm ? float2(1.48, 0.64) : float2(0.72, 1.44);
+    float macroScale = (isCharm ? 0.92 : 0.88) * freq;
+    float midScale = (isCharm ? 1.90 : 1.78) * freq;
+    float wispScale = (isCharm ? 3.60 : 3.10) * freq;
+
+    float2 tMacro = isCharm
+        ? float2(0.018 * sin(seedPh), -0.052) * time
+        : float2(0.026 * cos(seedPh) + 0.012, 0.006 * sin(seedPh)) * time;
+    float2 tMid = isCharm
+        ? float2(0.014 * sin(seedPh * 1.7), -0.098) * time
+        : float2(0.038 * cos(seedPh * 1.3), -0.010) * time;
+    float2 tWisp = isCharm
+        ? float2(0.022 * cos(seedPh * 2.3), -0.155) * time
+        : float2(0.050, 0.014 * sin(seedPh * 2.1)) * time;
+
+    float2 lv = float2(dot(lLocal, right), dot(lLocal, up)) * anisoM;
+    float2 lAniso = lv / max(length(lv), 1e-5);
+
+    float2 flow = float2(hShifted, vCoord) * anisoM;
+    float2 pMacro = flow * macroScale + oxoy + tMacro;
+    float3 g1 = FogSimplexGrad(pMacro);
+    float2 curl1 = FogSoftCurl(g1.yz);
+
+    float warp1 = isCharm ? 0.72 : 0.50;
+    float riseFan = isCharm ? FogSmoothRange(-0.75, 0.90, vCoord) * 0.28 : 0.0;
+    float2 pMid = flow * midScale + oxoy * 1.37 + tMid + curl1 * (warp1 + riseFan);
+    float3 g2 = FogSimplexGrad(pMid);
+    float2 curl2 = FogSoftCurl(g2.yz);
+
+    float warp2 = isCharm ? 0.48 : 0.30;
+    float2 pWisp = flow * wispScale + oxoy * 2.13 + tWisp + curl1 * (warp1 * 0.65) + curl2 * (warp2 + riseFan * 0.5);
+    float2 fw = fwidth(pWisp);
+    float wispAa = FogSmoothRange(0.85, 2.4, max(fw.x, fw.y));
+    float wispFade = 1.0 - 0.65 * wispAa;
+    float3 g3 = FogSimplexGrad(pWisp);
+
+    // Cohesive tile-aligned envelope warp (curl vectors mapped from (right, up) into tile-local coords).
+    float2 curlScreen = right * curl1.x + up * curl1.y;
+    float2 curl2Screen = right * curl2.x + up * curl2.y;
+    float2 envWarp = (curlScreen * 0.26 + curl2Screen * (isCharm ? 0.12 : 0.10)) * (0.75 + 0.55 * irregular);
+    envWarp.y /= max(squash, 0.35);
+    float2 u = s + envWarp;
+    float rEnv = length(u);
+
+    float guard = 1.0 - FogSmoothRange(ext - 0.20, ext - 0.01, max(abs(s.x), abs(s.y)));
+    float env = (1.0 - FogSmoothRange(isCharm ? 0.24 : 0.22, isCharm ? 1.07 : 1.08, rEnv)) * guard;
+
+    float dMacro = FogSmoothRange(-0.55, 0.65, g1.x);
+    float dMid = FogSmoothRange(-0.55, 0.65, g2.x);
+    float dWisp = FogSmoothRange(-0.55, 0.65, g3.x);
+    float wispRibbon = pow(max(1.0 - abs(g3.x), 1e-6), 1.5) * wispFade;
+    float midRibbon = pow(max(1.0 - abs(g2.x), 1e-6), 1.25);
+
+    float edgeBand = FogSmoothRange(0.24, 0.98, rEnv);
+    float rawD;
+    float wispAdd;
+    if (isCharm)
+    {
+        float body = 0.58 * dMacro + 0.28 * dMid + 0.14 * dWisp * wispFade;
+        float curlVeil = (0.55 * midRibbon + 0.45 * wispRibbon) * (0.45 + 0.55 * FogSmoothRange(0.24, 0.88, dMacro + 0.20));
+        rawD = FogSmoothRange(0.08, 0.85, body + 0.24 * curlVeil)
+             * (1.0 - edgeBand * (0.50 - 0.44 * curlVeil))
+             * lerp(0.62, 1.0, FogSmoothRange(0.16, 0.80, dMacro * 0.72 + midRibbon * 0.28));
+        wispAdd = curlVeil;
+    }
+    else
+    {
+        float body = 0.60 * dMacro + 0.28 * dMid + 0.12 * dWisp * wispFade;
+        float mistWisp = (0.48 * dWisp + 0.52 * wispRibbon) * wispFade;
+        rawD = FogSmoothRange(0.14, 0.84, body + 0.10 * mistWisp)
+             * (1.0 - edgeBand * (0.54 - 0.42 * mistWisp));
+        wispAdd = mistWisp;
+    }
+
+    float dMacroL = dot(g1.yz, lAniso);
+    float dMidL = dot(g2.yz, lAniso);
+    float shStep = isCharm ? 0.56 : 0.64;
+    float shK = isCharm ? 2.10 : 1.85;
+    float shMacro = FogSimplexVal(pMacro + lAniso * shStep);
+    float occ = max(0.0, (shMacro - g1.x) * 1.45) + max(0.0, -dMidL) * 0.24 + max(0.0, rawD - 0.22) * 0.30 * (1.0 - max(0.0, dMacroL));
+    float shadowVis = exp(-occ * shK);
+
+    float od = rawD * env * (isCharm ? 1.65 : 1.75);
+    float trans = exp(-od * (isCharm ? 1.06 : 1.15));
+    float thick = (1.0 - trans) * guard;
+    float powder = 1.0 - exp(-od * (isCharm ? 2.45 : 2.05));
+
+    float macroPos = dot(u, lLocal);
+    float lightGrad = saturate(0.5 + 0.40 * dMacroL + 0.24 * dMidL);
+    float edgeScatter = thick * exp(-od * (isCharm ? 0.68 : 0.78)) * (0.35 + 0.65 * saturate(0.5 + 0.5 * macroPos));
+
+    float lit;
+    if (isCharm)
+    {
+        lit = saturate(0.08 + 0.74 * shadowVis * lerp(1.0, 0.40 + 0.90 * powder, 0.52) * (0.32 + 0.68 * lightGrad)
+                       + 0.36 * edgeScatter + 0.18 * side * macroPos + 0.16 * wispAdd * (0.28 + 0.72 * shadowVis));
+    }
+    else
+    {
+        lit = saturate(0.08 + 0.72 * shadowVis * lerp(1.0, 0.46 + 0.78 * powder, 0.44) * (0.36 + 0.64 * lightGrad)
+                       + 0.35 * edgeScatter + 0.16 * side * macroPos + 0.08 * wispAdd * shadowVis);
+    }
+
+    float3 col = FogRamp(pal, lit * (0.72 + 0.28 * saturate(thick * 1.8)));
+    if (ov.w > 0.0)
+    {
+        col = Recolour(FogTintable(max(col, float3(1e-4, 1e-4, 1e-4))), ov, false);
+    }
+    else if (isCharm)
+    {
+        float peach = clamp(FogSmoothRange(0.60, 0.98, lit) * 0.42 + max(0.0, 1.0 - rawD * 1.35) * 0.14 * saturate(0.5 + 0.5 * macroPos), 0.0, 0.44);
+        col = lerp(col, float3(1.00, 0.86, 0.72), peach);
+        float plum = clamp((1.0 - lit) * (1.0 - lit) * 0.34, 0.0, 0.26);
+        col = lerp(col, float3(0.36, 0.08, 0.28), plum);
+    }
+    else
+    {
+        float pearl = FogSmoothRange(0.58, 0.98, lit) * 0.30;
+        col = lerp(col, float3(0.97, 0.97, 1.00), pearl);
+        float slate = clamp((1.0 - lit) * (1.0 - lit) * 0.38, 0.0, 0.30);
+        col = lerp(col, float3(0.34, 0.37, 0.54), slate);
+    }
+
+    return float4(col, saturate(alphaScale * thick));
 }

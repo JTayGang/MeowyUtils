@@ -56,6 +56,8 @@ public sealed class EffectManager
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
     private readonly GpuRenderer _gpu;
+    private readonly Func<bool> _ensureFog;
+    private readonly Action<ImDrawListPtr, int, Vector2, Vector2, Vector2, Vector2, uint> _placeFog;
     private Vector2 _gpuSize;
 
     internal EffectManager(
@@ -65,6 +67,8 @@ public sealed class EffectManager
         CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu)
     {
         _gpu = gpu;
+        _ensureFog = _gpu.EnsureFogAtlas;
+        _placeFog = PlaceFog;
         _order = effects.ToArray();
         _clientState = clientState;
         _objectTable = objectTable;
@@ -202,6 +206,9 @@ public sealed class EffectManager
 
         _shed.Update(_scene, time, dt);
         _scene.Gpu.Ready = _gpu.Prepare((int)screenSize.X, (int)screenSize.Y);
+        _scene.Gpu.FogReady = _scene.Gpu.Ready && _gpu.FogAvailable;
+        _scene.Gpu.EnsureFog = _ensureFog;
+        _scene.Gpu.PlaceFogTile = _placeFog;
         _scene.Gpu.Place = PlaceGpu; _scene.Gpu.Under.Place = PlaceGpuUnder; _gpuSize = screenSize;
         _renderer.Render(dl, _scene, screenSize, time, _config.GlobalIntensity);
         if (_scene.Gpu.Ready && _scene.Gpu.HasContent) _gpu.Render(_scene.Gpu, StudioLighting.Current, time);
@@ -210,10 +217,30 @@ public sealed class EffectManager
     void PlaceGpu(ImDrawListPtr dl) => dl.AddImage(_gpu.Texture, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
     void PlaceGpuUnder(ImDrawListPtr dl) => dl.AddImage(_gpu.TextureUnder, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
 
+    /// Emits one fog-atlas tile at the original particle draw location with split-alpha tint, preserving local painter order.
+    void PlaceFog(ImDrawListPtr dl, int slot, Vector2 p1, Vector2 p2, Vector2 p3, Vector2 p4, uint col)
+    {
+        var texture = _gpu.FogTexture;
+        int colIdx = slot & (GpuBatch.FogAtlasCols - 1);
+        int row = slot / GpuBatch.FogAtlasCols;
+        const float invAtlas = 1f / GpuBatch.FogAtlasPx;
+        const float pad = GpuBatch.FogTilePad;
+        float x = colIdx * GpuBatch.FogTilePx;
+        float y = row * GpuBatch.FogTilePx;
+        var uv1 = new Vector2((x + pad) * invAtlas, (y + pad) * invAtlas);
+        var uv2 = new Vector2((x + GpuBatch.FogTilePx - pad) * invAtlas, (y + pad) * invAtlas);
+        var uv3 = new Vector2((x + GpuBatch.FogTilePx - pad) * invAtlas, (y + GpuBatch.FogTilePx - pad) * invAtlas);
+        var uv4 = new Vector2((x + pad) * invAtlas, (y + GpuBatch.FogTilePx - pad) * invAtlas);
+        dl.AddImageQuad(texture, p1, p2, p3, p4, uv1, uv2, uv3, uv4, col);
+    }
+
     /// One line for '/realdebuffs gpu': whether the GPU renderer is running, why not, and its last GPU time and render scale.
     public string GpuStatus =>
         _gpu.Error != null ? $"stopped, GPU effects are not drawn: {_gpu.Error}" :
-        $"on, {_scene.Gpu.TubeCount} tubes {_scene.Gpu.CupCount} cups, GPU {_gpu.GpuMs:0.00} ms/frame (budget {GpuRenderer.BudgetMs:0.0}), render scale {_gpu.Scale:0.00}"
+        $"on, {_scene.Gpu.TubeCount} tubes {_scene.Gpu.CupCount} cups"
+        + (_scene.Gpu.FogCount > 0 ? $", {_scene.Gpu.FogCount} fog tiles" : "")
+        + $", GPU {_gpu.GpuMs:0.00} ms/frame (budget {GpuRenderer.BudgetMs:0.0}), render scale {_gpu.Scale:0.00}"
+        + (_gpu.FogError is { } fe ? $"; fog fallback CPU ({fe})" : "")
         + (_gpu.SweepProgress is { } sp ? $"; {sp}" : "") + (_gpu.SweepReport is { } sr ? $"; {sr}" : "");
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.

@@ -410,9 +410,11 @@ internal sealed class Palette
     const int N = 256;
     readonly uint[] _lut = new uint[N];
     readonly uint[] _lutTint = new uint[N];  // the same ramp, lifted off grey (see IceColor.Tintable)
+    readonly (float T, float R, float G, float B)[] _stops;
 
     public Palette(params (float T, float R, float G, float B)[] stops)
     {
+        _stops = stops;
         for (int i = 0; i < N; i++)
         {
             float t = i / (float)(N - 1);
@@ -425,6 +427,10 @@ internal sealed class Palette
             _lutTint[i] = IceColor.Tintable(_lut[i]);
         }
     }
+
+    /// Original colour stops, exposed for per-pixel GPU ramp evaluation.
+    public int StopCount => _stops.Length;
+    public Vector4 StopAt(int i) { var s = _stops[i]; return new(s.R, s.G, s.B, s.T); }
 
     /// Opaque colour at a 0..1 position (NaN = 0); lifted off grey under a colour override so it recolours smoothly.
     public uint Sample(float t)

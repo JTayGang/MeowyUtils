@@ -472,13 +472,13 @@ public sealed class ParticleSpark : IParticleMaterial
 /// A rimless soft puff: smoke, mist, dust and miasma are one mesh with different Looks; a Look with a Ramp draws as a lit, noise-shaped billow.
 public sealed class ParticlePuff : IParticleMaterial
 {
-    /// Colour runs Warm to Cool over CoolSpan (0 = Warm); radius = Size*(GrowFrom + GrowBy*smooth(age)); with a Ramp, Variant = squash %, Rotation = stretch.
+    /// Colour runs Warm to Cool over CoolSpan (0 = Warm); radius = Size*(GrowFrom + GrowBy*smooth(age)); with a Ramp, Variant = squash %, Rotation = stretch, FogStyle selects GPU fog profile (0 = pearl/Amnesia, 1 = rose/Charm).
     internal readonly record struct Look(
         uint Warm, uint Cool, float CoolSpan,
         float GrowFrom, float GrowBy,
         float FadeIn, float FadeOutAt,
         float Alpha, float Squash, float Irregular, float MinSize,
-        uint Highlight = 0, float Thin = 0f, bool LitFromBelow = false, Palette? Ramp = null);
+        uint Highlight = 0, float Thin = 0f, bool LitFromBelow = false, Palette? Ramp = null, bool GpuTile = false, int FogStyle = 0);
 
     public static readonly ParticlePuff Smoke = new("particle.smoke", new[] { "smoke", "smog", "soot" },
         new Look(Warm: Pack(0.30f, 0.125f, 0.055f), Cool: Pack(0.055f, 0.050f, 0.055f), CoolSpan: 0.55f,
@@ -543,6 +543,25 @@ public sealed class ParticlePuff : IParticleMaterial
     public string[] NaturalLanguageWords { get; }
     public ReadOnlySpan<StrokeEmission> Emissions => _emissions;
 
+    /// Returns the same projected fog-quad width used by Draw, allowing SceneRenderer to budget atlas refinement before painter-order submission.
+    internal bool TryGetFogQuadPx(in ParticlePrimitive p, in MaterialContext ctx, out float quadPx)
+    {
+        quadPx = 0f;
+        ref readonly Look L = ref _look;
+        if (!L.GpuTile || L.Ramp is null || p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)) return false;
+        float k = p.Brightness * ctx.Alpha;
+        if (k <= 0.003f || p.Size <= L.MinSize || !float.IsFinite(k) || !float.IsFinite(p.Size)) return false;
+        float age = p.AgeRatio;
+        float radius = p.Size * (L.GrowFrom + L.GrowBy * Smooth(age));
+        float fade = (L.FadeIn > 0f ? Min(age / L.FadeIn, 1f) : 1f)
+                   * (L.FadeOutAt < 1f ? 1f - Smooth((age - L.FadeOutAt) / (1f - L.FadeOutAt)) : 1f);
+        float alpha = k * fade * L.Alpha * (1f - L.Thin * Smooth(age));
+        float ext = 1f + L.Irregular * 0.6f;
+        quadPx = 2f * radius * ext;
+        return alpha > 0.002f && radius > L.MinSize && float.IsFinite(alpha)
+            && float.IsFinite(quadPx) && quadPx > 0f && float.IsFinite(p.Rotation);
+    }
+
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
@@ -558,7 +577,9 @@ public sealed class ParticlePuff : IParticleMaterial
 
         if (L.Ramp is { } ramp)
         {
-            Billow(dl, in p, in ctx, ramp, radius, a, p.Variant > 0 ? p.Variant * 0.01f : L.Squash, L.Irregular, ctx.Time);
+            float squash = p.Variant > 0 ? p.Variant * 0.01f : L.Squash;
+            if (!L.GpuTile || !TryDrawFogTile(dl, in p, in ctx, ramp, radius, a, squash, L.Irregular, ctx.Time, L.FogStyle))
+                Billow(dl, in p, in ctx, ramp, radius, a, squash, L.Irregular, ctx.Time);
             return;
         }
 
@@ -574,6 +595,80 @@ public sealed class ParticlePuff : IParticleMaterial
             Vector2 toLight = L.LitFromBelow ? new Vector2(0f, 0.85f) : new Vector2(StudioLighting.Key.X, StudioLighting.Key.Y);
             Blob(dl, pos + toLight * (radius * 0.30f), uv, L.Highlight, a, 0.85f, radius * 0.70f, rot + 1.3f, L.Squash, p.Seed + 77, L.Irregular - 0.1f);
         }
+    }
+
+    static bool TryDrawFogTile(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx, Palette ramp,
+                               float radius, float alpha, float squash, float irregular, float time, int fogStyle)
+    {
+        // Owner-scoped to Amnesia and Charm; custom material overrides on other effects stay on CPU Billow.
+        if (p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)) return false;
+        var gpu = ctx.Gpu;
+        if (gpu is not { Ready: true, FogReady: true } || gpu.PlaceFogTile is not { } place) return false;
+        if (!(alpha > 0f) || !(radius > 0f) || !float.IsFinite(alpha) || !float.IsFinite(radius)
+            || !float.IsFinite(squash) || squash < 0.01f || !float.IsFinite(irregular) || !float.IsFinite(time) || !float.IsFinite(p.Rotation))
+            return false;
+        if (gpu.EnsureFog is not { } ensure || !ensure()) return false;
+
+        float cosR = Cos(p.Rotation), sinR = Sin(p.Rotation);
+        // Bounded per-billow offsets keep float32 precision intact at arbitrarily large session times.
+        float ox = HashRange(p.Seed + 14, 0f, 64f);
+        float oy = HashRange(p.Seed + 15, 0f, 64f);
+        float freq = HashRange(p.Seed + 16, 0.95f, 1.45f);
+        float seedPhase = Hash01(p.Seed + 12) * Tau;
+
+        // Screen-up (-Y) mapped into tile-local un-squashed axes so stratification/curls stay world-oriented.
+        float upx = -sinR, upy = -cosR;
+
+        Vector2 toLight = new(StudioLighting.Key.X, StudioLighting.Key.Y);
+        float projected = toLight.Length();
+        float side = Saturate(projected * 1.35f);
+        toLight = projected > 1e-3f ? toLight / projected : new Vector2(0f, -1f);
+        float lx = toLight.X * cosR + toLight.Y * sinR;
+        float ly = -toLight.X * sinR + toLight.Y * cosR;
+
+        float ext = 1f + irregular * 0.6f;
+        float quadPx = 2f * radius * ext;
+        if (!float.IsFinite(ext) || ext <= 0f || !float.IsFinite(quadPx) || quadPx <= 0f || !float.IsFinite(p.AgeRatio)
+            || !float.IsFinite(side) || !float.IsFinite(lx) || !float.IsFinite(ly)) return false;
+
+        // Subdivide only large billows. Every patch samples a continuous window of the same parent fog field.
+        int grid = p.FogSubdivision is >= 1 and <= 3 ? p.FogSubdivision : GpuBatch.FogSubdivisionFor(quadPx);
+        int tileCount = grid * grid;
+        if (!gpu.CanReserveFogTiles(tileCount)) return false;
+
+        int palette = gpu.FogPalette(ramp);
+        if (palette < 0) return false;
+
+        // Split-alpha: put the billow's macro alpha byte into ImGui vertex colour and rescale the atlas alpha to preserve fidelity on faint billows.
+        int ab = Math.Clamp((int)Ceiling(alpha * 255f), 1, 255);
+        float aVert = ab / 255f;
+        float alphaScale = alpha / aVert;
+        if (!float.IsFinite(alphaScale)) return false;
+        uint col = ((uint)ab << 24) | 0x00FFFFFFu;
+
+        if (!gpu.TryReserveFogTiles(tileCount, out int firstSlot)) return false;
+
+        Vector2 center = p.DrawPos;
+        Vector2 rx = new Vector2(cosR, sinR) * (radius * ext);
+        Vector2 ry = new Vector2(-sinR, cosR) * (radius * ext * squash);
+
+        // Reserve-all-before-write means atlas exhaustion always falls back to the complete CPU billow, never half a puff.
+        for (int y = 0; y < grid; y++)
+        for (int x = 0; x < grid; x++)
+        {
+            Vector4 patch = GpuBatch.FogPatchBounds(grid, x, y);
+            int slot = firstSlot + y * grid + x;
+            gpu.WriteFogTile(slot, ox, oy, freq, seedPhase, upx, upy, lx, ly,
+                             side, squash, p.AgeRatio, alphaScale,
+                             time, ext, irregular, quadPx, palette, fogStyle, firstSlot, grid, ColorOverrideParams, patch);
+
+            Vector2 p1 = center + rx * patch.X + ry * patch.Y;
+            Vector2 p2 = center + rx * patch.Z + ry * patch.Y;
+            Vector2 p3 = center + rx * patch.Z + ry * patch.W;
+            Vector2 p4 = center + rx * patch.X + ry * patch.W;
+            place(dl, slot, p1, p2, p3, p4, col);
+        }
+        return true;
     }
 
     // The billow: a polar mesh whose warped-noise folds are lit by the shared environment key.

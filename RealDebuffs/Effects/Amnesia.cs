@@ -280,7 +280,7 @@ internal sealed class MemoryMaterials : IMaterialPack
             new ParticlePuff.Look(
                 Warm: Pack(0.84f, 0.86f, 0.96f), Cool: 0, CoolSpan: 0f,
                 GrowFrom: 0.80f, GrowBy: 0.28f, FadeIn: 0.20f, FadeOutAt: 0.72f,
-                Alpha: 0.56f, Squash: 0.78f, Irregular: 0.30f, MinSize: 6f, Ramp: MemoryColor.Fog),
+                Alpha: 0.56f, Squash: 0.78f, Irregular: 0.30f, MinSize: 6f, Ramp: MemoryColor.Fog, GpuTile: true),
             new StrokeEmission(Role: PrimitiveRole.Mist,
                 DensityPer100px: 0.30f,
                 SpeedMin: 5f, SpeedMax: 12f,

@@ -28,8 +28,13 @@ internal sealed unsafe class GpuRenderer : IDisposable
     readonly IDalamudPluginInterface _pi;
     ID3D11Device? _device;
     ID3D11DeviceContext? _immediate, _deferred;
-    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull, _vsRibbon, _vsQuad, _vsStrip;
-    ID3D11PixelShader? _ps, _psResolve, _psLiquid;
+    ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull, _vsRibbon, _vsQuad, _vsStrip, _vsFog;
+    ID3D11PixelShader? _ps, _psResolve, _psLiquid, _psFog;
+    ID3D11Texture2D? _fogData, _fogAtlas;
+    ID3D11ShaderResourceView? _fogDataSrv, _fogAtlasSrv;
+    ID3D11ShaderResourceView[]? _fogDataSrvArr;
+    ID3D11RenderTargetView? _fogAtlasRtv;
+    bool _fogFailed;
     readonly ID3D11Texture2D?[] _data = new ID3D11Texture2D?[5];            // rows, tubes, cups, solids, film
     readonly ID3D11ShaderResourceView?[] _dataSrv = new ID3D11ShaderResourceView?[5];
     static readonly uint[] DataHeight = { 16, 1, 6, 28, 16 };   // the solids' 12 rows, then the drops' 16
@@ -82,6 +87,13 @@ internal sealed unsafe class GpuRenderer : IDisposable
         get { nint p = _outUnderSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
     }
 
+    public bool FogAvailable => !_fogFailed && _vsFog != null && _psFog != null;
+    public string? FogError { get; private set; }
+    public ImTextureID FogTexture
+    {
+        get { nint p = _fogAtlasSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
+    }
+
     /// Creates or resizes everything for this screen size. False = GPU effects are not drawn (the reason is in Error).
     public bool Prepare(int w, int h)
     {
@@ -103,15 +115,20 @@ internal sealed unsafe class GpuRenderer : IDisposable
         if (_device == null || _out == null) return;
         var imm = _immediate!;
         Poll(imm);
-        Frame(imm, _frameBody!, rig, time, 0f, 0f);
-        Frame(imm, _frameShadow!, rig, time, 1f, 0f);
-        Frame(imm, _frameOver!, rig, time, 0f, 1f);
-        fixed (Vector4* m = _materialTable) imm.UpdateSubresource(_materials!, 0u, null, (IntPtr)m, 0u, 0u);
+        if (b.HasUnder || b.HasMain)
+        {
+            Frame(imm, _frameBody!, rig, time, 0f, 0f);
+            Frame(imm, _frameShadow!, rig, time, 1f, 0f);
+            Frame(imm, _frameOver!, rig, time, 0f, 1f);
+            fixed (Vector4* m = _materialTable) imm.UpdateSubresource(_materials!, 0u, null, (IntPtr)m, 0u, 0u);
+        }
 
         int? slot = NextTimer();
         if (slot is int s0) { imm.Begin(_timers[s0].disjoint); imm.End(_timers[s0].start); }
         if (b.HasUnder) RenderPicture(b.Under, _outUnderRtv!, true);
         if (b.HasMain) RenderPicture(b, _outRtv!, false);
+        if (b.FogCount > 0 && _fogAtlasRtv != null && _fogData != null && _fogDataSrvArr != null && _vsFog != null && _psFog != null)
+            RenderFogAtlas(b);
         if (slot is int s1) { imm.End(_timers[s1].end); imm.End(_timers[s1].disjoint); _timers[s1].pending = true; }
     }
 
@@ -222,6 +239,53 @@ internal sealed unsafe class GpuRenderer : IDisposable
 
     // ---- setup ----
 
+    /// Lazily allocates the non-MSAA atlas and float metadata texture; failure leaves the CPU billow fallback available.
+    public bool EnsureFogAtlas()
+    {
+        if (_fogFailed || _device == null || _vsFog == null || _psFog == null) return false;
+        if (_fogAtlas != null && _fogAtlasRtv != null && _fogAtlasSrv != null && _fogData != null && _fogDataSrv != null) return true;
+        try
+        {
+            _fogData = _device.CreateTexture2D(Format.R32G32B32A32_Float, (uint)Wide, 1u, arraySize: 1, mipLevels: 1,
+                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+            _fogDataSrv = _device.CreateShaderResourceView(_fogData, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
+            _fogDataSrvArr = new[] { _fogDataSrv! };
+            _fogAtlas = _device.CreateTexture2D(Format.R8G8B8A8_UNorm, (uint)GpuBatch.FogAtlasPx, (uint)GpuBatch.FogAtlasPx, arraySize: 1, mipLevels: 1,
+                initialData: null, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget, usage: ResourceUsage.Default);
+            _fogAtlasSrv = _device.CreateShaderResourceView(_fogAtlas, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
+            _fogAtlasRtv = _device.CreateRenderTargetView(_fogAtlas, new RenderTargetViewDescription(RenderTargetViewDimension.Texture2D, Format.R8G8B8A8_UNorm));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            FogError = ex.GetBaseException().Message;
+            Drop(ref _fogAtlasRtv); Drop(ref _fogAtlasSrv); Drop(ref _fogAtlas);
+            Drop(ref _fogDataSrv); Drop(ref _fogData); _fogDataSrvArr = null;
+            _fogFailed = true;
+            return false;
+        }
+    }
+
+    void RenderFogAtlas(GpuBatch b)
+    {
+        var imm = _immediate!; var ctx = _deferred!;
+        UploadRows(imm, _fogData!, b.FogTiles, 0, Wide);
+        ctx.ClearRenderTargetView(_fogAtlasRtv!, new Color4(0f, 0f, 0f, 0f));
+        ctx.OMSetRenderTargets(_fogAtlasRtv!, null);
+        ctx.RSSetViewport(0f, 0f, GpuBatch.FogAtlasPx, GpuBatch.FogAtlasPx);
+        ctx.RSSetState(_raster);
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        ctx.OMSetBlendState(_opaque);
+        ctx.OMSetDepthStencilState(_depthOff);
+        ctx.VSSetShader(_vsFog); ctx.PSSetShader(_psFog);
+        ctx.VSSetShaderResources(7, _fogDataSrvArr!);
+        ctx.PSSetShaderResources(7, _fogDataSrvArr!);
+        ctx.Draw((uint)b.FogCount * 6, 0);
+        ctx.VSUnsetShaderResources(7, 1); ctx.PSUnsetShaderResources(7, 1); ctx.UnsetRenderTargets();
+        using ID3D11CommandList list = ctx.FinishCommandList(false);
+        imm.ExecuteCommandList(list, true);
+    }
+
     bool CreateDevice()
     {
         nint borrowed = _pi.UiBuilder.DeviceHandle;
@@ -245,6 +309,17 @@ internal sealed unsafe class GpuRenderer : IDisposable
         _ps = _device.CreatePixelShader(Compile(source, "PSMain", "ps_5_0"));
         _psResolve = _device.CreatePixelShader(Compile(source, "PSResolve", "ps_5_0"));
         _psLiquid = _device.CreatePixelShader(Compile(source, "PSLiquid", "ps_5_0"));
+
+        try
+        {
+            _vsFog = _device.CreateVertexShader(Compile(source, "VSFog", "vs_5_0"));
+            _psFog = _device.CreatePixelShader(Compile(source, "PSFog", "ps_5_0"));
+        }
+        catch (Exception ex)
+        {
+            FogError = ex.GetBaseException().Message;
+            Drop(ref _vsFog); Drop(ref _psFog); _fogFailed = true;
+        }
 
         for (int i = 0; i < 5; i++)
         {
@@ -420,6 +495,9 @@ internal sealed unsafe class GpuRenderer : IDisposable
         Drop(ref _msaaRtv); Drop(ref _msaaSrv); Drop(ref _msaa); Drop(ref _dsv); Drop(ref _depth); Drop(ref _outRtv); Drop(ref _outSrv); Drop(ref _out); Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder);
         Drop(ref _alphaBlend); Drop(ref _opaque); Drop(ref _depthOn); Drop(ref _depthOff); Drop(ref _raster);
         Drop(ref _frameBody); Drop(ref _frameShadow); Drop(ref _frameOver); Drop(ref _materials); Drop(ref _liquids);
+        Drop(ref _fogAtlasRtv); Drop(ref _fogAtlasSrv); Drop(ref _fogAtlas);
+        Drop(ref _fogDataSrv); Drop(ref _fogData); _fogDataSrvArr = null;
+        Drop(ref _vsFog); Drop(ref _psFog); _fogFailed = false; FogError = null;
         Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve); Drop(ref _vsRibbon); Drop(ref _vsQuad); Drop(ref _vsStrip); Drop(ref _psLiquid); Drop(ref _stripsSrv); Drop(ref _strips);
         for (int i = 0; i < 5; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
         Drop(ref _deferred); Drop(ref _device); _immediate = null; _w = _h = 0;

@@ -105,6 +105,9 @@ public struct ParticlePrimitive
     /// Material-defined sub-kind. particle.ember uses it for flame layers (0 body, 1 back, 2 front, 3 bed).
     public int Variant;
 
+    /// Render-time SpriteFog subdivision selected by SceneRenderer; 0 means use the material's standalone default.
+    internal byte FogSubdivision;
+
     /// Position with the horizontal sway applied: where the particle is actually drawn.
     public readonly Vector2 DrawPos => new(Position.X + Sway, Position.Y);
 

@@ -47,6 +47,7 @@ public class Configuration : IPluginConfiguration
     public bool UseCameraPosition = true;
     public float FontScale = 1f;
     public bool HideDuringCutscenes = true;
+    public bool HideCompassInCombat; // compass strip, Limit Break glow, target name and HP bars
 
     public Vector4 BackgroundColor = new(.05f, .04f, .03f, .82f);
     public Vector4 BorderColor = new(.48f, .42f, .27f, .92f);
@@ -87,6 +88,7 @@ public class Configuration : IPluginConfiguration
     public Vector4 TargetBarShieldColor = new(.80f, .92f, 1f, .55f);
 
     public bool ShowTargetStatuses = true;
+    public bool HideStatusesInCombat;
     public float TargetStatusIconSize = 25f;
     public int TargetStatusMaxIcons = 10;
     public bool TargetStatusIconAlignLeft;

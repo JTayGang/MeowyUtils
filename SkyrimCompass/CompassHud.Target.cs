@@ -141,6 +141,16 @@ public sealed partial class CompassHud
         return cached;
     }
 
+    // Where RenderTargetBar would end, without drawing anything.
+    private float HiddenTargetBarBottom(float y, IGameObject? target)
+    {
+        if (target == null) return y;
+        float h = target is ICharacter ? MathF.Max(4f, _cfg.TargetBarHeight) : 0f;
+        var fontHandle = _fonts.Get(BaseFontPx * _cfg.TargetBarFontScale);
+        using var fontScope = fontHandle.Available ? fontHandle.Push() : null;
+        return y + h + MathF.Max(6f, h * 0.5f) + ImGui.GetFontSize();
+    }
+
     private float RenderTargetBar(ImDrawListPtr dl, float x, float w, float y, float nameCx,
         float nameRowW, float now, float alpha, bool inDuty, IGameObject? curTarget)
     {

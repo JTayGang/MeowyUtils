@@ -142,8 +142,12 @@ public sealed partial class CompassHud : IDisposable
         float bx = (io.DisplaySize.X - bw) * 0.5f + _cfg.XOffset;
         float by = _cfg.YOffset;
         bool inDuty = IsInDutyOrPvp();
+        bool inCombat = _cond[ConditionFlag.InCombat];
+        bool hideMain = _cfg.HideCompassInCombat && inCombat;
+        bool hideStatuses = _cfg.HideStatusesInCombat && inCombat;
+        bool showTargetBar = _cfg.ShowTargetBar && !hideMain;
 
-        if (_cfg.ShowCompassBar)
+        if (_cfg.ShowCompassBar && !hideMain)
         {
             RenderBar(dl, bx, by, bw, bh, heading, player, origin, now, inDuty);
             TryStartCompassDrag(V(bx, by), V(bx + bw, by + bh));
@@ -152,7 +156,7 @@ public sealed partial class CompassHud : IDisposable
         float barAlpha = UpdateCtxFade(now);
         var curTarget = _tm.Target;
         var curTot = curTarget?.TargetObject;
-        bool hasTot = _cfg.ShowTargetBar && _cfg.ShowTargetOfTargetBar && curTarget != null && curTot != null
+        bool hasTot = showTargetBar && _cfg.ShowTargetOfTargetBar && curTarget != null && curTot != null
             && curTot.GameObjectId != curTarget.GameObjectId && curTot is ICharacter;
 
         var (mainX, mainW, totX, totW, rowW) = SplitTargetRow(bx, bw, hasTot);
@@ -161,12 +165,14 @@ public sealed partial class CompassHud : IDisposable
         float nameCx = bx + bw * 0.5f;
 
         float nameBottom = tbY;
-        if (_cfg.ShowTargetBar)
+        if (showTargetBar)
             nameBottom = RenderTargetBar(dl, mainX, mainW, tbY, nameCx, rowW, now, barAlpha, inDuty, curTarget);
+        else if (_cfg.ShowTargetBar)
+            nameBottom = HiddenTargetBarBottom(tbY, curTarget); // keeps the status icons from jumping up in combat
         if (hasTot)
             RenderTotBar(dl, totX, totW, tbY, player, now, barAlpha, inDuty, curTarget!, curTot!);
 
-        if (_cfg.ShowTargetStatuses && curTarget is IBattleChara targetChara)
+        if (_cfg.ShowTargetStatuses && !hideStatuses && curTarget is IBattleChara targetChara)
             RenderStatuses(dl, targetChara, nameCx, nameBottom, barAlpha);
     }
 

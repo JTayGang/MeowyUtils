@@ -169,6 +169,11 @@ public sealed class ConfigWindow : Window
         bool on = cfg.ShowCompassBar;
         if (!on) ImGui.TextColored(Amber, T("The compass is hidden. Tick \"Compass\" at the top to change these."));
 
+        // Outside the sections because it also covers the name and HP bars, which work with the compass strip off.
+        ImGui.BeginDisabled(!cfg.ShowCompassBar && !cfg.ShowTargetBar);
+        ch |= Toggle(L("Hide in combat", "hidecombatmain"), ref cfg.HideCompassInCombat, T("Hides the compass, Limit Break glow, target name and HP bars while you're in combat."));
+        ImGui.EndDisabled();
+
         Section(L("Basics", "sBasics"), on, () =>
         {
             ch |= Slider(L("Marker range (yalms)", "maxd"), ref cfg.MaxMarkerDistance, 10f, 200f, "%.0f", T("How far away something can be and still show up. FATEs show from farther away."));
@@ -308,6 +313,7 @@ public sealed class ConfigWindow : Window
 
         Section(L("Status icons", "sStatus"), cfg.ShowTargetStatuses, () =>
         {
+            ch |= Toggle(L("Hide in combat", "hidecombatstatus"), ref cfg.HideStatusesInCombat, T("Hides the status icons while you're in combat."));
             ch |= Slider(L("Icon size", "tssize"), ref cfg.TargetStatusIconSize, 12f, 40f, "%.0f");
             ch |= SliderInt(L("Most icons shown", "tsmax"), ref cfg.TargetStatusMaxIcons, 3, 20);
 

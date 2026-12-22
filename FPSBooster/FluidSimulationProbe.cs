@@ -673,9 +673,9 @@ public sealed class FluidSimulationProbe : IDisposable
             // leaving the game's/UI immediate-context state changed.
             _deferredContext = _device.CreateDeferredContext();
 
-            byte[] vertexBytecode = CompileShader("VSMain", "vs_5_0");
-            byte[] pixelBytecode = CompileShader("PSMain", "ps_5_0");
-            byte[] displayPixelBytecode = CompileShader("PSDisplayMain", "ps_5_0");
+            byte[] vertexBytecode = ShaderCompiler.Compile(ShaderSource, "VSMain", "vs_5_0");
+            byte[] pixelBytecode = ShaderCompiler.Compile(ShaderSource, "PSMain", "ps_5_0");
+            byte[] displayPixelBytecode = ShaderCompiler.Compile(ShaderSource, "PSDisplayMain", "ps_5_0");
             _vertexShader = _device.CreateVertexShader(vertexBytecode);
             _pixelShader = _device.CreatePixelShader(pixelBytecode);
             _displayPixelShader = _device.CreatePixelShader(displayPixelBytecode);
@@ -1013,6 +1013,4 @@ public sealed class FluidSimulationProbe : IDisposable
         _device?.Dispose();
         _device = null;
     }
-
-    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
 }

@@ -563,20 +563,10 @@ internal sealed unsafe class LiquidLabDepthRenderer : IDisposable
             _puddleShaderFailed = false;   // a new device deserves a fresh attempt at the puddle shader
         }
         _deferredContext ??= device.CreateDeferredContext();
-        _vertexShader ??= device.CreateVertexShader(CompileShader("VSMain", "vs_5_0"));
-        _pixelShader ??= device.CreatePixelShader(CompileShader("PSMain", "ps_5_0"));
-        if (_parameterTexture == null || _parameterSrv == null)
-            CreateParameterTexture(device);
-    }
-
-    private void CreateParameterTexture(ID3D11Device device)
-    {
-        _parameterSrv?.Dispose(); _parameterSrv = null;
-        _parameterTexture?.Dispose(); _parameterTexture = null;
-        _parameterTexture = device.CreateTexture2D(Format.R32G32B32A32_Float, 3, 1, arraySize: 1, mipLevels: 1,
-            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-        _parameterSrv = device.CreateShaderResourceView(_parameterTexture,
-            new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
+        _vertexShader ??= device.CreateVertexShader(ShaderCompiler.Compile(ShaderSource, "VSMain", "vs_5_0"));
+        _pixelShader ??= device.CreatePixelShader(ShaderCompiler.Compile(ShaderSource, "PSMain", "ps_5_0"));
+        EnsureShaderResourceTexture(device, ref _parameterTexture, ref _parameterSrv,
+            Format.R32G32B32A32_Float, 3, 1);
     }
 
     private static uint RoundUp(uint value, uint quantum) => (value + quantum - 1u) / quantum * quantum;
@@ -593,14 +583,8 @@ internal sealed unsafe class LiquidLabDepthRenderer : IDisposable
         }
         ReleaseLayerATargets();
 
-        _colorTexture = device.CreateTexture2D(Format.R8G8B8A8_UNorm, width, height, arraySize: 1, mipLevels: 1,
-            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-        _colorSrv = device.CreateShaderResourceView(_colorTexture,
-            new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
-        _depthTexture = device.CreateTexture2D(Format.R32_Float, width, height, arraySize: 1, mipLevels: 1,
-            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-        _depthSrv = device.CreateShaderResourceView(_depthTexture,
-            new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, 0, 1));
+        EnsureShaderResourceTexture(device, ref _colorTexture, ref _colorSrv, Format.R8G8B8A8_UNorm, width, height);
+        EnsureShaderResourceTexture(device, ref _depthTexture, ref _depthSrv, Format.R32_Float, width, height);
 
         _allocatedWidth = width;
         _allocatedHeight = height;
@@ -638,46 +622,28 @@ internal sealed unsafe class LiquidLabDepthRenderer : IDisposable
         ImageUvMax = new Vector2(width / (float)_outputAllocatedWidth, height / (float)_outputAllocatedHeight);
     }
 
+    private static void EnsureShaderResourceTexture(ID3D11Device device,
+        ref ID3D11Texture2D? texture, ref ID3D11ShaderResourceView? view, Format format, uint width, uint height)
+    {
+        if (texture != null && view != null) return;
+        view?.Dispose(); view = null;
+        texture?.Dispose(); texture = null;
+        texture = device.CreateTexture2D(format, width, height, arraySize: 1, mipLevels: 1,
+            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+        view = device.CreateShaderResourceView(texture,
+            new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, format, 0, 1));
+    }
+
     private void EnsurePuddleResources(ID3D11Device device)
     {
-        _puddlePixelShader ??= device.CreatePixelShader(CompileShader(PuddleShader.Source, PuddleShader.PixelEntry, "ps_5_0"));
-        if (_puddleParameterTexture == null || _puddleParameterSrv == null)
-        {
-            _puddleParameterSrv?.Dispose(); _puddleParameterSrv = null;
-            _puddleParameterTexture?.Dispose(); _puddleParameterTexture = null;
-            _puddleParameterTexture = device.CreateTexture2D(Format.R32G32B32A32_Float, PuddleGpuData.ParameterTexels, 1, arraySize: 1, mipLevels: 1,
-                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-            _puddleParameterSrv = device.CreateShaderResourceView(_puddleParameterTexture,
-                new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
-        }
-        if (_atlasTexture == null || _atlasSrv == null)
-        {
-            _atlasSrv?.Dispose(); _atlasSrv = null;
-            _atlasTexture?.Dispose(); _atlasTexture = null;
-            _atlasTexture = device.CreateTexture2D(Format.R32_Float, PuddleGpuData.AtlasWidth, PuddleGpuData.AtlasHeight, arraySize: 1, mipLevels: 1,
-                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-            _atlasSrv = device.CreateShaderResourceView(_atlasTexture,
-                new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, 0, 1));
-        }
+        _puddlePixelShader ??= device.CreatePixelShader(ShaderCompiler.Compile(PuddleShader.Source, PuddleShader.PixelEntry, "ps_5_0"));
+        EnsureShaderResourceTexture(device, ref _puddleParameterTexture, ref _puddleParameterSrv,
+            Format.R32G32B32A32_Float, PuddleGpuData.ParameterTexels, 1);
+        EnsureShaderResourceTexture(device, ref _atlasTexture, ref _atlasSrv,
+            Format.R32_Float, PuddleGpuData.AtlasWidth, PuddleGpuData.AtlasHeight);
         // 1x1 stand-ins bound to the layer-A slots on frames that have no drops or splashes (the shader never reads them then)
-        if (_stubColorTexture == null || _stubColorSrv == null)
-        {
-            _stubColorSrv?.Dispose(); _stubColorSrv = null;
-            _stubColorTexture?.Dispose(); _stubColorTexture = null;
-            _stubColorTexture = device.CreateTexture2D(Format.R8G8B8A8_UNorm, 1, 1, arraySize: 1, mipLevels: 1,
-                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-            _stubColorSrv = device.CreateShaderResourceView(_stubColorTexture,
-                new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
-        }
-        if (_stubDepthTexture == null || _stubDepthSrv == null)
-        {
-            _stubDepthSrv?.Dispose(); _stubDepthSrv = null;
-            _stubDepthTexture?.Dispose(); _stubDepthTexture = null;
-            _stubDepthTexture = device.CreateTexture2D(Format.R32_Float, 1, 1, arraySize: 1, mipLevels: 1,
-                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
-            _stubDepthSrv = device.CreateShaderResourceView(_stubDepthTexture,
-                new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, 0, 1));
-        }
+        EnsureShaderResourceTexture(device, ref _stubColorTexture, ref _stubColorSrv, Format.R8G8B8A8_UNorm, 1, 1);
+        EnsureShaderResourceTexture(device, ref _stubDepthTexture, ref _stubDepthSrv, Format.R32_Float, 1, 1);
     }
 
     private void ReleaseOutput()
@@ -732,10 +698,6 @@ internal sealed unsafe class LiquidLabDepthRenderer : IDisposable
         _deferredContext?.Dispose(); _deferredContext = null;
         _devicePointer = 0;
     }
-
-    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
-
-    private static byte[] CompileShader(string shaderSource, string entryPoint, string target) => ShaderCompiler.Compile(shaderSource, entryPoint, target);
 
     public void Dispose()
     {

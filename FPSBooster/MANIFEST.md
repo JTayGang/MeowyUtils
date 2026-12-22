@@ -1,6 +1,36 @@
-# FPSBooster 0.3.0.146 — every tab on the same GPU, depth and camera path
+# FPSBooster 0.3.0.147 — grab and suspend: gathered arms, bound wrists, closer tentacles, less control
 
-Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverified]** not run here (in game, or against the real plugin build).
+Evidence labels used throughout this history: **[Measured]** run in the build sandbox; **[Reported]** read from a cited source; **[Inference]** reasoned; **[Unverified]** not run here (in game, or against the real plugin build); **[Unverified in game]** needs the live client.
+
+## What changed
+
+1. **Arm styles** (`TentacleHoldController`): `ArmPose` Auto / Spread / Overhead / BehindBack, rolled per lift when both wrists are gripped. Auto: overhead 30%, behind the back 20% (only with all four limbs), spread otherwise. Overhead: hands 9-15 cm apart above the head. The spread pose's lower bound on splay is wider (`exp(U(-1.3, 0.9))`, was `exp(U(-0.8, 0.9))`). A forced pose shape (`HoldConfig.ForceKind`) is in the lab for testing.
+2. **Bound wrists** are tied to the lumbar segment instead of pinned in the world (`SuspensionHold.TiedToBack`, `TentacleRagdoll`), with the body inverted by both ankles. Details and the reasons in RESEARCH_BUILD.
+3. **Ragdoll spacing:** elbow, forearm middle and upper-arm middle are now kept off the head (relaxed to what the animation already has, like the other pairs). Without it one three-limb overhead lift put an arm 6 cm from the head's centre.
+4. **Head limpness** default 0.65 -> 0.25.
+5. **Hand-off** (`Tentacle/TentacleCrew.cs`, new): the lab's claim-and-step loop moved here, plus relief tentacles that grow out of the ground, share the limb for 0.5 s (coiling slightly wider) and take over. Defaults: a tentacle rooted more than 1.6 yalms (horizontally) from its limb, after the lift passes 0.5, two swaps at once. `GrabTentacleDriver` gained `Release`, `Retire` and a presence fade. Strand cap 4 -> 8 (C# and `Tentacle.hlsl`).
+6. **Wrap windows** are staggered when wrists are gathered, so two coils do not pass through each other.
+7. **Input lock:** two more hooks, separate from the movement ones: `ActionManager.UseAction` vetoes General Action 2 (Jump), and `InputManager.GetInputStatus` reports `CAMERA_MOUSE_CANCEL` (right mouse) as up. Each has its own toggle and a counter in the lab and report.
+
+## Behaviour changes to check in game, most uncertain first
+
+- **Right-mouse turning.** I chose `CAMERA_MOUSE_CANCEL` from the game's input names; nothing here proves the turn goes through `GetInputStatus`. While held, hold the right button and move the mouse. If the character still turns, look at "masked N queries" in the lab: 0 means the game does not ask that way, a rising number with turning means another input drives it. Either way tell me and I will move the hook.
+- **Jump.** Same check with the jump key: "vetoed N" should rise and the character should not jump.
+- **Hand-offs** with the player near a ledge or in a housing interior: a relief is only raised where ground is found within 1.5 yalms of the player's height.
+- **Bound wrists and overhead** as rendered on the real skeleton, and how the tentacle coils sit on gathered forearms. The headless body is synthetic; poses were judged by its joint positions and stick-figure plots, not by a character model.
+- **Eight strands** cost more GPU in the shadow and probe passes only while swaps are up.
+
+## Validation
+
+- **[Measured]** headless suite **347 pass, 0 fail** (325 before). New: arm poses over random seeds (overhead with two, three and four limbs, 30 each; bound, 30; the three-limb fallback, 20), the crew with real driver strands (16 checks: no limb without a holder on any frame, the far tentacle lets go only after the overlap, reliefs end 0.41 yalms from their limbs versus about 2, ground failure is rate limited, reliefs retire).
+- **[Measured]** worst bone step over 48 random lifts 17.2 degrees per frame (16.0 before, limit 20); joint gap 0.54 cm.
+- **Tests adjusted, and why:** the two "every held limb reaches its anchor" checks skip tied wrists (they have no world anchor; the arm-pose tests judge them on the body). "Released: settles on the ground" now falls for 5 s, not 4: with the firmer head the knee finishes folding about half a second later (residual motion afterwards 0.65-0.69 cm, as before).
+- **[Measured]** whole plugin type-checks with 0 errors against real `Dalamud.dll` 15.0.4.3 and ClientStructs (Vortice/Penumbra stubbed), so the two new hook signatures match the game structures; warnings unchanged (22, vendored). `Tentacle.hlsl` passes all seven entry points through glslang's HLSL front end.
+- **[Unverified]** real plugin build; anything in game; the shader under `d3dcompiler_47`.
+
+---
+
+# FPSBooster 0.3.0.146 — every tab on the same GPU, depth and camera path
 
 ## What changed
 
@@ -34,8 +64,6 @@ Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverifie
 ---
 
 # FPSBooster 0.3.0.145 — Tentacle Grab on the GPU renderer only; tentacle code consolidated
-
-Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverified]** not run here (in game, or against the real plugin build).
 
 ## What changed
 
@@ -80,8 +108,6 @@ Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverifie
 
 # FPSBooster 0.3.0.144 — cleanup: legacy removed, fixed brightness, no slowdown
 
-Evidence labels as before: **[Measured]** run in the build sandbox, **[Unverified in game]**.
-
 ## What was removed
 
 1. **Match surrounding brightness** slider: the renderer always samples the surroundings at full strength (identical to the slider at 1.0). **[Measured]** software-GPU renders are pixel-identical to 0.3.0.143 with the slider at 1.0.
@@ -125,8 +151,6 @@ The CPU renderer remains the automatic fallback behind the GPU renderer (it is n
 
 # FPSBooster 0.3.0.142 — GPU tentacle renderer, render-camera overlays, lighting and shadows
 
-Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
-
 ## What changed, and why
 
 **1. Overlays dragged while the camera turned.** **[Reported]** `Wrepsk/crystal-renderer` `docs/RENDERING_VALIDATION.md` (live test, 2026-10-15): `Control.ViewProjectionMatrix` held the previous sample's offset, and using the render camera's view with its own projections removed vibration and cutouts. **[Inference]** the same is the drag seen here: Tentacle Grab projected with that Control matrix; Tentacle Lab used the *Scene* camera view, which can run ahead. **Fix:** `CollisionProbe.TryCaptureOverlayCamera` (render view with `M44 = 1`; `ProjectionMatrix` for screen, `ProjectionMatrix2` for depth), read at draw time. This supersedes, for tentacle code only, the RESEARCH_BUILD.md note against the render view matrix.
@@ -166,8 +190,6 @@ Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read fr
 
 # FPSBooster 0.3.0.141 — single grabs stay animated, every lift is a different pose
 
-Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
-
 ## What changed, and why
 
 **1. A single grab put the whole body into the ragdoll.** **[Inference from the code, reproduced by the tests]** `TentacleHoldController.Update` switched the solver on at full weight as soon as any limb was held, and the solver (muscles, damping, a balance spring) replaces the animation rather than adding to it. A walking or idling player therefore turned into a stiff, lagging body. **Fix:** `TentacleRagdoll.Influence` (one value per segment, 0 to 1) set by the controller. Segments with influence below 1 are made heavier, have the animation's own frame-to-frame motion carried into them (so nothing lags a walk cycle), are pulled back to the animated pose by a world-space spring, and take part in struggling only to the extent they are simulated; influence 0 is kinematic and equals the animation exactly. The controller gives a tugged limb influence 1 and the spine/pelvis a lean (tables `TugArm`/`TugLeg`), scaled by the grip, and blends everything to 1 as the lift progresses. The old balance spring and `FootPlant` setting are gone (the latter was not in the UI); supporting feet are kinematic.
@@ -200,8 +222,6 @@ Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read fr
 ---
 
 # FPSBooster 0.3.0.140 — Ragdoll body solver, hung (face/hair/hat) skeletons follow the body
-
-Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]**, **[Unverified in game]**.
 
 ## Why the head was in the wrong place
 
@@ -256,8 +276,6 @@ Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read fr
 ---
 
 # FPSBooster 0.3.0.138 — Whole-body suspension, posed-limb skin wrap
-
-Evidence labels: **[Measured]** run in the build sandbox, **[Reported]** read from a cited source, **[Inference]** reasoned, **[Unverified in game]** needs the live client.
 
 ## What changed
 

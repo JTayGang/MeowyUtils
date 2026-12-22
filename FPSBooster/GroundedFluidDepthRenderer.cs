@@ -317,8 +317,8 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
         // Build each resource lazily so a transient shader/resource creation failure can
         // recover on a later frame instead of leaving a half-initialized pipeline stuck.
         _deferredContext ??= device.CreateDeferredContext();
-        _vertexShader ??= device.CreateVertexShader(CompileShader("VSMain", "vs_5_0"));
-        _pixelShader ??= device.CreatePixelShader(CompileShader("PSMain", "ps_5_0"));
+        _vertexShader ??= device.CreateVertexShader(ShaderCompiler.Compile(ShaderSource, "VSMain", "vs_5_0"));
+        _pixelShader ??= device.CreatePixelShader(ShaderCompiler.Compile(ShaderSource, "PSMain", "ps_5_0"));
         if (_parameterTexture == null || _parameterSrv == null)
             CreateParameterTexture(device);
     }
@@ -591,8 +591,6 @@ internal sealed class GroundedFluidDepthRenderer : IDisposable
         _deferredContext = null;
         _devicePointer = 0;
     }
-
-    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
 
     public void Dispose()
     {

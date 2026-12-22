@@ -555,10 +555,10 @@ internal sealed class Fluid3DRenderer : IDisposable
         }
 
         _deferredContext ??= device.CreateDeferredContext();
-        _vertexShader ??= device.CreateVertexShader(CompileShader("VSMain", "vs_5_0"));
-        _pixelShader ??= device.CreatePixelShader(CompileShader("PSMain", "ps_5_0"));
-        _filterHorizontalShader ??= device.CreatePixelShader(CompileShader("PSFilterHorizontal", "ps_5_0"));
-        _filterVerticalShader ??= device.CreatePixelShader(CompileShader("PSFilterVertical", "ps_5_0"));
+        _vertexShader ??= device.CreateVertexShader(ShaderCompiler.Compile(ShaderSource, "VSMain", "vs_5_0"));
+        _pixelShader ??= device.CreatePixelShader(ShaderCompiler.Compile(ShaderSource, "PSMain", "ps_5_0"));
+        _filterHorizontalShader ??= device.CreatePixelShader(ShaderCompiler.Compile(ShaderSource, "PSFilterHorizontal", "ps_5_0"));
+        _filterVerticalShader ??= device.CreatePixelShader(ShaderCompiler.Compile(ShaderSource, "PSFilterVertical", "ps_5_0"));
         if (_surfaceTexture == null || _surfaceSrv == null)
         {
             _surfaceTexture = device.CreateTexture2D(Format.R32G32B32A32_Float, _width, _height,
@@ -645,8 +645,6 @@ internal sealed class Fluid3DRenderer : IDisposable
         _width = 0;
         _height = 0;
     }
-
-    private static byte[] CompileShader(string entryPoint, string target) => ShaderCompiler.Compile(ShaderSource, entryPoint, target);
 
     public void Dispose()
     {

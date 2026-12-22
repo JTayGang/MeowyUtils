@@ -528,7 +528,7 @@ public sealed class TextureStreamingService : IDisposable
         }
 
         previous?.Cancel();
-        _ = ReadMipAsync(report, mipIndex, cts);
+        _ = ReadMipAsync(() => ReadMipGroup(report, mipIndex, cts.Token), cts);
     }
 
     /// <summary>
@@ -597,7 +597,7 @@ public sealed class TextureStreamingService : IDisposable
         }
 
         previous?.Cancel();
-        _ = ReadLooseMipAsync(path, report, mipIndex, mipPayloadStartOffset, expectedFileLength, expectedLastWriteUtc, cts);
+        _ = ReadMipAsync(() => ReadLooseMipPayload(path, report, mipIndex, mipPayloadStartOffset, expectedFileLength, expectedLastWriteUtc, cts.Token), cts);
     }
 
     /// <summary>Clears the last mip result without discarding the vanilla SqPack metadata report.</summary>
@@ -1094,48 +1094,6 @@ public sealed class TextureStreamingService : IDisposable
         }
     }
 
-    private async Task ReadLooseMipAsync(
-        string path, TextureFileReport report, int mipIndex, long mipPayloadStartOffset, long expectedFileLength, DateTime expectedLastWriteUtc, CancellationTokenSource cts)
-    {
-        try
-        {
-            var result = await Task.Run(
-                () => ReadLooseMipPayload(path, report, mipIndex, mipPayloadStartOffset, expectedFileLength, expectedLastWriteUtc, cts.Token), cts.Token);
-            lock (_sync)
-            {
-                if (!ReferenceEquals(_activeMipRead, cts))
-                    return;
-
-                _mipRead = result;
-                _mipReadError = null;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // A new inspection, source selection, or window close superseded this read.
-        }
-        catch (Exception ex)
-        {
-            lock (_sync)
-            {
-                if (ReferenceEquals(_activeMipRead, cts))
-                    _mipReadError = ex.Message;
-            }
-        }
-        finally
-        {
-            lock (_sync)
-            {
-                if (ReferenceEquals(_activeMipRead, cts))
-                {
-                    _activeMipRead = null;
-                    _isReadingMip = false;
-                }
-            }
-            cts.Dispose();
-        }
-    }
-
     internal static TextureMipReadReport ReadLooseMipPayload(
         string path, TextureFileReport report, int mipIndex, long mipPayloadStartOffset, long expectedFileLength, DateTime expectedLastWriteUtc, CancellationToken cancellationToken)
     {
@@ -1204,11 +1162,11 @@ public sealed class TextureStreamingService : IDisposable
         };
     }
 
-    private async Task ReadMipAsync(TextureFileReport report, int mipIndex, CancellationTokenSource cts)
+    private async Task ReadMipAsync(Func<TextureMipReadReport> readMip, CancellationTokenSource cts)
     {
         try
         {
-            var result = await Task.Run(() => ReadMipGroup(report, mipIndex, cts.Token), cts.Token);
+            var result = await Task.Run(readMip, cts.Token);
             lock (_sync)
             {
                 if (!ReferenceEquals(_activeMipRead, cts))
@@ -1220,7 +1178,7 @@ public sealed class TextureStreamingService : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // A new inspection or window close superseded this read.
+            // A new inspection, source selection, or window close superseded this read.
         }
         catch (Exception ex)
         {
@@ -1240,7 +1198,6 @@ public sealed class TextureStreamingService : IDisposable
                     _isReadingMip = false;
                 }
             }
-
             cts.Dispose();
         }
     }

@@ -121,7 +121,7 @@ public sealed class TentacleSkinWrap
         Vector3 axis = axisVector / length;
 
         Vector3 front = TentaclePoseMath.ProjectOnPlane(limb.Front, axis);
-        front = front.LengthSquared() > 1e-8f ? Vector3.Normalize(front) : SafePerpendicular(axis);
+        front = front.LengthSquared() > 1e-8f ? Vector3.Normalize(front) : TentaclePoseMath.SafePerpendicular(axis);
         Vector3 side = Vector3.Normalize(Vector3.Cross(axis, front));
 
         float scale = profile.ScaleFor(length, settings.Girth);
@@ -181,7 +181,7 @@ public sealed class TentacleSkinWrap
         Vector3 p1 = root + approachDirection * 0.30f + Vector3.UnitY * lift;
         Vector3 p2 = startPoint - coilTangent * Math.Clamp(length * 0.55f, 0.10f, 0.24f);
         for (int i = 0; i < approachCount; i++)
-            output[i] = Cubic(root, p1, p2, startPoint, i / (float)(approachCount - 1));
+            output[i] = TentaclePoseMath.CubicBezier(root, p1, p2, startPoint, i / (float)(approachCount - 1));
         output[0] = root;
 
         for (int i = 0; i < output.Length; i++)
@@ -215,15 +215,4 @@ public sealed class TentacleSkinWrap
         return a;
     }
 
-    static Vector3 Cubic(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
-    {
-        float u = 1f - t;
-        return u * u * u * p0 + 3f * u * u * t * p1 + 3f * u * t * t * p2 + t * t * t * p3;
-    }
-
-    static Vector3 SafePerpendicular(Vector3 direction)
-    {
-        Vector3 reference = Abs(Vector3.Dot(direction, Vector3.UnitY)) < 0.88f ? Vector3.UnitY : Vector3.UnitX;
-        return TentaclePoseMath.NormalizeOr(Vector3.Cross(direction, reference), Vector3.UnitZ);
-    }
 }

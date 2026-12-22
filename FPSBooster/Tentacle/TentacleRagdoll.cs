@@ -10,7 +10,7 @@ public sealed class TentacleSuspensionSettings
     public float Muscle = 1f;
     /// 0..1 how hard the body fights the hold.
     public float Struggle = 0.3f;
-    public float LimpTorso = 0.55f, LimpHead = 0.65f, LimpArms = 0.85f, LimpLegs = 0.85f, LimpFeet = 0.8f;
+    public float LimpTorso = 0.55f, LimpHead = 0.25f, LimpArms = 0.85f, LimpLegs = 0.85f, LimpFeet = 0.8f;
     /// Air drag per second. Higher settles swings faster.
     public float DampTorso = 1.2f, DampLimbs = 1.6f;
     /// Simulation rate; substeps per frame follow from the frame time, so behaviour does not depend on fps.
@@ -29,6 +29,10 @@ public struct SuspensionHold
     public Vector3 Anchor;
     /// 0..1 grip establishment (1 = rigid).
     public float Grip;
+    /// Bound to the character's own back instead of the world: the joint is tied to a point on the small of the back, so the grip carries no weight and the body can hang however the other holds let it (Anchor is then only where the design put it).
+    public bool TiedToBack;
+    /// For a tie: sideways offset (+ is the character's left) and height above the pelvis along the spine, in metres, and how far behind the spine the point sits.
+    public Vector3 TieOffset;
 }
 
 /// One animated frame as the solver sees it; segment i starts at joint (BodyJoint)i. Positions are relative to Origin (the feet): far from the map origin, float positions quantise to microns and become velocity noise at a 1/1000 s substep, so the solver never works in raw world space.
@@ -94,13 +98,16 @@ public sealed class TentacleRagdoll
 
     struct Contact { public int Seg; public Vector3 Local; public float MinY; public bool Hit; }
     struct Pair { public int A, B; public Vector3 LocalA, LocalB; public float Min; }
-    struct Pin { public int Seg; public Vector3 Local, Anchor; public float Compliance; public int Joint; }
+    struct Pin { public int Seg; public Vector3 Local, Anchor; public float Compliance; public int Joint; public int TieSeg; public Vector3 TieLocal; }
 
     readonly Body[] _b = new Body[Segments];
     readonly JointState[] _j = new JointState[Segments];
     readonly Contact[] _contacts = new Contact[22];
     readonly Pair[] _pairs = new Pair[24];
     readonly Pin[] _pins = new Pin[8];
+    readonly Vector3[] _tieCarrot = new Vector3[TentacleJoints.Count];   // where each tied wrist is being held on the lumbar segment, still on its way to the back
+    readonly bool[] _tieHas = new bool[TentacleJoints.Count];
+    const float TieSpeed = 1.4f;   // metres per second at body scale 1
     readonly float[] _load = new float[TentacleJoints.Count];
     int _pairCount, _pinCount;
     bool _initialized;
@@ -165,7 +172,7 @@ public sealed class TentacleRagdoll
 
         int substeps = Math.Clamp((int)Ceiling(dt * Math.Clamp(s.SubstepHz, 240, 2400)), 2, 48);
         float h = dt / substeps;
-        float held = Prepare(anim, holds, floorY, limpScale, s);
+        float held = Prepare(anim, holds, floorY, limpScale, s, dt);
         Span<float> force = stackalloc float[8];
         force.Clear();
 
@@ -183,6 +190,11 @@ public sealed class TentacleRagdoll
                 for (int p = 0; p < _pinCount; p++)
                 {
                     ref Pin pin = ref _pins[p];
+                    if (pin.TieSeg >= 0)
+                    {
+                        Correct(pin.Seg, pin.Local, pin.TieSeg, pin.TieLocal, default, pin.Compliance / (h * h), 0.05f * _scale);
+                        continue;   // a tie holds the limb to the body: it supports nothing
+                    }
                     float lambda = Correct(pin.Seg, pin.Local, -1, default, pin.Anchor, pin.Compliance / (h * h), 0.05f * _scale);
                     force[p] += lambda / (h * h) / substeps;
                 }
@@ -241,6 +253,7 @@ public sealed class TentacleRagdoll
 
     void Reset(RagdollAnimation a)
     {
+        Array.Clear(_tieHas);
         for (int i = 0; i < Segments; i++)
         {
             ref Body b = ref _b[i];
@@ -253,9 +266,10 @@ public sealed class TentacleRagdoll
         _initialized = true;
     }
 
-    float Prepare(RagdollAnimation a, ReadOnlySpan<SuspensionHold> holds, float floorY, float limpScale, TentacleSuspensionSettings s)
+    float Prepare(RagdollAnimation a, ReadOnlySpan<SuspensionHold> holds, float floorY, float limpScale, TentacleSuspensionSettings s, float dt)
     {
         _pinCount = 0;
+        Span<bool> tiedNow = stackalloc bool[TentacleJoints.Count];
         float held = 0f;
         foreach (SuspensionHold hold in holds)
         {
@@ -266,12 +280,34 @@ public sealed class TentacleRagdoll
             held = Max(held, grip);
             bool onTail = j is 8 or 9 or 10 or 11 or 14 or 15 or >= 16;
             int seg = onTail ? j - 2 : j;
-            _pins[_pinCount++] = new Pin
+            var pin = new Pin
             {
                 Seg = seg, Local = onTail ? _b[seg].Tail : _b[seg].Head, Anchor = hold.Anchor - a.Origin, Joint = j,
-                Compliance = (1f - grip) * (1f - grip) * 0.002f,
+                Compliance = (1f - grip) * (1f - grip) * 0.002f, TieSeg = -1,
             };
+            if (hold.TiedToBack && TentaclePoseMath.IsFinite(hold.TieOffset))
+            {
+                // The tie starts at the wrist's own place on the lumbar segment and draws it to the back at a limited speed, so
+                // binding the wrists never snaps an arm; a tie that has just been set up has no sudden pull.
+                Vector3 target = BackPoint(a, hold.TieOffset);
+                if (!_tieHas[j])
+                {
+                    Vector3 wrist = _b[seg].X + Vector3.Transform(pin.Local, _b[seg].Q);
+                    _tieCarrot[j] = Vector3.Transform(wrist - _b[1].X, Quaternion.Conjugate(_b[1].Q));
+                    _tieHas[j] = true;
+                }
+                Vector3 toward = target - _tieCarrot[j];
+                float length = toward.Length(), limit = TieSpeed * _scale * dt;
+                _tieCarrot[j] = length > limit && length > 1e-6f ? _tieCarrot[j] + toward * (limit / length) : target;
+                Vector3 carrot = _tieCarrot[j];
+                tiedNow[j] = true;
+                pin.TieSeg = 1;
+                pin.TieLocal = carrot;
+            }
+            _pins[_pinCount++] = pin;
         }
+        for (int j = 0; j < tiedNow.Length; j++)
+            if (!tiedNow[j]) _tieHas[j] = false;   // a tie that was let go starts afresh next time
 
         // Joint ranges: anatomical, widened to whatever the animation itself is doing.
         const float rad = PI / 180f;
@@ -293,6 +329,20 @@ public sealed class TentacleRagdoll
         PrepareContacts(a, floorY);
         PreparePairs(a);
         return held;
+    }
+
+    /// The small of the back as a point in the lumbar segment's own frame: pelvis up the spine, across the hips, and behind the spine (behind = away from where the feet point).
+    Vector3 BackPoint(RagdollAnimation a, Vector3 offset)
+    {
+        Vector3 across = a.Joint[(int)BodyJoint.HipL] - a.Joint[(int)BodyJoint.HipR];
+        across = across.LengthSquared() > 1e-6f ? Vector3.Normalize(across) : Vector3.UnitX;
+        Vector3 up = a.Joint[(int)BodyJoint.Spine2] - a.Joint[(int)BodyJoint.Pelvis];
+        up = up.LengthSquared() > 1e-6f ? Vector3.Normalize(up) : Vector3.UnitY;
+        Vector3 feet = (a.Joint[(int)BodyJoint.ToeL] - a.Joint[(int)BodyJoint.AnkleL]) + (a.Joint[(int)BodyJoint.ToeR] - a.Joint[(int)BodyJoint.AnkleR]);
+        feet -= up * Vector3.Dot(feet, up);
+        Vector3 forward = feet.LengthSquared() > 1e-6f ? Vector3.Normalize(feet) : Vector3.Cross(across, up);
+        Vector3 point = a.Joint[(int)BodyJoint.Pelvis] + up * offset.Y + across * offset.X - forward * offset.Z;
+        return Vector3.Transform(point - AnimatedCentre(a, 1), Quaternion.Conjugate(a.Frame[1]));
     }
 
     void PrepareContacts(RagdollAnimation a, float floorY)
@@ -331,6 +381,9 @@ public sealed class TentacleRagdoll
             Add(8 + side, _b[8 + side].Tail, 5, Vector3.Zero, .13f);   // wrist vs head
             Add(8 + side, _b[8 + side].Head, 3, Vector3.Zero, .14f);   // elbow vs chest
             Add(8 + side, _b[8 + side].Tail, 1, Vector3.Zero, .14f);   // wrist vs waist
+            Add(8 + side, _b[8 + side].Head, 5, Vector3.Zero, .13f);   // elbow vs head
+            Add(8 + side, Vector3.Zero, 5, Vector3.Zero, .12f);        // middle of the forearm vs head
+            Add(6 + side, Vector3.Zero, 5, Vector3.Zero, .12f);        // middle of the upper arm vs head
             Add(10 + side, _b[10 + side].Tail, 0, Vector3.Zero, .13f); // hand vs pelvis
         }
         Add(8, _b[8].Tail, 9, _b[9].Tail, .07f);

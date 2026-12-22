@@ -181,7 +181,7 @@ static class SuspensionTests
 
         // Release.
         float high = wrists.Now(BodyJoint.Pelvis).Y;
-        wrists.Run(4f, None, _ => 1f);
+        wrists.Run(5f, None, _ => 1f);   // the head is held firmly (limpness 0.25), so the fold on landing takes about half a second longer to finish than it did at 0.65
         T.Check("released: falls, stays above the floor and finite", wrists.Now(BodyJoint.Pelvis).Y < high - 0.5f && Lowest(wrists) > -0.01f,
             $"pelvis {high:F2}→{wrists.Now(BodyJoint.Pelvis).Y:F2}, lowest={Lowest(wrists):F3}");
         Vector3[] rest = wrists.Snapshot();

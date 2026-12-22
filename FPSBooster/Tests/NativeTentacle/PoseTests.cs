@@ -233,7 +233,10 @@ static class PoseTests
             float rest = 0f;
             for (int i = 0; i < sim.Work.Count; i++) rest = MathF.Max(rest, Vector3.Distance(before.Position[i], sim.Work.Position[i]));
             float anchor = 0f;
-            for (int i = 0; i < 4; i++) anchor = MathF.Max(anchor, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
+            // Wrists tied behind the back are held to the body, not to a world anchor; ArmPoseTests judges those.
+            for (int i = 0; i < 4; i++)
+                if (!sim.Controller.Holds[i].TiedToBack)
+                    anchor = MathF.Max(anchor, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
             float foot = 0f;
             for (int side = 0; side < 2; side++)
             {
@@ -324,7 +327,9 @@ static class PoseTests
             previous = sim.Work.Clone();
         }
         float miss = 0f;
-        for (int i = 0; i < 4; i++) miss = MathF.Max(miss, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
+        for (int i = 0; i < 4; i++)
+            if (!sim.Controller.Holds[i].TiedToBack)
+                miss = MathF.Max(miss, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
         T.Check("re-roll while lifted: the body moves on to a new pose", sim.Controller.Pose.ToString() != first, $"{first}  →  {sim.Controller.Pose}");
         T.Check("re-roll while lifted: the change is smooth and the grips hold", step * 180f / MathF.PI < 20f && miss < 0.02f && sim.Resets == 0, $"worst {step * 180f / MathF.PI:F1}°/frame, miss {miss * 100:F2} cm");
 

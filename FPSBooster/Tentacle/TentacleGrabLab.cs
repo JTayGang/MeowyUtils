@@ -8,7 +8,8 @@ namespace FPSBooster;
 /// Local-only procedural tentacle test. Four roots are sampled once in world space; each Verlet centerline is drawn by TentacleGpuRenderer with the camera read at draw time and depth-tested against FFXIV's reversed-Z scene depth.
 public sealed unsafe class TentacleGrabLab : IDisposable
 {
-    const int TentacleCount = 4;
+    const int RingCount = TentacleCrew.PrimaryCount;
+    const int DriverCount = TentacleCrew.DriverCount;
     const int CenterlineNodes = GrabTentacleDriver.CenterlineNodes;
 
     readonly IObjectTable _objects;
@@ -19,11 +20,20 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     readonly TentacleMovementInputLock _movementInputLock;
     readonly TentacleVisualLimbPose _visualLimbPose;
     readonly Stopwatch _clock = Stopwatch.StartNew();
-    readonly GrabTentacleDriver[] _drivers = new GrabTentacleDriver[TentacleCount];
+    readonly TentacleCrew _crew = new();
+    readonly HandoffSettings _handoff = new();
+    readonly GrabTentacleDriver[] _drivers;
+    readonly int[] _assignedLimbTargets;
     readonly List<LivePoseBoneChoice> _boneChoices = new();
     readonly List<RuntimeLimbTarget> _limbTargets = new();
-    readonly int[] _assignedLimbTargets = { -1, -1, -1, -1 };
-    bool[] _claimedLimbTargets = [];
+    readonly Vector3[] _limbProximal = new Vector3[RingCount], _limbDistal = new Vector3[RingCount];
+    readonly bool[] _limbValid = new bool[RingCount];
+    Vector3 _groundAround;
+    readonly Func<Vector3, Vector3?> _groundSampler;
+    readonly Action<int, int> _prepareSkin;
+    readonly float[] _girthBoost = new float[DriverCount];   // a relief coils a little wider while it shares a limb with the tentacle it replaces, easing back afterwards
+    ArmPose _frameArms;
+    float _frameDt;
     float _rootRadius = 2.0f;
     float _activationRadius = 2.8f;
     float _releaseDistance = 5.0f;
@@ -74,9 +84,10 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _movementInputLock = new TentacleMovementInputLock(interop, sigScanner, log);
         _visualLimbPose = new TentacleVisualLimbPose(objects, interop, sigScanner, log);
 
-        for (int i = 0; i < TentacleCount; i++)
-            _drivers[i] = new GrabTentacleDriver();
-
+        _drivers = _crew.Drivers;
+        _assignedLimbTargets = _crew.AssignedLimb;
+        _groundSampler = SampleGround;
+        _prepareSkin = PrepareSkin;
         _framework.Update += OnFrameworkUpdate;
     }
 
@@ -126,6 +137,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.SliderFloat("Limb splay when several are held##susp", ref _holdConfig.Splay, 0f, 1.5f, "%.2f");
             ImGui.SliderFloat("Pose variety##susp", ref _holdConfig.PoseVariety, 0f, 1f, "%.2f");
             ImGui.TextDisabled("0 = always the same pose. Higher rolls a different one for every lift: hanging upright, tilted back onto the back, forward onto the tummy, inverted or on a side, with varied spread, facing and height. Needs three or more limbs held to tilt; with fewer, gravity decides the orientation and only the spread varies.");
+            string[] armChoices = ["Auto: mostly spread, sometimes gathered", "Spread (each wrist out to its side)", "Overhead (wrists together above the head)", "Behind the back (wrists tied; needs both ankles)"];
+            int arms = (int)_holdConfig.Arms;
+            if (ImGui.Combo("Arms when both wrists are held##susp", ref arms, armChoices, armChoices.Length)) _holdConfig.Arms = (ArmPose)arms;
+            if (_holdConfig.Arms == ArmPose.Auto)
+            {
+                ImGui.SliderFloat("Chance of wrists overhead##susp", ref _holdConfig.OverheadChance, 0f, 1f, "%.2f");
+                ImGui.SliderFloat("Chance of wrists behind the back (all four limbs held)##susp", ref _holdConfig.BehindBackChance, 0f, 1f, "%.2f");
+            }
+            ImGui.TextDisabled("Behind the back hangs the player head down by both ankles with the wrists tied to the small of the back: wrists cannot carry a body without hyper-extending the shoulders, so the legs do. With fewer limbs held the arms stay spread.");
+            string[] kindChoices = ["Roll one (see variety)", "Upright", "On the back", "On the tummy", "Inverted", "On a side"];
+            int kind = _holdConfig.ForceKind is { } k ? (int)k + 1 : 0;
+            if (ImGui.Combo("Pose shape (three or more limbs)##susp", ref kind, kindChoices, kindChoices.Length)) _holdConfig.ForceKind = kind == 0 ? null : (LiftArchetype)(kind - 1);
             ImGui.InputInt("Pose seed (0 = random every time)##susp", ref _holdConfig.PoseSeed);
             if (ImGui.Button("Roll a new pose now##susp")) _holdConfig.RerollRequest++;
             ImGui.SliderFloat("Muscle strength##susp", ref _bodySettings.Muscle, 0.2f, 2.5f, "×%.2f");
@@ -169,6 +192,16 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.SliderFloat("Reach activation radius", ref _activationRadius, 1.0f, 5.0f, "%.2f yalms");
         ImGui.SliderFloat("Release distance", ref _releaseDistance, 2.0f, 9.0f, "%.2f yalms");
         ImGui.SliderFloat("Tentacle base radius", ref _baseRadius, 0.03f, 0.14f, "%.3f yalms");
+        ImGui.Checkbox("Swap far tentacles for closer ones once the player is lifted", ref _handoff.Enabled);
+        if (_handoff.Enabled)
+        {
+            ImGui.SliderFloat("Counts as stretched beyond##handoff", ref _handoff.Distance, 0.6f, 4.0f, "%.2f yalms from the limb");
+            ImGui.SliderFloat("Only after the lift reaches##handoff", ref _handoff.MinLift, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("New tentacle rises beside the limb by##handoff", ref _handoff.RootOffset, 0.1f, 1.0f, "%.2f yalms");
+            ImGui.SliderFloat("Both hold for##handoff", ref _handoff.Overlap, 0.1f, 1.5f, "%.2f s");
+            ImGui.SliderInt("Swaps at the same time##handoff", ref _handoff.MaxAtOnce, 1, 4);
+            ImGui.TextDisabled($"A new tentacle grows out of the ground beside a lifted limb, wraps it while the far one still holds it, and only then does the far one let go, so the limb is never left unheld. Swaps so far: {_crew.Swaps}, gave up: {_crew.GaveUp}.");
+        }
         ImGui.Checkbox("Force walk while at least one tentacle is holding", ref _forceWalkWhileHeld);
         ImGui.TextDisabled("Walking is forced while a tentacle is holding and movement is not being stopped; the previous walking state is restored when movement stops, on release, on stop, and on plugin unload.");
 
@@ -178,6 +211,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.SliderInt("Limbs needed to stop movement##halt", ref minHalt, 1, 4);
         _holdConfig.MinLimbsToHalt = minHalt;
         ImGui.Checkbox("Suppress normal movement input once that many limbs are gripped, or the player is lifted", ref _lockMovement);
+        if (_lockMovement)
+        {
+            ImGui.Checkbox("Also block jumping while held##lock", ref _movementInputLock.BlockJump);
+            ImGui.Checkbox("Also block turning with the right mouse button held (left-drag camera orbit still works)##lock", ref _movementInputLock.BlockMouseTurn);
+            ImGui.TextDisabled($"Jump hook: {(_movementInputLock.JumpBlockAvailable ? "installed" : "not installed yet")}, vetoed {_movementInputLock.VetoedJumps} · right-mouse hook: {(_movementInputLock.MouseTurnBlockAvailable ? "installed" : "not installed yet")}, masked {_movementInputLock.MaskedMouseTurnQueries} queries. Hooks are installed the first time movement is stopped.");
+        }
         ImGui.TextDisabled("Enabled by default. Ground input filtering zeros normal movement/turn axes only when the game's ordinary-input gates are active; flight filtering zeros its directional/vertical/turn axes. Knockbacks, server corrections, scripted displacement, teleports, and separate action inputs remain untouched. Stop Tentacle Grab for emergency release.");
         ImGui.TextWrapped("Restraint: " + RestraintText());
         ImGui.TextDisabled("Movement hook: " + _movementInputLock.Status);
@@ -199,15 +238,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.Text("Status");
         ImGui.TextWrapped(_status);
         int holding = 0, reaching = 0;
-        for (int i = 0; i < TentacleCount; i++)
+        int active = 0;
+        for (int i = 0; i < DriverCount; i++)
         {
+            if (_drivers[i].IsEnabled) active++;
             if (_drivers[i].IsHolding) holding++;
             if (_drivers[i].IsReaching) reaching++;
         }
-        ImGui.TextDisabled($"World meshes: {(_running ? TentacleCount : 0)}/{TentacleCount} · reaching: {reaching} · holding: {holding}");
+        ImGui.TextDisabled($"World meshes: {(_running ? active : 0)}/{DriverCount} · reaching: {reaching} · holding: {holding} · swaps: {_crew.Swaps}");
         ImGui.TextDisabled(_lastWalkStatus);
-        for (int i = 0; i < TentacleCount; i++)
-            ImGui.TextDisabled($"Tentacle {i + 1}: {_drivers[i].Status}");
+        for (int i = 0; i < DriverCount; i++)
+            if (_drivers[i].IsEnabled)
+                ImGui.TextDisabled($"{(_crew.IsRelief(i) ? "Relief" : "Tentacle")} {i + 1}: {_drivers[i].Status}");
         ImGui.TextDisabled(_gpu.Status);
 
         if (ImGui.Button("Copy Tentacle Grab report"))
@@ -235,16 +277,65 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             return;
 
         _gpu.Begin();
-        for (int i = 0; i < TentacleCount; i++)
+        for (int i = 0; i < DriverCount; i++)
         {
             GrabTentacleDriver driver = _drivers[i];
             if (driver.IsEnabled)
-                _gpu.AddStrand(driver.Centerline, _baseRadius, driver.IsHolding, driver.Phase);
+                _gpu.AddStrand(driver.Centerline, _baseRadius * driver.Presence, driver.IsHolding, driver.Phase);
         }
 
         _renderStatus = _gpu.TryDraw((float)_clock.Elapsed.TotalSeconds, out string status)
             ? "Active · GPU renderer · reversed-Z scene occlusion."
             : status;
+    }
+
+    /// Sets the coil of one tentacle just before it steps toward its limb.
+    void PrepareSkin(int driver, int limb)
+    {
+        RuntimeLimbTarget target = _limbTargets[limb];
+        bool shin = target.Definition.Label.Contains("shin", StringComparison.OrdinalIgnoreCase);
+        bool left = target.Definition.Label.Contains("left", StringComparison.OrdinalIgnoreCase);
+        (float wrapStart, float wrapEnd) = WrapWindow(shin, left, _frameArms);
+
+        // A relief wraps just outside the coil it is taking over from, so the two never pass through each other.
+        float boost = _girthBoost[driver] = Lerp(_girthBoost[driver], _crew.IsOverlapping(driver) ? 1f : 0f, 1f - Exp(-6f * _frameDt));
+        _drivers[driver].SetSkin(target.Front, shin ? _shinProfile : _forearmProfile, new SkinWrapSettings
+        {
+            Embed = _skinEmbed, Turns = _skinTurns, StartT = wrapStart, EndT = wrapEnd, Girth = _skinGirth * (1f + 0.22f * boost),
+            PhaseRate = 2.0f,
+        });
+    }
+
+    /// The ground under a horizontal position near the player, or null: a relief tentacle is raised from there.
+    Vector3? SampleGround(Vector3 position)
+    {
+        Vector3 from = new(position.X, _groundAround.Y, position.Z);
+        if (!CollisionProbe.TrySampleGroundPoint(from, 3f, 9f, 1, out Vector3 ground, out _))
+            return null;
+
+        // Not a roof or a floor far below: it has to be the surface the player is standing on, give or take a step.
+        return MathF.Abs(ground.Y - _groundAround.Y) <= 1.5f ? ground : null;
+    }
+
+    /// How many tentacles currently hold this limb (a swap briefly has two).
+    int Holders(int limb)
+    {
+        int n = 0;
+        for (int i = 0; i < DriverCount; i++)
+            if (_drivers[i].IsHolding && _assignedLimbTargets[i] == limb)
+                n++;
+        return n;
+    }
+
+    /// Where along the limb a tentacle coils: with the wrists gathered the forearms are a hand's width apart, so overhead one coil takes the elbow half and the other the wrist half, and bound behind the back both keep to the elbow ends, away from where the wrists meet.
+    (float Start, float End) WrapWindow(bool shin, bool left, ArmPose arms)
+    {
+        if (shin || arms == ArmPose.Spread)
+            return (_skinStart, _skinEnd);
+
+        float width = Min(_skinEnd - _skinStart, 0.4f);
+        float start = arms == ArmPose.Overhead ? (left ? 0.08f : 0.52f) : 0.06f;
+        return (start, start + width);
     }
 
     void RefreshBoneChoices()
@@ -267,7 +358,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             foreach (var target in TentacleLimbTargetResolver.Discover(namedBones))
                 _limbTargets.Add(new RuntimeLimbTarget(target));
 
-            _claimedLimbTargets = new bool[_limbTargets.Count];
             _boneStatus = _limbTargets.Count > 0
                 ? $"LivePose map ready. Automatically detected {_limbTargets.Count} forearm/shin targets; upper arms and thighs are excluded."
                 : _boneChoices.Count > 0
@@ -302,7 +392,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         Vector3 playerPosition = player.Position;
         float playerYaw = player.Rotation;
-        if (!IsFinite(playerPosition) || !float.IsFinite(playerYaw))
+        if (!TentaclePoseMath.IsFinite(playerPosition) || !float.IsFinite(playerYaw))
         {
             _status = "Cannot spawn: the local-player transform is invalid.";
             return;
@@ -311,9 +401,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _playerAddress = player.Address;
         _movementInputLock.SetLocked(false);
         float now = (float)_clock.Elapsed.TotalSeconds;
-        for (int i = 0; i < TentacleCount; i++)
+        _crew.Reset();
+        for (int i = RingCount; i < DriverCount; i++)
+            _drivers[i].Stop();
+        for (int i = 0; i < RingCount; i++)
         {
-            float angle = playerYaw + i * (Tau / TentacleCount);
+            float angle = playerYaw + i * (Tau / RingCount);
             Vector3 outward = new(Sin(angle), 0f, Cos(angle));
             Vector3 root = playerPosition + outward * _rootRadius;
             if (CollisionProbe.TrySampleGroundPoint(root, 3f, 9f, 1, out Vector3 ground, out _))
@@ -322,7 +415,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 root.Y = playerPosition.Y;
 
             float inwardYaw = Atan2(playerPosition.X - root.X, playerPosition.Z - root.Z);
-            _drivers[i].Start(root, inwardYaw, i * (Tau / TentacleCount), now);
+            _drivers[i].Start(root, inwardYaw, i * (Tau / RingCount), now);
         }
 
         Array.Fill(_assignedLimbTargets, -1);
@@ -347,11 +440,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _running = false;
         _visualLimbPose.ClearRequests();
         _movementInputLock.SetLocked(false);
-        for (int i = 0; i < TentacleCount; i++)
+        for (int i = 0; i < DriverCount; i++)
             _drivers[i].Stop();
         RestoreWalkStateSafely();
         _playerAddress = 0;
-        Array.Fill(_assignedLimbTargets, -1);
+        _crew.Reset();
         _status = reason;
     }
 
@@ -380,86 +473,33 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             Vector3 playerPosition = player.Position;
             bool anyHolding = false;
 
-            // Preserve targets already being approached/held, then let idle strands claim the
-            // nearest unclaimed segment. This prevents all four roots from selecting one wrist.
-            Array.Clear(_claimedLimbTargets, 0, _claimedLimbTargets.Length);
-            for (int i = 0; i < TentacleCount; i++)
-            {
-                int assigned = _assignedLimbTargets[i];
-                if (_drivers[i].IsEngaged && assigned >= 0 && assigned < _limbTargets.Count
-                    && _limbTargets[assigned].IsValid)
-                    _claimedLimbTargets[assigned] = true;
-            }
-
-            for (int i = 0; i < TentacleCount; i++)
-            {
-                GrabTentacleDriver driver = _drivers[i];
-                int targetIndex = -1;
-                if (driver.IsEngaged)
-                {
-                    int assigned = _assignedLimbTargets[i];
-                    if (assigned >= 0 && assigned < _limbTargets.Count && _limbTargets[assigned].IsValid)
-                        targetIndex = assigned;
-                }
-                else if (driver.CanAcquire)
-                {
-                    float bestDistance = _activationRadius;
-                    for (int candidate = 0; candidate < _limbTargets.Count; candidate++)
-                    {
-                        RuntimeLimbTarget target = _limbTargets[candidate];
-                        if (!target.IsValid || _claimedLimbTargets[candidate])
-                            continue;
-
-                        Vector3 midpoint = (target.ProximalWorld + target.DistalWorld) * 0.5f;
-                        float distance = driver.DistanceToAnchor(midpoint);
-                        if (distance < bestDistance)
-                        {
-                            bestDistance = distance;
-                            targetIndex = candidate;
-                        }
-                    }
-
-                    if (targetIndex >= 0)
-                    {
-                        _assignedLimbTargets[i] = targetIndex;
-                        _claimedLimbTargets[targetIndex] = true;
-                    }
-                }
-
-                bool hasTarget = targetIndex >= 0;
-                Vector3 proximal = hasTarget ? _limbTargets[targetIndex].ProximalWorld : default;
-                Vector3 distal = hasTarget ? _limbTargets[targetIndex].DistalWorld : default;
-                if (hasTarget)
-                {
-                    RuntimeLimbTarget target = _limbTargets[targetIndex];
-                    bool shin = target.Definition.Label.Contains("shin", StringComparison.OrdinalIgnoreCase);
-                    driver.SetSkin(target.Front, shin ? _shinProfile : _forearmProfile, new SkinWrapSettings
-                    {
-                        Embed = _skinEmbed, Turns = _skinTurns, StartT = _skinStart, EndT = _skinEnd, Girth = _skinGirth,
-                        PhaseRate = 2.0f,
-                    });
-                }
-
-                driver.Step(dt, now, playerPosition, hasTarget, proximal, distal,
-                    _activationRadius, _releaseDistance, _baseRadius);
-
-                if (!driver.IsEngaged)
-                    _assignedLimbTargets[i] = -1;
-                anyHolding |= driver.IsHolding;
-            }
-
-            int validHeldTargets = 0;
-            for (int i = 0; i < TentacleCount; i++)
-            {
-                int assigned = _assignedLimbTargets[i];
-                if (_drivers[i].IsHolding && assigned >= 0 && assigned < _limbTargets.Count
-                    && _limbTargets[assigned].IsValid)
-                    validHeldTargets++;
-            }
+            ArmPose arms = _poseCharacter ? _visualLimbPose.GetHoldStatus()?.Arms ?? ArmPose.Spread : ArmPose.Spread;
 
             // With the body posed, the controller in the render hook decides when movement stops (enough limbs gripped,
             // or the player is off the ground). Otherwise only the grip threshold applies.
             TentacleVisualLimbPose.HoldStatus? hold = _poseCharacter ? _visualLimbPose.GetHoldStatus() : null;
+            bool lifted = hold is { RigOk: true, Phase: HoldPhase.Rising or HoldPhase.Suspended };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                bool valid = i < _limbTargets.Count && _limbTargets[i].IsValid;
+                _limbValid[i] = valid;
+                _limbProximal[i] = valid ? _limbTargets[i].ProximalWorld : default;
+                _limbDistal[i] = valid ? _limbTargets[i].DistalWorld : default;
+            }
+
+            // The crew claims limbs, steps every tentacle and, once the player is lifted, swaps far tentacles for closer ones.
+            _groundAround = playerPosition;
+            _frameArms = arms;
+            _frameDt = dt;
+            anyHolding = _crew.Step(_handoff, dt, now, hold?.Lift ?? 0f, lifted, playerPosition, _limbProximal, _limbDistal, _limbValid,
+                _activationRadius, _releaseDistance, _baseRadius, _groundSampler, _prepareSkin);
+
+            int validHeldTargets = 0;
+            for (int limb = 0; limb < RingCount; limb++)
+                if (_limbValid[limb] && Holders(limb) > 0)
+                    validHeldTargets++;
+
             bool stop = hold is { RigOk: true } ? hold.MovementLocked : validHeldTargets >= Math.Max(1, _holdConfig.MinLimbsToHalt);
             bool wantLock = _lockMovement && stop;
             bool suppressed = wantLock && _movementInputLock.SetLocked(true);
@@ -503,7 +543,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         var requests = new TentacleVisualLimbPose.PoseRequest[4];
         if (_running && _poseCharacter)
         {
-            for (int tentacle = 0; tentacle < TentacleCount; tentacle++)
+            for (int tentacle = 0; tentacle < DriverCount; tentacle++)
             {
                 if (!_drivers[tentacle].IsHolding)
                     continue;
@@ -691,10 +731,10 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     {
         var sb = new StringBuilder();
         sb.AppendLine("FPSBooster Tentacle Grab Lab");
-        sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={TentacleCount}");
+        sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={RingCount}+{DriverCount - RingCount} relief");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}, legConvention={_legConvention}");
-        sb.AppendLine($"body: style={_holdConfig.Style}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {
@@ -710,12 +750,13 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             foreach (var choice in _boneChoices)
                 sb.AppendLine($"Bone map: P{choice.PartialIndex}/B{choice.BoneIndex} {choice.Name}");
         }
-        for (int i = 0; i < TentacleCount; i++)
-            sb.AppendLine($"Tentacle {i + 1} target={(_assignedLimbTargets[i] >= 0 && _assignedLimbTargets[i] < _limbTargets.Count ? _limbTargets[_assignedLimbTargets[i]].Definition.Label : "none")}");
+        for (int i = 0; i < DriverCount; i++)
+            if (_drivers[i].IsEnabled)
+                sb.AppendLine($"{(_crew.IsRelief(i) ? "Relief" : "Tentacle")} {i + 1} target={(_assignedLimbTargets[i] >= 0 && _assignedLimbTargets[i] < _limbTargets.Count ? _limbTargets[_assignedLimbTargets[i]].Definition.Label : "none")}");
         sb.AppendLine($"activation={_activationRadius:F2}, release={_releaseDistance:F2}, rootRadius={_rootRadius:F2}, baseRadius={_baseRadius:F3}, centerlineNodes={CenterlineNodes}");
         sb.AppendLine($"forceWalkWhileHeld={_forceWalkWhileHeld}, walkOverrideActive={_walkOverrideActive}, previousIsWalking={_walkStateBeforeOverride}, walkStatus={_lastWalkStatus}");
         sb.AppendLine($"lockMovement={_lockMovement}, limbsToStopMovement={_holdConfig.MinLimbsToHalt}, movementInputLocked={_movementInputLock.IsLocked}, restraintStatus={RestraintText()}");
-        sb.AppendLine($"movementInputStatus={_movementInputLock.Status}, suppressedWalkFrames={_movementInputLock.SuppressedWalkFrames}, suppressedFlyFrames={_movementInputLock.SuppressedFlyFrames}");
+        sb.AppendLine($"movementInputStatus={_movementInputLock.Status}, suppressedWalkFrames={_movementInputLock.SuppressedWalkFrames}, suppressedFlyFrames={_movementInputLock.SuppressedFlyFrames}, blockJump={_movementInputLock.BlockJump}/hooked={_movementInputLock.JumpBlockAvailable}/vetoed={_movementInputLock.VetoedJumps}, blockMouseTurn={_movementInputLock.BlockMouseTurn}/hooked={_movementInputLock.MouseTurnBlockAvailable}/masked={_movementInputLock.MaskedMouseTurnQueries}");
         sb.AppendLine($"poseHookAvailable={_visualLimbPose.IsAvailable}, poseFrames={_visualLimbPose.PoseFrames}, poseSkippedFrames={_visualLimbPose.SkippedFrames}, poseStatus={_visualLimbPose.Status}");
         sb.AppendLine("Safety: ground movement hook zeros normal directional/turn axes only when both ordinary-input gates pass; flight hook zeros its directional/vertical/turn axes while restraint is active. This is not a server/forced-motion freeze. GameObject.Position/SetPosition, hitbox, collision, velocity, and physics are not modified.");
         sb.AppendLine("Bone status: " + _boneStatus);
@@ -724,8 +765,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine("GPU renderer: " + _gpu.Status + (_gpu.Error != null ? " STOPPED: " + _gpu.Error : string.Empty));
         sb.AppendLine("Light: " + _gpu.Light.Description);
         sb.AppendLine("Status: " + _status);
-        for (int i = 0; i < TentacleCount; i++)
-            sb.AppendLine($"Tentacle {i + 1}: {_drivers[i].Status}; enabled={_drivers[i].IsEnabled}; holding={_drivers[i].IsHolding}");
+        sb.AppendLine($"handoff: enabled={_handoff.Enabled}, distance={_handoff.Distance:F2}, minLift={_handoff.MinLift:F2}, rootOffset={_handoff.RootOffset:F2}, overlap={_handoff.Overlap:F2}s, maxAtOnce={_handoff.MaxAtOnce}; swaps={_crew.Swaps}, attempts={_crew.Attempts}, gaveUp={_crew.GaveUp}, inProgress={_crew.ReliefsInProgress}");
+        for (int i = 0; i < DriverCount; i++)
+            sb.AppendLine($"{(_crew.IsRelief(i) ? "Relief" : "Tentacle")} {i + 1}: {_drivers[i].Status}; enabled={_drivers[i].IsEnabled}; holding={_drivers[i].IsHolding}; presence={_drivers[i].Presence:F2}");
         sb.AppendLine("Rendering: procedural world-space tube mesh, two raised sucker rows, dorsal ribbing, draw-time Control.ViewProjection, reversed-Z scene-depth composite.");
         sb.AppendLine("Target filter: left/right forearms and left/right shins only; shins use foot j_asi_d -> calf j_asi_c as the two segment endpoints (not a standalone foot target). Upper arms and thighs are excluded; j_asi_e toe/foot extras are unused.");
         sb.AppendLine("Limb wrap: skin-aware coil on the limb's tapered elliptical cross-section (radii from segment length), 24 centerline nodes, per-link rest lengths, reduced bend resistance while holding.");
@@ -742,14 +784,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _visualLimbPose.ClearRequests();
         _movementInputLock.SetLocked(false);
         RestoreWalkStateSafely();
-        for (int i = 0; i < TentacleCount; i++)
+        for (int i = 0; i < DriverCount; i++)
             _drivers[i].Stop();
         _movementInputLock.Dispose();
         _visualLimbPose.Dispose();
         _gpu.Dispose();
     }
-
-    static bool IsFinite(Vector3 value)
-        => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
 }

@@ -39,7 +39,7 @@ public sealed class TentacleBoneSolver
         if (pos.Length < Bones || rot.Length < Bones || scale.Length < Bones) return false;
         for (int i = 0; i < Bones; i++)
         {
-            if (!IsFinite(pos[i]) || !IsFinite(scale[i])) return false;
+            if (!TentaclePoseMath.IsFinite(pos[i]) || !TentaclePoseMath.IsFinite(scale[i])) return false;
             _restPos[i] = pos[i];
             float l = rot[i].LengthSquared();
             _restRot[i] = float.IsFinite(l) && l > 1e-8f ? Quaternion.Normalize(rot[i]) : Quaternion.Identity;
@@ -150,7 +150,6 @@ public sealed class TentacleBoneSolver
         return Quaternion.Normalize(new Quaternion(c.X, c.Y, c.Z, 1f + dot));
     }
 
-    static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 }
 
 /// Decides where the native test actor stands and what shape its 16 leash bones take; the probe keeps owning the actor, the Penumbra mod and the Havok pose write. Both calls happen on the framework thread; Tentacle Lab is the one implementation.

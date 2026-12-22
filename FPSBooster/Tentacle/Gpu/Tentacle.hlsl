@@ -2,7 +2,7 @@
 // in the vertex shader. Positions are relative to the camera so float precision does not depend on where in the zone the player stands.
 #define SAMPLES 49
 #define RING 12
-#define MAX_STRANDS 4
+#define MAX_STRANDS 8
 #define SUCKERS 20
 #define GROUPS 4          // shadow culling: each strand is four groups of four capsules
 static const float TAU = 6.283185307f;

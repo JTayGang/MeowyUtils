@@ -119,7 +119,7 @@ public sealed class TentacleModelPose
         => Abs(q.W) > 0.9999995f && new Vector3(q.X, q.Y, q.Z).LengthSquared() < 1e-12f;
 }
 
-/// Small rotation helpers shared by the retargeter and its tests.
+/// Pure math helpers shared by tentacle simulation, rigging and tests.
 public static class TentaclePoseMath
 {
     public static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
@@ -131,6 +131,18 @@ public static class TentaclePoseMath
         => v.LengthSquared() > 1e-12f && IsFinite(v) ? Vector3.Normalize(v) : fallback;
 
     public static Vector3 ProjectOnPlane(Vector3 v, Vector3 unitNormal) => v - unitNormal * Vector3.Dot(v, unitNormal);
+
+    internal static Vector3 SafePerpendicular(Vector3 direction)
+    {
+        Vector3 reference = Abs(Vector3.Dot(direction, Vector3.UnitY)) < 0.88f ? Vector3.UnitY : Vector3.UnitX;
+        return NormalizeOr(Vector3.Cross(direction, reference), Vector3.UnitZ);
+    }
+
+    internal static Vector3 CubicBezier(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
+    {
+        float u = 1f - t;
+        return u * u * u * p0 + 3f * u * u * t * p1 + 3f * u * t * t * p2 + t * t * t * p3;
+    }
 
     /// Shortest rotation taking from onto to; a 180° turn uses oppositeAxis.
     public static Quaternion Swing(Vector3 from, Vector3 to, Vector3 oppositeAxis = default)

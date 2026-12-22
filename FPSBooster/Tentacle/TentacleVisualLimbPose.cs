@@ -290,8 +290,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
             accumulatedScale *= localScale;
         }
 
-        if (!IsFinite(position) || !float.IsFinite(rotation.X) || !float.IsFinite(rotation.Y)
-            || !float.IsFinite(rotation.Z) || !float.IsFinite(rotation.W)
+        if (!TentaclePoseMath.IsFinite(position) || !TentaclePoseMath.IsFinite(rotation)
             || rotation.LengthSquared() < 1e-8f)
             return false;
 
@@ -304,9 +303,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     {
         var rotation = new Quaternion(transform.Rotation.X, transform.Rotation.Y,
             transform.Rotation.Z, transform.Rotation.W);
-        return float.IsFinite(rotation.X) && float.IsFinite(rotation.Y)
-            && float.IsFinite(rotation.Z) && float.IsFinite(rotation.W)
-            && rotation.LengthSquared() > 1e-8f
+        return TentaclePoseMath.IsFinite(rotation) && rotation.LengthSquared() > 1e-8f
             ? Quaternion.Normalize(rotation) : Quaternion.Identity;
     }
 
@@ -436,7 +433,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         hkQsTransformf* bone = ReadBoneModelSpace(pose, index);
         if (bone == null) return false;
         position = new Vector3(bone->Translation.X, bone->Translation.Y, bone->Translation.Z);
-        return IsFinite(position);
+        return TentaclePoseMath.IsFinite(position);
     }
 
     static bool TryGetModelToWorld(CharacterBase* characterBase, out Vector3 rootPosition,
@@ -456,10 +453,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         float factor = factor1 * factor2;
         rootScale = drawScale * factor;
 
-        return IsFinite(rootPosition) && IsFinite(rootScale)
+        return TentaclePoseMath.IsFinite(rootPosition) && TentaclePoseMath.IsFinite(rootScale)
             && rootScale.X > 1e-4f && rootScale.Y > 1e-4f && rootScale.Z > 1e-4f
-            && float.IsFinite(rootRotation.X) && float.IsFinite(rootRotation.Y)
-            && float.IsFinite(rootRotation.Z) && float.IsFinite(rootRotation.W)
+            && TentaclePoseMath.IsFinite(rootRotation)
             && float.IsFinite(factor) && factor > 0f && factor <= 8f;
     }
 
@@ -486,9 +482,6 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         if (previous == 0) return 1f / 60f;
         return Math.Clamp((float)((now - previous) / (double)System.Diagnostics.Stopwatch.Frequency), 0f, 0.05f);
     }
-
-    static bool IsFinite(Vector3 value)
-        => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     public void Dispose()
     {
@@ -526,7 +519,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     }
 
     public sealed record HoldStatus(HoldPhase Phase, float Lift, float Limp, float Blend, bool MovementLocked,
-        int Gripped, float[] PinLoad, bool RigOk, string Rig, string Detail, long Frames);
+        int Gripped, float[] PinLoad, bool RigOk, string Rig, string Detail, long Frames, ArmPose Arms = ArmPose.Spread);
 
     /// The limb segments as actually posed this frame (after our own writes), for the tentacles to wrap.
     sealed class PosedSnapshot
@@ -603,7 +596,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
 
         limb = new WrapLimb { Start = snapshot.Start[index], End = snapshot.End[index], Front = snapshot.Front[index] };
         status = $"posed limb · sequence {Interlocked.Read(ref _sFrames)}";
-        return IsFinite(limb.Start) && IsFinite(limb.End) && IsFinite(limb.Front);
+        return TentaclePoseMath.IsFinite(limb.Start) && TentaclePoseMath.IsFinite(limb.End) && TentaclePoseMath.IsFinite(limb.Front);
     }
 
     void ResetSuspension()
@@ -716,7 +709,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         RagdollAnimation animation = _sAnimation;
         ragdollRig.Sample(baseline, rootPosition, rootRotation, rootScale, animation);
         for (int j = 0; j < TentacleJoints.Count; j++)
-            if (!IsFinite(animation.Joint[j])) { Decline("the animation pose contains a non-finite joint"); return; }
+            if (!TentaclePoseMath.IsFinite(animation.Joint[j])) { Decline("the animation pose contains a non-finite joint"); return; }
         BodyMetrics metrics = BodyMetrics.FromJoints(animation.Joint);
 
         // Requests: one per held limb; the controller owns grip, tug, lift and release timing.
@@ -730,7 +723,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         for (int slot = 0; slot < requests.Length; slot++)
         {
             PoseRequest request = requests[slot];
-            if (!request.Active || !IsFinite(request.RootWorld)) continue;
+            if (!request.Active || !TentaclePoseMath.IsFinite(request.RootWorld)) continue;
             int limb = (request.IsForearm ? 0 : 2) + (request.IsLeft ? 0 : 1);
             input[limb] = new LimbHoldInput { Holding = true, RootWorld = request.RootWorld };
         }
@@ -854,7 +847,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
                 Quaternion rotation = ReadRotation(before);
                 TentacleRagdollRig.Follow(baseline.Position[on], baseline.Rotation[on], work.Position[on], work.Rotation[on],
                     ref position, ref rotation);
-                if (!IsFinite(position) || !TentaclePoseMath.IsFinite(rotation)) continue;
+                if (!TentaclePoseMath.IsFinite(position) || !TentaclePoseMath.IsFinite(rotation)) continue;
                 after.Translation.X = position.X; after.Translation.Y = position.Y; after.Translation.Z = position.Z;
                 after.Rotation.X = rotation.X; after.Rotation.Y = rotation.Y; after.Rotation.Z = rotation.Z; after.Rotation.W = rotation.W;
                 hkQsTransformf* target = AccessBone(hung, i);
@@ -892,7 +885,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         for (int i = 0; i < work.Count; i++)
         {
             if (!work.Dirty[i]) continue;
-            if (!IsFinite(work.Position[i]) || !TentaclePoseMath.IsFinite(work.Rotation[i])) return false;
+            if (!TentaclePoseMath.IsFinite(work.Position[i]) || !TentaclePoseMath.IsFinite(work.Rotation[i])) return false;
         }
 
         _frameStarts.Clear();
@@ -956,7 +949,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
             Vector3 startWorld = ModelToWorld(startModel, rootPosition, rootRotation, rootScale);
             Vector3 endWorld = ModelToWorld(endModel, rootPosition, rootRotation, rootScale);
             float length = Vector3.Distance(startWorld, endWorld);
-            if (!IsFinite(startWorld) || !IsFinite(endWorld) || !IsFinite(frontWorld) || !float.IsFinite(length) || length < 0.07f || length > 1.35f)
+            if (!TentaclePoseMath.IsFinite(startWorld) || !TentaclePoseMath.IsFinite(endWorld) || !TentaclePoseMath.IsFinite(frontWorld) || !float.IsFinite(length) || length < 0.07f || length > 1.35f)
                 continue;
             snapshot.Start[limb] = startWorld;
             snapshot.End[limb] = endWorld;
@@ -972,7 +965,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         Array.Copy(_sPinLoad, load, TargetCount);
         Volatile.Write(ref _holdStatus, new HoldStatus(_controller.Phase, _controller.Lift, _controller.LimpScale, _controller.BlendWeight,
             _controller.MovementLocked, _controller.GrippedCount, load, rigOk,
-            _sRig?.Report ?? string.Empty, detail, Interlocked.Read(ref _sFrames)));
+            _sRig?.Report ?? string.Empty, detail, Interlocked.Read(ref _sFrames), _controller.ArmsInEffect));
     }
 
     static HoldStatus FailureStatus(string reason)

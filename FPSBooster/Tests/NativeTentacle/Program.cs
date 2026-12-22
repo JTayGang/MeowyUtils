@@ -19,6 +19,8 @@ static class Program
         if (only is "all" or "hold") HoldControllerTests.Run();
         if (only is "all" or "pose") PoseTests.Run();
         if (only is "all" or "driver") DriverTests.Run();
+        if (only is "all" or "crew") CrewTests.Run();
+        if (only is "all" or "arms") ArmPoseTests.Run(args.Length > 1 ? args[1] : "");
         if (only is "all" or "render") RenderMathTests.Run();
         Console.WriteLine($"\n{T.Pass} passed, {T.Fail} failed");
         return T.Fail == 0 ? 0 : 1;

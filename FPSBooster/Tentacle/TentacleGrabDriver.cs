@@ -25,6 +25,9 @@ internal sealed class GrabTentacleDriver
     LimbSkinProfile _skinProfile = LimbSkinProfile.Forearm();
     SkinWrapSettings _skinSettings = SkinWrapSettings.Default(0.05f);
     float _stepDt = 1f / 60f;
+    float _presence = 1f;
+    bool _retiring;
+    const float EmergeSeconds = 0.35f, RetireSeconds = 0.55f;
 
     /// World position of the tentacle's ground root (the pre-lift tug direction and the strand's start).
     public Vector3 RootWorld => _rootWorld;
@@ -45,7 +48,10 @@ internal sealed class GrabTentacleDriver
     public bool IsHolding => _state == GrabState.Holding && _enabled;
     public bool IsReaching => _state == GrabState.Reaching && _enabled;
     public bool IsEngaged => (_state == GrabState.Reaching || _state == GrabState.Holding) && _enabled;
-    public bool CanAcquire => _state == GrabState.Idle && _enabled;
+    public bool CanAcquire => _state == GrabState.Idle && _enabled && !_retiring;
+    /// 0..1 visibility: a relief tentacle grows out of the ground and sinks back into it, so it never pops in or out.
+    public float Presence => _presence;
+    public bool IsRetiring => _retiring;
     public float DistanceToAnchor(Vector3 worldPosition) => Vector3.Distance(_anchor, worldPosition);
     public float Phase => _phase;
     public ReadOnlySpan<Vector3> Centerline => _strand.Pos;
@@ -63,8 +69,10 @@ internal sealed class GrabTentacleDriver
         _strand.BendStiffness = 0.30f;
     }
 
-    public void Start(Vector3 anchor, float yaw, float phase, float now)
+    public void Start(Vector3 anchor, float yaw, float phase, float now, bool emerge = false)
     {
+        _presence = emerge ? 0f : 1f;
+        _retiring = false;
         _anchor = anchor;
         _yaw = yaw;
         _phase = phase;
@@ -81,9 +89,29 @@ internal sealed class GrabTentacleDriver
         _strand.PinEnd = false;
     }
 
+    /// Lets go: a reaching or holding tentacle unwinds and retracts to its idle pose.
+    public void Release()
+    {
+        if (_state is not (GrabState.Reaching or GrabState.Holding))
+            return;
+        _state = GrabState.Releasing;
+        _stateAge = 0f;
+        _blendIntoHold = false;
+    }
+
+    /// Lets go and sinks away; the driver stops itself once it has faded out.
+    public void Retire()
+    {
+        if (!_enabled)
+            return;
+        Release();
+        _retiring = true;
+    }
+
     public void Stop()
     {
         _enabled = false;
+        _retiring = false;
         _state = GrabState.Idle;
         _strand.PinEnd = false;
     }
@@ -95,6 +123,17 @@ internal sealed class GrabTentacleDriver
         float safeDt = Math.Clamp(dt, 0f, 0.1f);
         _stepDt = safeDt;
         _stateAge += safeDt;
+        if (_retiring)
+        {
+            _presence = Max(0f, _presence - safeDt / RetireSeconds);
+            if (_presence <= 0f)
+            {
+                Stop();
+                return;
+            }
+        }
+        else if (_presence < 1f)
+            _presence = Min(1f, _presence + safeDt / EmergeSeconds);
 
         Vector3 midpoint = (limbProximal + limbDistal) * 0.5f;
         float playerDistance = Vector3.Distance(_anchor, playerPosition);
@@ -231,13 +270,7 @@ internal sealed class GrabTentacleDriver
     static void BuildBezier(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, Vector3[] output)
     {
         for (int i = 0; i < output.Length; i++)
-            output[i] = Cubic(p0, p1, p2, p3, i / (output.Length - 1f));
-    }
-
-    static Vector3 Cubic(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
-    {
-        float u = 1f - t;
-        return u * u * u * p0 + 3f * u * u * t * p1 + 3f * u * t * t * p2 + t * t * t * p3;
+            output[i] = TentaclePoseMath.CubicBezier(p0, p1, p2, p3, i / (output.Length - 1f));
     }
 
     static float GuideLength(Vector3[] points)

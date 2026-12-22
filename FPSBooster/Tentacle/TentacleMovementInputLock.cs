@@ -1,12 +1,15 @@
 using System.Runtime.InteropServices;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
 
 namespace FPSBooster;
 
-/// Optional local-only suppression of normal movement axes after the game's own input sampling, for the Tentacle Grab test; never writes Position, velocity, collision or server state, and additive or scripted movement is preserved.
+/// Optional local-only suppression of the player's control while held, for the Tentacle Grab test: normal movement axes after the game's own input sampling, jumping, and turning with the right mouse button held. It never writes Position, velocity, collision or server state, and additive or scripted movement is preserved. Each part is hooked separately and fails open.
 public sealed unsafe class TentacleMovementInputLock : IDisposable
 {
+    const uint JumpGeneralActionId = 2;
     const string RmiWalkCallSiteSignature = "E8 ?? ?? ?? ?? 80 7B 3E 00 48 8D 3D";
     const string RmiFlyCallSiteSignature = "E8 ?? ?? ?? ?? 0F B6 0D ?? ?? ?? ?? B8";
     const string RmiWalkInputEnabled1Signature = "E8 ?? ?? ?? ?? 84 C0 75 10 38 43 3C";
@@ -41,18 +44,31 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
 
     Hook<RmiWalkDelegate>? _rmiWalkHook;
     Hook<RmiFlyDelegate>? _rmiFlyHook;
+    Hook<ActionManager.Delegates.UseAction>? _useActionHook;
+    Hook<InputManager.Delegates.GetInputStatus>? _inputStatusHook;
     RmiWalkInputEnabledDelegate? _walkInputEnabled1;
     RmiWalkInputEnabledDelegate? _walkInputEnabled2;
-    bool _initializationAttempted;
+    bool _initializationAttempted, _extrasAttempted;
     int _lockActive;
     long _suppressedWalkFrames;
     long _suppressedFlyFrames;
+    long _vetoedJumps;
+    long _maskedMouseTurn;
     bool _disposed;
+
+    /// Veto the Jump general action while locked.
+    public bool BlockJump = true;
+    /// Hide the right mouse button's camera input while locked, so holding it no longer turns the character with the camera; left-drag orbiting is untouched.
+    public bool BlockMouseTurn = true;
 
     public bool IsLocked => Volatile.Read(ref _lockActive) != 0;
     public bool IsAvailable => _rmiWalkHook != null && _rmiFlyHook != null;
     public long SuppressedWalkFrames => Interlocked.Read(ref _suppressedWalkFrames);
     public long SuppressedFlyFrames => Interlocked.Read(ref _suppressedFlyFrames);
+    public bool JumpBlockAvailable => _useActionHook != null;
+    public bool MouseTurnBlockAvailable => _inputStatusHook != null;
+    public long VetoedJumps => Interlocked.Read(ref _vetoedJumps);
+    public long MaskedMouseTurnQueries => Interlocked.Read(ref _maskedMouseTurn);
     public string Status { get; private set; } = "Not initialized; hooks install only when movement is first stopped.";
 
     public TentacleMovementInputLock(IGameInteropProvider interop, ISigScanner sigScanner, IPluginLog log)
@@ -76,12 +92,70 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
             return true;
         }
 
-        if (!EnsureHooks())
+        bool movement = EnsureHooks();
+        EnsureExtraHooks();
+        if (!movement && !JumpBlockAvailable && !MouseTurnBlockAvailable)
             return false;
 
         Volatile.Write(ref _lockActive, 1);
-        Status = "Active; ground normal directional/turn axes are suppressed when ordinary-input gates pass, and flight directional/vertical/turn axes are suppressed. Forced/server displacement is not blocked.";
-        return true;
+        Status = "Active; " + (movement ? "ground directional/turn axes are suppressed when ordinary-input gates pass and flight axes are suppressed" : "movement hooks unavailable")
+            + "; jump " + (JumpBlockAvailable ? (BlockJump ? "blocked" : "allowed (option off)") : "hook unavailable")
+            + "; right-mouse turning " + (MouseTurnBlockAvailable ? (BlockMouseTurn ? "blocked" : "allowed (option off)") : "hook unavailable")
+            + ". Forced/server displacement is not blocked.";
+        return movement || JumpBlockAvailable || MouseTurnBlockAvailable;
+    }
+
+    /// The jump and mouse-turn hooks are separate from the movement ones, so a signature that stops resolving costs only that part.
+    void EnsureExtraHooks()
+    {
+        if (_extrasAttempted)
+            return;
+
+        _extrasAttempted = true;
+        try
+        {
+            var hook = _interop.HookFromAddress<ActionManager.Delegates.UseAction>(ActionManager.Addresses.UseAction.Value, UseActionDetour);
+            hook.Enable();
+            _useActionHook = hook;
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, "FPSBooster: Tentacle Grab could not hook ActionManager.UseAction; jumping will not be blocked.");
+        }
+
+        try
+        {
+            var hook = _interop.HookFromAddress<InputManager.Delegates.GetInputStatus>(InputManager.Addresses.GetInputStatus.Value, InputStatusDetour);
+            hook.Enable();
+            _inputStatusHook = hook;
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, "FPSBooster: Tentacle Grab could not hook InputManager.GetInputStatus; right-mouse turning will not be blocked.");
+        }
+    }
+
+    bool UseActionDetour(ActionManager* self, ActionType actionType, uint actionId, ulong targetId, uint extraParam, ActionManager.UseActionMode mode, uint comboRouteId, bool* outOptAreaTargeted)
+    {
+        if (actionType == ActionType.GeneralAction && actionId == JumpGeneralActionId && BlockJump && Volatile.Read(ref _lockActive) != 0)
+        {
+            Interlocked.Increment(ref _vetoedJumps);
+            return false;
+        }
+
+        return _useActionHook!.Original(self, actionType, actionId, targetId, extraParam, mode, comboRouteId, outOptAreaTargeted);
+    }
+
+    bool InputStatusDetour(InputManager* self, InputCode code)
+    {
+        bool result = _inputStatusHook!.Original(self, code);
+        if (result && code == InputCode.CAMERA_MOUSE_CANCEL && BlockMouseTurn && Volatile.Read(ref _lockActive) != 0)
+        {
+            Interlocked.Increment(ref _maskedMouseTurn);
+            return false;
+        }
+
+        return result;
     }
 
     bool EnsureHooks()
@@ -194,10 +268,16 @@ public sealed unsafe class TentacleMovementInputLock : IDisposable
         Volatile.Write(ref _lockActive, 0);
         try { _rmiWalkHook?.Disable(); } catch { }
         try { _rmiFlyHook?.Disable(); } catch { }
+        try { _useActionHook?.Disable(); } catch { }
+        try { _inputStatusHook?.Disable(); } catch { }
         try { _rmiWalkHook?.Dispose(); } catch { }
         try { _rmiFlyHook?.Dispose(); } catch { }
+        try { _useActionHook?.Dispose(); } catch { }
+        try { _inputStatusHook?.Dispose(); } catch { }
         _rmiWalkHook = null;
         _rmiFlyHook = null;
+        _useActionHook = null;
+        _inputStatusHook = null;
         _walkInputEnabled1 = null;
         _walkInputEnabled2 = null;
         Status = "Disposed; movement input is no longer intercepted.";

@@ -1,13 +1,7 @@
 # Native skeletal model test assets
 
-These files provide the custom Wind-Up Leviathan leash test model used by Grabby & Slappy
-0.1.375. FPSBooster uses them only as a local proof-of-concept fixture for native character
-model rendering and 16-bone deformation.
+Fixture: the custom Wind-Up Leviathan leash model from Grabby & Slappy 0.1.375. FPSBooster embeds it only for local native-character rendering and 16-bone deformation research.
 
-The runtime copies the embedded files into the plugin config directory under
-`NativeSkeletalModel/` and maps them to the original FFXIV asset paths using a Penumbra
-temporary mod and a per-object temporary collection.
+At runtime, the plugin copies the embedded files to its config directory under `NativeSkeletalModel/` and maps them to the original FFXIV resource paths through a Penumbra temporary mod and per-object temporary collection. Each file is checked against its expected length and SHA-256 before mapping.
 
-At runtime, FPSBooster verifies each embedded file by expected length and SHA-256 before mapping it.
-See `DLL_REFERENCE_NOTES.md` at the project root for the recovered method flow, exact asset hashes,
-and game-path map. See `NOTICE.txt` for the redistribution caveat.
+See the root `DLL_REFERENCE_NOTES.md` for recovered method flow, exact hashes, and game-path mappings; see `NOTICE.txt` for the redistribution caveat.

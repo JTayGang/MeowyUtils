@@ -12,7 +12,7 @@ namespace FPSBooster;
 /// Draws grounded tentacles on the GPU: an instanced tube and suckers from 49 frames per strand, depth-tested against the game's scene depth and lit from its environment, with soft ground and contact shadows. Output is one ImGui image of just the pixels involved; nothing is written to the game's targets. No fallback: if it cannot start, nothing is drawn and Error says why.
 internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
 {
-    public const int MaxStrands = 4;
+    public const int MaxStrands = 8;
     const int Samples = TentacleStrandFrames.Count;
     const int Ring = 12;
     const int SuckersPerStrand = 20;

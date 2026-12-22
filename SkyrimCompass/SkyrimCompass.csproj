@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
     <!-- Bump before every release so Dalamud offers the update. -->
-    <Version>2.1.0.0</Version>
+    <Version>2.1.0.1</Version>
   </PropertyGroup>
 
   <ItemGroup>

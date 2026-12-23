@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Headless net10.0 tests for Tentacle Grab maths; the plugin project excludes Tests/**. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <UseAppHost>false</UseAppHost>
+    <TieredCompilation>false</TieredCompilation>
+    <NoWarn>CS1591;CS8981;CS0105;CS0162;CS0168;CS0219;CS0414;CS0649;CS0169;CS8618;CS8625;CS8600;CS8601;CS8602;CS8603;CS8604;CS8605;CS8619;CS8620;CS8714</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Tentacle/TentacleMath.cs" />
+    <Compile Include="../../Tentacle/TentacleStrand.cs" />
+    <Compile Include="../../Tentacle/TentacleModelPose.cs" />
+    <Compile Include="../../Tentacle/TentacleBodyShape.cs" />
+    <Compile Include="../../Tentacle/TentacleBodyRig.cs" />
+    <Compile Include="../../Tentacle/TentacleRagdoll.cs" />
+    <Compile Include="../../Tentacle/TentacleSkinWrap.cs" />
+    <Compile Include="../../Tentacle/TentacleHoldController.cs" />
+    <Compile Include="../../Tentacle/TentacleGrabRuntime.cs" />
+    <Compile Include="*.cs" />
+    <Using Include="System.Numerics" />
+    <Using Include="System.MathF" Static="true" />
+    <Using Include="FPSBooster.TentacleMath" Static="true" />
+  </ItemGroup>
+</Project>

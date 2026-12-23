@@ -1,0 +1,242 @@
+namespace FPSBooster;
+
+/// The posed body as world-space capsules, so tentacle strands can go round it instead of through it.
+public sealed class TentacleBodyShape
+{
+    public struct Capsule
+    {
+        public Vector3 A, B;
+        public float Radius;
+        /// Limb (0 left forearm, 1 right forearm, 2 left shin, 3 right shin) this capsule is part of, so its own coil ignores it; -1 = none.
+        public int Limb;
+        /// Limb whose elbow or knee this capsule meets: ignored by the last links before that limb's coil; -1 = none.
+        public int Junction;
+    }
+
+    public const int MaxCapsules = 18;
+    public readonly Capsule[] Capsules = new Capsule[MaxCapsules];
+    public int Count { get; private set; }
+
+    public void Clear() => Count = 0;
+
+    /// joints are world positions indexed by BodyJoint. clearance scales every radius. Radii are for a body with a 0.55 pelvis-to-neck and grow with it.
+    public void Build(ReadOnlySpan<Vector3> joints, float clearance)
+    {
+        Count = 0;
+        if (joints.Length < (int)BodyJoint.Count) return;
+        Vector3 J(ReadOnlySpan<Vector3> j, BodyJoint joint) => j[(int)joint];
+
+        float scale = Math.Clamp((Vector3.Distance(J(joints, BodyJoint.Pelvis), J(joints, BodyJoint.Spine2))
+            + Vector3.Distance(J(joints, BodyJoint.Spine2), J(joints, BodyJoint.Neck))) / 0.55f, 0.4f, 2f);
+        float r = scale * Math.Clamp(clearance, 0.25f, 2f);
+
+        Vector3 pelvis = J(joints, BodyJoint.Pelvis), spine2 = J(joints, BodyJoint.Spine2), chest = J(joints, BodyJoint.Chest);
+        Vector3 neck = J(joints, BodyJoint.Neck), head = J(joints, BodyJoint.Head);
+        Add(J(joints, BodyJoint.HipL), J(joints, BodyJoint.HipR), 0.095f * r);
+        Add(pelvis, spine2, 0.11f * r);
+        Add(spine2, neck, 0.11f * r);
+        // The ribcage is wider than it is deep, which one capsule down the spine misses.
+        Add(Vector3.Lerp(chest, J(joints, BodyJoint.ShoulderL), 0.55f), Vector3.Lerp(chest, J(joints, BodyJoint.ShoulderR), 0.55f), 0.09f * r);
+        Add(neck, head, 0.05f * r);
+        Vector3 crown = TentaclePoseMath.NormalizeOr(head - neck, Vector3.UnitY) * scale;
+        Add(head + crown * 0.02f, head + crown * 0.10f, 0.10f * r);
+
+        for (int side = 0; side < 2; side++)
+        {
+            int arm = side, leg = 2 + side;
+            Vector3 shoulder = joints[(int)BodyJoint.ShoulderL + side], elbow = joints[(int)BodyJoint.ElbowL + side], wrist = joints[(int)BodyJoint.WristL + side];
+            Vector3 hip = joints[(int)BodyJoint.HipL + side], knee = joints[(int)BodyJoint.KneeL + side], ankle = joints[(int)BodyJoint.AnkleL + side];
+            Add(shoulder, elbow, 0.045f * r, junction: arm);
+            Add(elbow, wrist, 0.035f * r, limb: arm);
+            Add(wrist, wrist + TentaclePoseMath.NormalizeOr(wrist - elbow, -Vector3.UnitY) * (0.09f * scale), 0.035f * r, limb: arm);
+            Add(hip, knee, 0.075f * r, junction: leg);
+            Add(knee, ankle, 0.05f * r, limb: leg);
+            Add(ankle, joints[(int)BodyJoint.ToeL + side], 0.04f * r, limb: leg);
+        }
+    }
+
+    public void Add(Vector3 a, Vector3 b, float radius, int limb = -1, int junction = -1)
+    {
+        if (Count >= MaxCapsules || !TentaclePoseMath.IsFinite(a) || !TentaclePoseMath.IsFinite(b) || !(radius > 0f)) return;
+        Capsules[Count++] = new Capsule { A = a, B = b, Radius = radius, Limb = limb, Junction = junction };
+    }
+
+    /// Closest points of segment p0-p1 and a capsule's axis: t along the link, q on the axis. Returns the distance.
+    public static float Closest(Vector3 p0, Vector3 p1, Vector3 a, Vector3 b, out float t, out Vector3 q)
+    {
+        Vector3 d1 = p1 - p0, d2 = b - a, w = p0 - a;
+        float aa = d1.LengthSquared(), ee = d2.LengthSquared(), f = Vector3.Dot(d2, w), u;
+        if (aa <= 1e-10f) { t = 0f; u = ee > 1e-10f ? Saturate(f / ee) : 0f; }
+        else
+        {
+            float c = Vector3.Dot(d1, w);
+            if (ee <= 1e-10f) { u = 0f; t = Saturate(-c / aa); }
+            else
+            {
+                float bb = Vector3.Dot(d1, d2), denom = aa * ee - bb * bb;
+                t = denom > 1e-10f ? Saturate((bb * f - c * ee) / denom) : 0f;
+                u = (bb * t + f) / ee;
+                if (u < 0f) { u = 0f; t = Saturate(-c / aa); }
+                else if (u > 1f) { u = 1f; t = Saturate((bb - c) / aa); }
+            }
+        }
+        q = a + d2 * u;
+        return Vector3.Distance(p0 + d1 * t, q);
+    }
+
+    /// How deep the segment p0-p1, as a tube of the given radius, sits in any capsule that does not belong to limb.
+    public float Penetration(Vector3 p0, Vector3 p1, float tube, int limb)
+    {
+        float worst = 0f;
+        for (int c = 0; c < Count; c++)
+        {
+            ref readonly Capsule cap = ref Capsules[c];
+            if (limb >= 0 && cap.Limb == limb) continue;
+            worst = Max(worst, cap.Radius + tube - Closest(p0, p1, cap.A, cap.B, out _, out _));
+        }
+        return worst;
+    }
+}
+
+/// One strand's collision with the body. Prepare once per frame, Route the guide curve, then the strand calls Resolve after every sub-step.
+public sealed class TentacleBodyCollider : IStrandCollider
+{
+    const int MaxPairs = 192;
+    readonly int[] _link = new int[MaxPairs], _capsule = new int[MaxPairs];
+    int _pairs, _freeEnd, _exempt = -1;
+    float[] _tube = Array.Empty<float>();
+    // Last frame's detour per node, so the route keeps to the side it chose and can only change gradually.
+    Vector3[] _detour = Array.Empty<Vector3>(), _raw = Array.Empty<Vector3>();
+    TentacleBodyShape? _body;
+    Vector3 _root;
+
+    /// Nodes from freeEnd on are the coil (already laid on the skin) and are never moved. limb is the one this strand holds or is after.
+    public void Prepare(TentacleBodyShape body, int nodes, int freeEnd, int limb, float baseRadius, Vector3 root)
+    {
+        _body = body; _root = root; _exempt = limb;
+        _freeEnd = Math.Clamp(freeEnd, 1, nodes);
+        if (_tube.Length != nodes) { _tube = new float[nodes]; _detour = new Vector3[nodes]; _raw = new Vector3[nodes]; }
+        for (int i = 0; i < nodes; i++) _tube[i] = baseRadius * TentacleProfile.Taper(i / (nodes - 1f)) * 0.85f;
+        _pairs = 0;
+    }
+
+    bool Applies(in TentacleBodyShape.Capsule cap, int link)
+        => !(_exempt >= 0 && (cap.Limb == _exempt || cap.Junction == _exempt && link >= _freeEnd - 4));
+
+    /// Lists the link/capsule pairs near enough to touch this frame, from where the strand is now and where its guide wants it.
+    public void Gather(ReadOnlySpan<Vector3> strand, ReadOnlySpan<Vector3> guide)
+    {
+        _pairs = 0;
+        if (_body == null) return;
+        for (int i = 0; i < strand.Length - 1 && i < _freeEnd; i++)
+            for (int c = 0; c < _body.Count && _pairs < MaxPairs; c++)
+            {
+                ref readonly TentacleBodyShape.Capsule cap = ref _body.Capsules[c];
+                if (!Applies(cap, i)) continue;
+                float reach = cap.Radius + _tube[i] + 0.15f;
+                if (TentacleBodyShape.Closest(strand[i], strand[i + 1], cap.A, cap.B, out _, out _) > reach
+                    && TentacleBodyShape.Closest(guide[i], guide[i + 1], cap.A, cap.B, out _, out _) > reach) continue;
+                _link[_pairs] = i; _capsule[_pairs++] = c;
+            }
+    }
+
+    /// Forgets the route taken so far, for a tentacle that starts afresh.
+    public void Reset() => Array.Clear(_detour);
+
+    /// Bends the guide curve round the body. A point deep inside is sent out on the side the tentacle's root is on.
+    public void Route(Vector3[] guide, float floorY, float dt)
+    {
+        if (_body == null) return;
+        for (int i = 0; i < guide.Length; i++)
+        {
+            _raw[i] = guide[i];
+            if (i > 0 && i < _freeEnd) guide[i] += _detour[i] * 0.9f; // fades once nothing is in the way
+        }
+        Span<bool> moved = stackalloc bool[guide.Length];
+        const int Passes = 4;
+        for (int pass = 0; pass < Passes; pass++)
+        {
+            moved.Clear();
+            for (int i = 0; i < guide.Length - 1 && i < _freeEnd; i++)
+                for (int c = 0; c < _body.Count; c++)
+                {
+                    ref readonly TentacleBodyShape.Capsule cap = ref _body.Capsules[c];
+                    if (!Applies(cap, i)) continue;
+                    float radius = cap.Radius + _tube[i] + 0.012f;
+                    // Cheap rejection before the segment test.
+                    Vector3 mid = (guide[i] + guide[i + 1]) * 0.5f, centre = (cap.A + cap.B) * 0.5f;
+                    float bound = radius + 0.5f * (Vector3.Distance(guide[i], guide[i + 1]) + Vector3.Distance(cap.A, cap.B));
+                    if (Vector3.DistanceSquared(mid, centre) > bound * bound) continue;
+                    float dist = TentacleBodyShape.Closest(guide[i], guide[i + 1], cap.A, cap.B, out float t, out Vector3 q);
+                    if (dist >= radius) continue;
+
+                    Vector3 axis = TentaclePoseMath.NormalizeOr(cap.B - cap.A, Vector3.UnitY);
+                    Vector3 side = TentaclePoseMath.NormalizeOr(TentaclePoseMath.ProjectOnPlane(_root - q, axis), Vector3.UnitX);
+                    Vector3 away = Vector3.Lerp(guide[i], guide[i + 1], t) - q;
+                    Vector3 dir = TentaclePoseMath.NormalizeOr(away + side * (radius - dist), side);
+                    Push(guide, i, t, dir * (radius - dist), moved);
+                }
+            if (pass == Passes - 1) break;
+            // Spread each bump over its neighbours so the curve goes round the body in an arc, not with a kink.
+            for (int i = 1; i < guide.Length - 1 && i < _freeEnd; i++)
+                if (moved[i - 1] || moved[i] || moved[i + 1])
+                    guide[i] = Vector3.Lerp(guide[i], (guide[i - 1] + guide[i + 1]) * 0.5f, 0.3f);
+        }
+        // However the route changes its mind, the curve only moves so fast: a jump would yank the strand's links with it.
+        float most = 1.2f * Max(dt, 0f);
+        for (int i = 1; i < guide.Length && i < _freeEnd; i++)
+        {
+            Vector3 change = guide[i] - _raw[i] - _detour[i];
+            float length = change.Length();
+            if (length > most) change *= most / length;
+            _detour[i] += change;
+            guide[i] = _raw[i] + _detour[i];
+            if (guide[i].Y < floorY) guide[i].Y = floorY;
+        }
+        for (int i = Math.Max(1, _freeEnd); i < guide.Length; i++) _detour[i] = default;
+    }
+
+    void Push(Vector3[] pts, int i, float t, Vector3 push, Span<bool> moved)
+    {
+        float w0 = i > 0 && i < _freeEnd ? 1f - t : 0f;
+        float w1 = i + 1 < _freeEnd && i + 1 < pts.Length ? t : 0f;
+        float norm = w0 * w0 + w1 * w1;
+        if (norm < 0.04f) return;
+        if (w0 > 0f) { pts[i] += push * (w0 / norm); moved[i] = true; }
+        if (w1 > 0f) { pts[i + 1] += push * (w1 / norm); moved[i + 1] = true; }
+    }
+
+    /// The hard contact: whatever the springs and the moving body did, the strand ends the sub-step outside.
+    public void Resolve(VerletStrand3 strand)
+    {
+        if (_body == null) return;
+        Vector3[] pos = strand.Pos, prev = strand.Prev;
+        for (int k = 0; k < _pairs; k++)
+        {
+            int i = _link[k];
+            ref readonly TentacleBodyShape.Capsule cap = ref _body.Capsules[_capsule[k]];
+            float radius = cap.Radius + _tube[i];
+            float dist = TentacleBodyShape.Closest(pos[i], pos[i + 1], cap.A, cap.B, out float t, out Vector3 q);
+            if (dist >= radius) continue;
+            Vector3 dir = dist > 1e-4f ? (Vector3.Lerp(pos[i], pos[i + 1], t) - q) / dist
+                : TentaclePoseMath.NormalizeOr(TentaclePoseMath.ProjectOnPlane(_root - q, TentaclePoseMath.NormalizeOr(cap.B - cap.A, Vector3.UnitY)), Vector3.UnitX);
+
+            float w0 = i > 0 && i < _freeEnd ? 1f - t : 0f;
+            float w1 = i + 1 < _freeEnd && !(strand.PinEnd && i + 1 == strand.Count - 1) ? t : 0f;
+            float norm = w0 * w0 + w1 * w1;
+            if (norm < 0.04f) continue;
+            // Capped, so a strand the body has swept onto is eased out rather than popped.
+            float depth = Min((radius - dist) * 0.5f, 0.01f);
+            if (w0 > 0f) Contact(pos, prev, i, dir, depth * (w0 / norm));
+            if (w1 > 0f) Contact(pos, prev, i + 1, dir, depth * (w1 / norm));
+        }
+    }
+
+    static void Contact(Vector3[] pos, Vector3[] prev, int i, Vector3 dir, float depth)
+    {
+        pos[i] += dir * depth;
+        prev[i] += dir * depth;                               // a correction is not a velocity
+        float inward = Vector3.Dot(pos[i] - prev[i], dir);
+        if (inward < 0f) prev[i] += dir * inward;              // and nothing keeps pressing in
+    }
+}

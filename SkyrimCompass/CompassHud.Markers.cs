@@ -75,6 +75,21 @@ public sealed partial class CompassHud
             foreach (var obj in _ot)
             {
                 if (obj==null || obj.EntityId==player.EntityId) continue;
+
+                // Cheap category gates avoid distance/bearing math for whole disabled categories.
+                // Keep event NPCs/objects in the pipeline because they can also represent aetherytes
+                // even while ordinary NPC markers are disabled.
+                bool categoryEnabled=obj.ObjectKind switch
+                {
+                    ObjectKind.Pc => _cfg.ShowPlayers,
+                    ObjectKind.BattleNpc => _cfg.ShowEnemies,
+                    ObjectKind.GatheringPoint => _cfg.ShowGatheringNodes,
+                    ObjectKind.Treasure => _cfg.ShowTreasure,
+                    ObjectKind.EventNpc => _cfg.ShowNpcs || _cfg.ShowAetherytes,
+                    ObjectKind.EventObj or ObjectKind.Aetheryte => _cfg.ShowAetherytes,
+                    _ => false,
+                };
+                if (!categoryEnabled) continue;
                 if (!TryBearing(obj.Position,origin,heading,maxDistSq,ext,out float dist,out float delta)) continue;
                 uint col=MarkerColor(obj,player,out var kind);
                 if (col==0) continue;
@@ -151,8 +166,8 @@ public sealed partial class CompassHud
                             float drawSize=pSize*IconSizeMul;
                             uint roleCol=GetRoleColor(ch);
                             DrawRingShadow(dl,sx,cy,drawSize*0.5f,roleCol,roleCol,alpha);
-                            TryDrawIcon(dl,jobIcon,sx,cy,drawSize,alpha,false,1f,true);
-                            drewJob=true;
+                            // Missing game icons must fall through to the configured player override/dot.
+                            drewJob=TryDrawIcon(dl,jobIcon,sx,cy,drawSize,alpha,false,1f,true);
                         }
                     }
                     if (!drewJob)

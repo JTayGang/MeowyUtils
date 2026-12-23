@@ -41,6 +41,7 @@ public sealed class Plugin : IDalamudPlugin
 
         bool isNew = !pi.ConfigFile.Exists;
         Config = LoadConfig(pi, log);
+        MigrateConfig(Config, pi);
         Config.Sanitize();
         Refresh(Config, pi.UiLanguage);
         ApplyUiHidePrefs();
@@ -80,6 +81,21 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     public void OpenFirstTimeSetup() => _ftsw.IsOpen = true;
+
+    private static void MigrateConfig(Configuration config, IDalamudPluginInterface pi)
+    {
+        if (config.Version < 2)
+        {
+            // The old UI allowed these NPC icon groups to be toggled separately. Collapse
+            // them into one setting without removing any icon group that was previously on.
+            bool showNpcIcons = config.ShowNpcQuestIcons || config.ShowShopIcons || config.ShowFastTravelIcons;
+            config.ShowNpcQuestIcons = showNpcIcons;
+            config.ShowShopIcons = showNpcIcons;
+            config.ShowFastTravelIcons = showNpcIcons;
+            config.Version = 2;
+            config.Save(pi);
+        }
+    }
 
     private static Configuration LoadConfig(IDalamudPluginInterface pi, IPluginLog log)
     {

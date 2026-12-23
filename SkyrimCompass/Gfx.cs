@@ -78,7 +78,9 @@ internal static class Gfx
         float dx = target.X - origin.X, dy = target.Y - origin.Y, dz = target.Z - origin.Z;
         float dsq = dx * dx + dy * dy + dz * dz;
         dist = 0f; delta = 0f;
-        if (dsq > maxSq || dsq < 0.25f) return false;
+        // Invalid object/camera coordinates otherwise pass both comparisons with NaN and
+        // propagate NaN into the draw list. Reject non-finite geometry before projection.
+        if (!float.IsFinite(dsq) || !float.IsFinite(heading) || dsq > maxSq || dsq < 0.25f) return false;
         float bearing = Normalize(MathF.Atan2(dx, -dz) * (180f / MathF.PI));
         delta = Delta(heading, bearing);
         if (MathF.Abs(delta) > extHalf) return false;

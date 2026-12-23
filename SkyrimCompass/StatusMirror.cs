@@ -85,27 +85,70 @@ internal sealed class MirrorState
     private static string FilePath(IDalamudPluginInterface pi) =>
         Path.Combine(pi.ConfigDirectory.FullName, "status_mirror_state.json");
 
-    public static MirrorState Load(IDalamudPluginInterface pi, IPluginLog log)
+    private static MirrorState? TryRead(string path)
     {
-        try
-        {
-            var path = FilePath(pi);
-            // A stray .tmp can only be left behind by a kill mid-save; the real file is intact in that case.
-            try { if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp"); } catch { }
-            if (!File.Exists(path)) { log.Information("No mirror ledger on disk yet - starting empty."); return new MirrorState(); }
-            var loaded = JsonSerializer.Deserialize<MirrorState>(File.ReadAllText(path)) ?? new MirrorState();
-            log.Information("Loaded mirror ledger: {ToLoci} twin(s) in Loci, {ToMoodles} in Moodles (file last written {When:yyyy-MM-dd HH:mm:ss}).",
-                loaded.MirroredIntoLoci.Count, loaded.MirroredIntoMoodles.Count, File.GetLastWriteTime(path));
-            return loaded;
-        }
-        catch (Exception ex)
-        {
-            log.Warning(ex, "Failed to load persisted status-mirror state - starting fresh.");
-            return new MirrorState();
-        }
+        try { return JsonSerializer.Deserialize<MirrorState>(File.ReadAllText(path)); }
+        catch { return null; }
     }
 
-    public void Save(IDalamudPluginInterface pi, IPluginLog log)
+    private void Normalize()
+    {
+        // Explicit JSON nulls are legal JSON even though these properties are non-nullable in C#.
+        MirroredIntoLoci ??= new Dictionary<System.Guid, MirrorSignature>();
+        MirroredIntoMoodles ??= new Dictionary<System.Guid, MirrorSignature>();
+    }
+
+    public static MirrorState Load(IDalamudPluginInterface pi, IPluginLog log)
+    {
+        var path = FilePath(pi);
+        var tmp = path + ".tmp";
+        var primary = File.Exists(path) ? TryRead(path) : null;
+        var preferTemp = false;
+        try
+        {
+            preferTemp = File.Exists(tmp) &&
+                (primary == null || File.GetLastWriteTimeUtc(tmp) >= File.GetLastWriteTimeUtc(path));
+        }
+        catch { preferTemp = primary == null && File.Exists(tmp); }
+        var tempState = preferTemp ? TryRead(tmp) : null;
+        var recoveredTemp = tempState != null;
+        var loaded = recoveredTemp ? tempState : primary;
+
+        // A valid temp file at least as new as the primary may be the completed write from a
+        // crash between Flush(true) and the atomic replace. A partial temp file is ignored.
+        if (recoveredTemp)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            }
+            catch (Exception ex)
+            {
+                // The recovered in-memory state is still usable; a later save can retry the swap.
+                log.Warning(ex, "Recovered mirror ledger from its temp file but could not promote it.");
+            }
+        }
+
+        if (loaded == null)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            if (!File.Exists(path)) log.Information("No mirror ledger on disk yet - starting empty.");
+            else log.Warning("Failed to load persisted status-mirror state (and no valid temp copy exists) - starting fresh.");
+            return new MirrorState();
+        }
+
+        loaded.Normalize();
+        if (!recoveredTemp)
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        log.Information("{Recovery}Loaded mirror ledger: {ToLoci} twin(s) in Loci, {ToMoodles} in Moodles (file last written {When:yyyy-MM-dd HH:mm:ss}).",
+            recoveredTemp ? "Recovered mirror ledger from temp file. " : "",
+            loaded.MirroredIntoLoci.Count, loaded.MirroredIntoMoodles.Count,
+            File.Exists(path) ? File.GetLastWriteTime(path) : DateTime.MinValue);
+        return loaded;
+    }
+
+    public bool Save(IDalamudPluginInterface pi, IPluginLog log)
     {
         try
         {
@@ -122,10 +165,12 @@ internal sealed class MirrorState
             }
             if (File.Exists(path)) File.Replace(tmp, path, null);
             else File.Move(tmp, path);
+            return true;
         }
         catch (Exception ex)
         {
-            log.Warning(ex, "Failed to save status-mirror state.");
+            log.Warning(ex, "Failed to save status-mirror state; the in-memory ledger remains dirty and will be retried.");
+            return false;
         }
     }
 }
@@ -161,8 +206,17 @@ internal sealed class MoodlesMirrorIpc : IDisposable
     {
         var was = Available;
         try { Available = _ver.InvokeFunc() >= MinApiVersion; } catch { Available = false; }
-        if (Available && !was) { _log.Information("Moodles IPC became available."); TrySubscribe(); }
-        else if (!Available && was) _log.Information("Moodles IPC became unavailable.");
+        if (Available)
+        {
+            if (!was) _log.Information("Moodles IPC became available.");
+            // A provider can appear before its event gate is ready; keep retrying until subscribed.
+            TrySubscribe();
+        }
+        else
+        {
+            if (was) _log.Information("Moodles IPC became unavailable.");
+            ResetSubscription();
+        }
     }
 
     private void TrySubscribe()
@@ -170,6 +224,14 @@ internal sealed class MoodlesMirrorIpc : IDisposable
         if (_subscribed) return;
         try { _modified.Subscribe(OnModified); _subscribed = true; }
         catch (Exception ex) { _log.Debug(ex, "Could not subscribe to Moodles.StatusManagerModified yet."); }
+    }
+
+    private void ResetSubscription()
+    {
+        if (!_subscribed) return;
+        try { _modified.Unsubscribe(OnModified); } catch { }
+        // A plugin reload can invalidate the provider-side registration without updating this subscriber.
+        _subscribed = false;
     }
 
     private void OnModified(nint addr) => LocalStatusesChanged?.Invoke(addr);
@@ -205,10 +267,7 @@ internal sealed class MoodlesMirrorIpc : IDisposable
         catch (Exception ex) { _log.Warning(ex, "Failed to remove a mirrored Moodle."); return false; }
     }
 
-    public void Dispose()
-    {
-        if (_subscribed) try { _modified.Unsubscribe(OnModified); } catch { }
-    }
+    public void Dispose() => ResetSubscription();
 }
 
 internal sealed class LociMirrorIpc : IDisposable
@@ -244,8 +303,16 @@ internal sealed class LociMirrorIpc : IDisposable
         var was = Available;
         try { _ver.InvokeFunc(); Available = _enabled.InvokeFunc(); }
         catch { Available = false; }
-        if (Available && !was) { _log.Information("Loci IPC became available."); TrySubscribe(); }
-        else if (!Available && was) _log.Information("Loci IPC became unavailable.");
+        if (Available)
+        {
+            if (!was) _log.Information("Loci IPC became available.");
+            TrySubscribe();
+        }
+        else
+        {
+            if (was) _log.Information("Loci IPC became unavailable.");
+            ResetSubscription();
+        }
     }
 
     private void TrySubscribe()
@@ -253,6 +320,13 @@ internal sealed class LociMirrorIpc : IDisposable
         if (_subscribed) return;
         try { _modified.Subscribe(OnModified); _subscribed = true; }
         catch (Exception ex) { _log.Debug(ex, "Could not subscribe to Loci.ManagerChanged yet."); }
+    }
+
+    private void ResetSubscription()
+    {
+        if (!_subscribed) return;
+        try { _modified.Unsubscribe(OnModified); } catch { }
+        _subscribed = false;
     }
 
     private void OnModified(nint addr, int type) => LocalStatusesChanged?.Invoke(addr);
@@ -300,10 +374,7 @@ internal sealed class LociMirrorIpc : IDisposable
         catch (Exception ex) { _log.Warning(ex, "Failed to remove a mirrored Loci status."); return LociApiEc.UnkError; }
     }
 
-    public void Dispose()
-    {
-        if (_subscribed) try { _modified.Unsubscribe(OnModified); } catch { }
-    }
+    public void Dispose() => ResetSubscription();
 }
 
 public sealed class StatusMirrorEngine : IDisposable
@@ -457,8 +528,7 @@ public sealed class StatusMirrorEngine : IDisposable
         catch (Exception ex) { _log.Error(ex, "Reconcile threw."); }
         if (_dirty && now >= _nextSave)
         {
-            _state.Save(_pi, _log);
-            _dirty = false;
+            if (_state.Save(_pi, _log)) _dirty = false;
             _nextSave = now + TimeSpan.FromSeconds(SaveIntervalSecs);
         }
     }
@@ -484,44 +554,97 @@ public sealed class StatusMirrorEngine : IDisposable
             _firstReconcileAt = DateTime.UtcNow;
             LogStartupSnapshot(moodleList, lociList);
         }
-        SyncMoodlesToLoci(moodleList, lociList, _mirrorsNeedRefresh);
-        SyncLociToMoodles(lociList, moodleList, local, _mirrorsNeedRefresh);
+        // Build the GUID indexes once and share them across both directions of this pass.
+        var moodleDict = new Dictionary<Guid, MoodlesStatusInfo>(moodleList.Count);
+        foreach (var m in moodleList) moodleDict[m.GUID] = m;
+        var lociDict = new Dictionary<Guid, LociStatusInfo>(lociList.Count);
+        foreach (var l in lociList) lociDict[l.GUID] = l;
+        SyncMoodlesToLoci(moodleList, moodleDict, lociDict, _mirrorsNeedRefresh);
+        SyncLociToMoodles(lociList, lociDict, moodleDict, local, _mirrorsNeedRefresh);
         _mirrorsNeedRefresh = false;
     }
 
-    private void SyncMoodlesToLoci(List<MoodlesStatusInfo> moodleList, List<LociStatusInfo> lociExisting, bool force)
+    private static Dictionary<MirrorSignature, List<Guid>> BuildStaleTwinIndex<TSource, TTarget>(
+        Dictionary<Guid, MirrorSignature> ledger,
+        Dictionary<Guid, TSource> sourceByGuid,
+        Dictionary<Guid, TTarget> targetByGuid,
+        Dictionary<Guid, MirrorSignature> oppositeDirectionLedger,
+        Func<TTarget, MirrorSignature> targetSignature)
+    {
+        var index = new Dictionary<MirrorSignature, List<Guid>>();
+        foreach (var kv in ledger)
+        {
+            if (!sourceByGuid.ContainsKey(kv.Key) || oppositeDirectionLedger.ContainsKey(kv.Key)) continue;
+            // Do not classify a target that has since been edited as the old mirrored twin.
+            if (targetByGuid.TryGetValue(kv.Key, out var target) && targetSignature(target) != kv.Value) continue;
+            if (!index.TryGetValue(kv.Value, out var guids)) index[kv.Value] = guids = new List<Guid>();
+            guids.Add(kv.Key);
+        }
+        return index;
+    }
+
+    private static void MarkSupersededTwins(
+        Dictionary<MirrorSignature, List<Guid>> index, MirrorSignature signature,
+        Guid currentGuid, HashSet<Guid> superseded)
+    {
+        if (!index.TryGetValue(signature, out var candidates)) return;
+        foreach (var guid in candidates)
+            if (guid != currentGuid) superseded.Add(guid);
+    }
+
+    private static bool IsSuccessfulLociRemoval(LociApiEc ec) =>
+        ec is LociApiEc.Success or LociApiEc.NoChange or LociApiEc.DataNotFound;
+
+    private void SyncMoodlesToLoci(List<MoodlesStatusInfo> moodleList,
+        Dictionary<Guid, MoodlesStatusInfo> moodleDict, Dictionary<Guid, LociStatusInfo> lociDict, bool force)
     {
         var now = DateTime.UtcNow;
-        var allMoodleGuids = new HashSet<Guid>(moodleList.Count);
-        var moodleDict = new Dictionary<Guid, MoodlesStatusInfo>(moodleList.Count);
-        foreach (var m in moodleList) { allMoodleGuids.Add(m.GUID); moodleDict[m.GUID] = m; }
-        var lociGuids = new HashSet<Guid>(lociExisting.Count);
-        foreach (var l in lociExisting) lociGuids.Add(l.GUID);
-        _supersededMoodleGhosts.RemoveWhere(g => !allMoodleGuids.Contains(g));
+
+        _supersededMoodleGhosts.RemoveWhere(g => !moodleDict.ContainsKey(g));
         if (_lociRejected.Count > 0)
             foreach (var g in new List<Guid>(_lociRejected.Keys))
-                if (!allMoodleGuids.Contains(g)) _lociRejected.Remove(g);
+                if (!moodleDict.ContainsKey(g)) _lociRejected.Remove(g);
+        if (_locked.Count > 0)
+            foreach (var g in new List<Guid>(_locked))
+                if (!moodleDict.ContainsKey(g) && !MirroredIntoLoci.ContainsKey(g)) _locked.Remove(g);
 
         if (force)
         {
             var keys = new List<Guid>(MirroredIntoLoci.Keys);
             foreach (var g in keys)
             {
-                if (!allMoodleGuids.Contains(g)) continue;
-                var src = moodleDict[g];
+                if (!moodleDict.TryGetValue(g, out var src)) continue;
                 var sig = MirrorSignature.FromMoodles(src);
-                if (MirroredIntoLoci.TryGetValue(g, out var existing) && existing == sig) continue;
-                if (IsReapplyOnCooldown(_lastAppliedToLoci, g, now))
-                { _log.Debug($"Skipped re-applying {g} to Loci - cooldown."); continue; }
+                var hasTarget = lociDict.TryGetValue(g, out var target);
+                var targetMatches = hasTarget && MirrorSignature.FromLoci(target) == sig;
+                // If the Moodle source has not changed but an existing Loci twin has been
+                // edited independently, leave that destination edit alone. Only propagate
+                // when the source signature changes; a missing twin can still be restored.
+                if (MirroredIntoLoci.TryGetValue(g, out var trackedSource) && trackedSource == sig &&
+                    hasTarget && !targetMatches)
+                    continue;
+                if (targetMatches)
+                {
+                    if (MirroredIntoLoci[g] != sig) { MirroredIntoLoci[g] = sig; MarkDirty(); }
+                    _lociRejected.Remove(g);
+                    _locked.Remove(g);
+                    continue;
+                }
+                if (IsReapplyOnCooldown(_lastAppliedToLoci, g, now)) continue;
                 if (_lociRejected.TryGetValue(g, out var retryAt) && now < retryAt) continue;
-                var conv = MirrorConverter.ToLoci(src);
-                var ec = _loci.TryApply(conv);
+
+                var ec = _loci.TryApply(MirrorConverter.ToLoci(src));
                 if (ec is LociApiEc.Success or LociApiEc.NoChange)
                 {
-                    MirroredIntoLoci[g] = sig; MarkDirty(); _lastAppliedToLoci[g] = now; _lociRejected.Remove(g);
-                    if (ec == LociApiEc.Success) LogMirror("Moodles -> Loci", "re-applied", g, src.Title, "source status changed");
+                    MirroredIntoLoci[g] = sig; MarkDirty(); _lastAppliedToLoci[g] = now;
+                    _lociRejected.Remove(g); _locked.Remove(g);
+                    if (ec == LociApiEc.Success) LogMirror("Moodles -> Loci", "re-applied", g, src.Title, "source or target status changed");
                 }
-                else if (ec == LociApiEc.ItemLocked) _locked.Add(g);
+                else if (ec == LociApiEc.ItemLocked)
+                {
+                    if (_locked.Add(g)) _log.Warning($"Loci status locked: {g}");
+                    _lastAppliedToLoci[g] = now;
+                }
                 else
                 {
                     if (!_lociRejected.ContainsKey(g))
@@ -531,42 +654,58 @@ public sealed class StatusMirrorEngine : IDisposable
             }
         }
 
-        var native = new List<MoodlesStatusInfo>();
-        foreach (var m in moodleList)
-            if (!MirroredIntoMoodles.ContainsKey(m.GUID) && !IsRecentlyRemoved(m.GUID) && !_supersededMoodleGhosts.Contains(m.GUID))
-                native.Add(m);
+        var staleIndex = BuildStaleTwinIndex(MirroredIntoLoci, moodleDict, lociDict, MirroredIntoMoodles, MirrorSignature.FromLoci);
 
-        var staleTwins = new List<Guid>();
-        foreach (var m in native)
+        // Only regard a same-GUID entry as a twin when its actual content matches the source.
+        // A reused/colliding GUID with different content must be updated, not silently adopted.
+        foreach (var m in moodleList)
         {
+            if (MirroredIntoMoodles.ContainsKey(m.GUID) || IsRecentlyRemoved(m.GUID) || _supersededMoodleGhosts.Contains(m.GUID))
+                continue;
+
             var sig = MirrorSignature.FromMoodles(m);
-            bool already = MirroredIntoLoci.TryGetValue(m.GUID, out var known);
-            if (already && known == sig && lociGuids.Contains(m.GUID)) continue;
-            if (!already && lociGuids.Contains(m.GUID))
+            var already = MirroredIntoLoci.TryGetValue(m.GUID, out var known);
+            if (already && known == sig && lociDict.TryGetValue(m.GUID, out var trackedTwin) &&
+                MirrorSignature.FromLoci(trackedTwin) != sig)
             {
-                MirroredIntoLoci[m.GUID] = sig; MarkDirty();
-                LogMirror("Moodles -> Loci", "adopted existing Loci copy (no write)", m.GUID, m.Title, "same GUID already in Loci but the ledger didn't know it");
+                // The source is unchanged and the destination still exists, so treat this as
+                // an external destination-side edit rather than overwriting it on every pass.
+                _lociRejected.Remove(m.GUID);
                 continue;
             }
-            if (already && IsReapplyOnCooldown(_lastAppliedToLoci, m.GUID, now))
-            { _log.Debug($"Skipped re-applying {m.GUID} to Loci - cooldown."); continue; }
-            if (_lociRejected.TryGetValue(m.GUID, out var retryAt) && now < retryAt) continue;
-            if (!already)
+            if (lociDict.TryGetValue(m.GUID, out var existingTwin) && MirrorSignature.FromLoci(existingTwin) == sig)
             {
-                foreach (var kv in MirroredIntoLoci)
-                    if (kv.Key != m.GUID && kv.Value == sig && allMoodleGuids.Contains(kv.Key))
-                    { staleTwins.Add(kv.Key); break; }
+                if (!already || known != sig)
+                {
+                    MirroredIntoLoci[m.GUID] = sig; MarkDirty();
+                    LogMirror("Moodles -> Loci", "adopted existing Loci copy (no write)", m.GUID, m.Title,
+                        already ? "existing same-GUID copy already matches the current source" : "same GUID and content already present in Loci");
+                }
+                _lociRejected.Remove(m.GUID);
+                _locked.Remove(m.GUID);
+                MarkSupersededTwins(staleIndex, sig, m.GUID, _supersededMoodleGhosts);
+                continue;
             }
-            var conv = MirrorConverter.ToLoci(m);
-            var ec = _loci.TryApply(conv);
+
+            if (IsReapplyOnCooldown(_lastAppliedToLoci, m.GUID, now)) continue;
+            if (_lociRejected.TryGetValue(m.GUID, out var retryAt) && now < retryAt) continue;
+
+            var ec = _loci.TryApply(MirrorConverter.ToLoci(m));
             if (ec is LociApiEc.Success or LociApiEc.NoChange)
             {
-                MirroredIntoLoci[m.GUID] = sig; MarkDirty(); _lastAppliedToLoci[m.GUID] = now; _lociRejected.Remove(m.GUID);
+                MirroredIntoLoci[m.GUID] = sig; MarkDirty(); _lastAppliedToLoci[m.GUID] = now;
+                _lociRejected.Remove(m.GUID); _locked.Remove(m.GUID);
                 if (ec == LociApiEc.Success)
                     LogMirror("Moodles -> Loci", already ? "re-applied" : "applied", m.GUID, m.Title,
-                        already ? "twin was missing from Loci or changed" : "Moodles status not yet mirrored");
+                        already ? "twin was missing from Loci or differed from the source" : "Moodles status not yet mirrored");
+                // Defer stale-twin removal until a later successful read confirms this new GUID/content.
             }
-            else if (ec != LociApiEc.ItemLocked)
+            else if (ec == LociApiEc.ItemLocked)
+            {
+                if (_locked.Add(m.GUID)) _log.Warning($"Loci status locked: {m.GUID}");
+                _lastAppliedToLoci[m.GUID] = now;
+            }
+            else
             {
                 if (!_lociRejected.ContainsKey(m.GUID))
                     _log.Warning($"Loci rejected mirrored status '{m.Title}' ({m.GUID}) as invalid data ({ec}) - likely a bad icon ID, empty title, zero duration, or text-formatting error, not a permission setting.");
@@ -574,148 +713,201 @@ public sealed class StatusMirrorEngine : IDisposable
             }
         }
 
-        var staleSet = new HashSet<Guid>(staleTwins);
-        foreach (var g in staleSet)
+        // A replacement is only removed after its new twin is observed with matching content.
+        // Keep the ledger until the old target is confirmed absent; this also makes failed/locked
+        // removals retryable without risking deletion of the only surviving copy.
+        foreach (var g in new List<Guid>(_supersededMoodleGhosts))
         {
+            if (!lociDict.TryGetValue(g, out var oldTwin))
+            {
+                if (MirroredIntoLoci.Remove(g)) { MarkDirty(); _recentRemoved[g] = now; }
+                _locked.Remove(g);
+                continue;
+            }
+            if (!MirroredIntoLoci.TryGetValue(g, out var oldSignature) || MirrorSignature.FromLoci(oldTwin) != oldSignature)
+                continue; // The destination copy has diverged; do not delete it as a stale twin.
+
             var staleEc = _loci.TryRemove(g);
-            LogMirror("Moodles -> Loci", "removed stale twin", g, lociExisting.Find(x => x.GUID == g).Title, $"replaced by a new GUID with identical content ({staleEc})");
-            _recentRemoved[g] = DateTime.UtcNow; _supersededMoodleGhosts.Add(g);
+            if (staleEc == LociApiEc.ItemLocked)
+            {
+                if (_locked.Add(g)) _log.Warning($"Loci status locked: {g}");
+            }
+            else if (IsSuccessfulLociRemoval(staleEc))
+            {
+                _locked.Remove(g);
+                LogMirror("Moodles -> Loci", "removed stale twin", g, oldTwin.Title, "replacement with identical content is confirmed in Loci");
+            }
         }
 
         var toRemove = new List<Guid>();
         foreach (var kv in MirroredIntoLoci)
-            if (!allMoodleGuids.Contains(kv.Key)) toRemove.Add(kv.Key);
+            if (!moodleDict.ContainsKey(kv.Key)) toRemove.Add(kv.Key);
         foreach (var g in toRemove)
         {
             if (!RemovalAllowed(now)) continue;
-            if (lociGuids.Contains(g))
+            if (lociDict.TryGetValue(g, out var twin))
             {
+                if (MirroredIntoLoci.TryGetValue(g, out var expected) && MirrorSignature.FromLoci(twin) != expected)
+                {
+                    // The target was edited after mirroring. Relinquish ownership instead of deleting it.
+                    MirroredIntoLoci.Remove(g); MarkDirty(); _locked.Remove(g);
+                    LogMirror("Moodles -> Loci", "preserved changed status", g, twin.Title, "target content no longer matches the tracked Moodle twin");
+                    continue;
+                }
                 var ec = _loci.TryRemove(g);
-                if (ec == LociApiEc.ItemLocked) { if (_locked.Add(g)) _log.Warning($"Loci status locked: {g}"); }
-                else
+                if (ec == LociApiEc.ItemLocked)
+                {
+                    if (_locked.Add(g)) _log.Warning($"Loci status locked: {g}");
+                }
+                else if (IsSuccessfulLociRemoval(ec))
                 {
                     _locked.Remove(g);
-                    LogMirror("Moodles -> Loci", "removed twin", g, lociExisting.Find(x => x.GUID == g).Title, $"source status is no longer in Moodles ({ec})");
+                    LogMirror("Moodles -> Loci", "removed twin", g, twin.Title, $"source status is no longer in Moodles ({ec})");
                 }
                 continue;
             }
             _log.Debug("Ledger entry dropped for {Guid} (Loci twin confirmed gone).", g);
-            MirroredIntoLoci.Remove(g); MarkDirty(); _locked.Remove(g); _recentRemoved[g] = DateTime.UtcNow;
+            if (MirroredIntoLoci.Remove(g)) MarkDirty();
+            _locked.Remove(g); _recentRemoved[g] = now;
         }
     }
 
-    private void SyncLociToMoodles(List<LociStatusInfo> lociList, List<MoodlesStatusInfo> moodlesExisting,
-                                   IPlayerCharacter local, bool force)
+    private void SyncLociToMoodles(List<LociStatusInfo> lociList,
+        Dictionary<Guid, LociStatusInfo> lociDict, Dictionary<Guid, MoodlesStatusInfo> moodleDict,
+        IPlayerCharacter local, bool force)
     {
         var now = DateTime.UtcNow;
-        var allLociGuids = new HashSet<Guid>(lociList.Count);
-        var lociDict = new Dictionary<Guid, LociStatusInfo>(lociList.Count);
-        foreach (var l in lociList) { allLociGuids.Add(l.GUID); lociDict[l.GUID] = l; }
-        var moodleGuids = new HashSet<Guid>(moodlesExisting.Count);
-        foreach (var m in moodlesExisting) moodleGuids.Add(m.GUID);
-        _supersededLociGhosts.RemoveWhere(g => !allLociGuids.Contains(g));
+
+        _supersededLociGhosts.RemoveWhere(g => !lociDict.ContainsKey(g));
         if (_moodlesRejected.Count > 0)
             foreach (var g in new List<Guid>(_moodlesRejected.Keys))
-                if (!allLociGuids.Contains(g)) _moodlesRejected.Remove(g);
+                if (!lociDict.ContainsKey(g)) _moodlesRejected.Remove(g);
 
         if (force)
         {
             var keys = new List<Guid>(MirroredIntoMoodles.Keys);
             foreach (var g in keys)
             {
-                if (!allLociGuids.Contains(g)) continue;
-                var src = lociDict[g];
+                if (!lociDict.TryGetValue(g, out var src)) continue;
                 var sig = MirrorSignature.FromLoci(src);
-                if (MirroredIntoMoodles.TryGetValue(g, out var existing) && existing == sig) continue;
-                if (IsReapplyOnCooldown(_lastAppliedToMoodles, g, now))
-                { _log.Debug($"Skipped re-applying {g} to Moodles - cooldown."); continue; }
-                var conv = MirrorConverter.ToMoodles(src);
-                if (_moodles.TryApply(conv, local))
+                var hasTarget = moodleDict.TryGetValue(g, out var target);
+                var targetMatches = hasTarget && MirrorSignature.FromMoodles(target) == sig;
+                // Preserve destination-side edits while the tracked Loci source is unchanged.
+                // A missing Moodles twin can still be restored by the normal reconciliation pass.
+                if (MirroredIntoMoodles.TryGetValue(g, out var trackedSource) && trackedSource == sig &&
+                    hasTarget && !targetMatches)
+                    continue;
+                if (targetMatches)
+                {
+                    if (MirroredIntoMoodles[g] != sig) { MirroredIntoMoodles[g] = sig; MarkDirty(); }
+                    _moodlesRejected.Remove(g);
+                    continue;
+                }
+                if (IsReapplyOnCooldown(_lastAppliedToMoodles, g, now)) continue;
+                if (_moodlesRejected.TryGetValue(g, out var retryAt) && now < retryAt) continue;
+
+                if (_moodles.TryApply(MirrorConverter.ToMoodles(src), local))
                 {
                     MirroredIntoMoodles[g] = sig; MarkDirty(); _lastAppliedToMoodles[g] = now;
-                    LogMirror("Loci -> Moodles", "re-applied", g, src.Title, "source status changed");
+                    _moodlesRejected.Remove(g);
+                    LogMirror("Loci -> Moodles", "re-applied", g, src.Title, "source or target status changed");
                 }
+                else _lastAppliedToMoodles[g] = now; // Avoid hammering a temporarily failing IPC gate.
             }
         }
 
-        var native = new List<LociStatusInfo>();
+        var staleIndex = BuildStaleTwinIndex(MirroredIntoMoodles, lociDict, moodleDict, MirroredIntoLoci, MirrorSignature.FromMoodles);
+
         foreach (var l in lociList)
-            if (!MirroredIntoLoci.ContainsKey(l.GUID) && !IsRecentlyRemoved(l.GUID) && !_supersededLociGhosts.Contains(l.GUID))
-                native.Add(l);
-
-        var staleTwins = new List<Guid>();
-        foreach (var l in native)
         {
-            var sig = MirrorSignature.FromLoci(l);
-            bool already = MirroredIntoMoodles.TryGetValue(l.GUID, out var known);
+            if (MirroredIntoLoci.ContainsKey(l.GUID) || _locked.Contains(l.GUID) || IsRecentlyRemoved(l.GUID) || _supersededLociGhosts.Contains(l.GUID))
+                continue;
 
-            if (already && known == sig && moodleGuids.Contains(l.GUID))
+            var sig = MirrorSignature.FromLoci(l);
+            var already = MirroredIntoMoodles.TryGetValue(l.GUID, out var known);
+            if (already && known == sig && moodleDict.TryGetValue(l.GUID, out var trackedTwin) &&
+                MirrorSignature.FromMoodles(trackedTwin) != sig)
             {
-                // Confirmed present in Moodles - nothing to do.
+                // The source is unchanged and the destination still exists, so preserve
+                // modifications made by another plugin instead of writing over them.
                 _moodlesRejected.Remove(l.GUID);
                 continue;
             }
-
-            if (already && known == sig)
+            if (moodleDict.TryGetValue(l.GUID, out var existingTwin) && MirrorSignature.FromMoodles(existingTwin) == sig)
             {
-                MirroredIntoMoodles.Remove(l.GUID);
-                MarkDirty();
-                already = false;
+                if (!already || known != sig)
+                {
+                    MirroredIntoMoodles[l.GUID] = sig; MarkDirty();
+                    LogMirror("Loci -> Moodles", "adopted existing Moodles copy (no write)", l.GUID, l.Title,
+                        already ? "existing same-GUID copy already matches the current source" : "same GUID and content already present in Moodles");
+                }
+                _moodlesRejected.Remove(l.GUID);
+                MarkSupersededTwins(staleIndex, sig, l.GUID, _supersededLociGhosts);
+                continue;
+            }
+
+            // A prior successful IPC call whose GUID is still absent means Moodles rejected it.
+            // A present-but-different target is instead reconciled from the current Loci source.
+            if (already && known == sig && !moodleDict.ContainsKey(l.GUID))
+            {
+                // Do not call a just-issued Add rejected until the manager has had time to publish it.
+                if (IsReapplyOnCooldown(_lastAppliedToMoodles, l.GUID, now)) continue;
+                MirroredIntoMoodles.Remove(l.GUID); MarkDirty();
                 if (!_moodlesRejected.ContainsKey(l.GUID))
                     _log.Warning($"Moodles rejected mirrored status '{l.Title}' ({l.GUID}) - check 'Allow other plugins apply Moodles' and 'Allow applying moodles from everyone' in Moodles' settings.");
                 _moodlesRejected[l.GUID] = now + TimeSpan.FromSeconds(MoodlesRejectRetrySecs);
-            }
-
-            if (!already && moodleGuids.Contains(l.GUID))
-            {
-                MirroredIntoMoodles[l.GUID] = sig; MarkDirty();
-                _moodlesRejected.Remove(l.GUID);
-                LogMirror("Loci -> Moodles", "adopted existing Moodles copy (no write)", l.GUID, l.Title, "same GUID already in Moodles but the ledger didn't know it");
-                continue;
+                already = false;
             }
 
             if (_moodlesRejected.TryGetValue(l.GUID, out var retryAt) && now < retryAt) continue;
+            if (IsReapplyOnCooldown(_lastAppliedToMoodles, l.GUID, now)) continue;
 
-            if (already && IsReapplyOnCooldown(_lastAppliedToMoodles, l.GUID, now))
-            { _log.Debug($"Skipped re-applying {l.GUID} to Moodles - cooldown."); continue; }
-
-            if (!already)
-            {
-                foreach (var kv in MirroredIntoMoodles)
-                    if (kv.Key != l.GUID && kv.Value == sig && allLociGuids.Contains(kv.Key))
-                    { staleTwins.Add(kv.Key); break; }
-            }
-            var conv = MirrorConverter.ToMoodles(l);
-            if (_moodles.TryApply(conv, local))
+            if (_moodles.TryApply(MirrorConverter.ToMoodles(l), local))
             {
                 MirroredIntoMoodles[l.GUID] = sig; MarkDirty(); _lastAppliedToMoodles[l.GUID] = now;
+                _moodlesRejected.Remove(l.GUID);
                 LogMirror("Loci -> Moodles", already ? "re-applied" : "applied", l.GUID, l.Title,
-                    already ? "twin was missing from Moodles or changed" : "Loci status not yet mirrored");
+                    already ? "twin was missing from Moodles or differed from the source" : "Loci status not yet mirrored");
+                // As above, stale copies are retired only once the new copy is visible and matches.
             }
+            else _lastAppliedToMoodles[l.GUID] = now;
         }
 
-        var staleSet = new HashSet<Guid>(staleTwins);
-        foreach (var g in staleSet)
+        foreach (var g in new List<Guid>(_supersededLociGhosts))
         {
-            _moodles.TryRemove(g, local);
-            LogMirror("Loci -> Moodles", "removed stale twin", g, moodlesExisting.Find(x => x.GUID == g).Title, "replaced by a new GUID with identical content");
-            _recentRemoved[g] = DateTime.UtcNow; _supersededLociGhosts.Add(g);
+            if (!moodleDict.TryGetValue(g, out var oldTwin))
+            {
+                if (MirroredIntoMoodles.Remove(g)) { MarkDirty(); _recentRemoved[g] = now; }
+                continue;
+            }
+            if (!MirroredIntoMoodles.TryGetValue(g, out var oldSignature) || MirrorSignature.FromMoodles(oldTwin) != oldSignature)
+                continue; // Preserve a destination status that no longer matches the tracked mirrored copy.
+
+            if (_moodles.TryRemove(g, local))
+                LogMirror("Loci -> Moodles", "removed stale twin", g, oldTwin.Title, "replacement with identical content is confirmed in Moodles");
         }
 
         var toRemove = new List<Guid>();
         foreach (var kv in MirroredIntoMoodles)
-            if (!allLociGuids.Contains(kv.Key)) toRemove.Add(kv.Key);
+            if (!lociDict.ContainsKey(kv.Key)) toRemove.Add(kv.Key);
         foreach (var g in toRemove)
         {
             if (!RemovalAllowed(now)) continue;
-            if (moodleGuids.Contains(g))
+            if (moodleDict.TryGetValue(g, out var twin))
             {
-                _moodles.TryRemove(g, local);
-                LogMirror("Loci -> Moodles", "removed twin", g, moodlesExisting.Find(x => x.GUID == g).Title, "source status is no longer in Loci");
+                if (MirroredIntoMoodles.TryGetValue(g, out var expected) && MirrorSignature.FromMoodles(twin) != expected)
+                {
+                    MirroredIntoMoodles.Remove(g); MarkDirty();
+                    LogMirror("Loci -> Moodles", "preserved changed status", g, twin.Title, "target content no longer matches the tracked Loci twin");
+                    continue;
+                }
+                if (_moodles.TryRemove(g, local))
+                    LogMirror("Loci -> Moodles", "removed twin", g, twin.Title, "source status is no longer in Loci");
                 continue;
             }
             _log.Debug("Ledger entry dropped for {Guid} (Moodles twin confirmed gone).", g);
-            MirroredIntoMoodles.Remove(g); MarkDirty(); _recentRemoved[g] = DateTime.UtcNow;
+            if (MirroredIntoMoodles.Remove(g)) MarkDirty();
+            _recentRemoved[g] = now;
         }
     }
 

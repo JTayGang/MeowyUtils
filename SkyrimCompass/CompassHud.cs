@@ -190,12 +190,9 @@ public sealed partial class CompassHud : IDisposable
             {
                 hRad = -cam->DirH;
                 if (cam->ZoomMode == CameraZoomMode.FirstPerson) hRad += MathF.PI;
-                if (_cfg.UseCameraPosition)
-                {
-                    var cp = cam->LastPosition;
-                    if (!float.IsNaN(cp.X) && !float.IsNaN(cp.Y) && !float.IsNaN(cp.Z))
-                        origin = cp;
-                }
+                var cp = cam->LastPosition;
+                if (!float.IsNaN(cp.X) && !float.IsNaN(cp.Y) && !float.IsNaN(cp.Z))
+                    origin = cp;
                 gotH = true;
             }
         }

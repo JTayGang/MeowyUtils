@@ -16,6 +16,7 @@ public sealed partial class CompassHud
 
     // null = no right-click in flight, true = we own it, false = let it pass to the game. Fixed on press, held until release.
     private bool? _rightClickCapture;
+    private bool _leftClickCapture;
 
     private bool _isDraggingCompass;
     private Vector2 _dragStartMouse;
@@ -24,10 +25,33 @@ public sealed partial class CompassHud
 
     private float UpdateCtxFade(float now)
     {
+        MaintainMouseCapture();
         bool open = IsCtxMenuOpen();
         if (open != _ctxMenuWasOpen) { _ctxFadeChange = now; _ctxMenuWasOpen = open; }
         float t = Math.Clamp((now - _ctxFadeChange) / CtxFadeSecs, 0f, 1f);
         return Lerp(open ? 1f : CtxDimAlpha, open ? CtxDimAlpha : 1f, SmoothStep(t));
+    }
+
+    // Keep a HUD-owned press/release paired even if the target changes or its bar disappears mid-click.
+    // Called from UpdateCtxFade, which runs once per visible HUD frame, not from a particular bar region.
+    private void MaintainMouseCapture()
+    {
+        var io = ImGui.GetIO();
+        if (_leftClickCapture)
+        {
+            bool leftDown = ImGui.IsMouseDown(ImGuiMouseButton.Left);
+            if (leftDown || ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+                io.WantCaptureMouse = true;
+            if (!leftDown) _leftClickCapture = false;
+        }
+
+        if (_rightClickCapture.HasValue)
+        {
+            bool rightDown = ImGui.IsMouseDown(ImGuiMouseButton.Right);
+            if (_rightClickCapture.Value && (rightDown || ImGui.IsMouseReleased(ImGuiMouseButton.Right)))
+                io.WantCaptureMouse = true;
+            if (!rightDown) _rightClickCapture = null;
+        }
     }
 
     // IsMouseHoveringRect ignores window ordering, so also require that no ImGui window is hovered.
@@ -40,16 +64,8 @@ public sealed partial class CompassHud
     {
         var io = ImGui.GetIO();
 
-        // Decide once per press so the release is handled the same way; a mismatch leaves the game thinking the button is held.
-        if (_rightClickCapture.HasValue)
-        {
-            bool rightDown = ImGui.IsMouseDown(ImGuiMouseButton.Right);
-            // Keep owning the press until the frame the button comes up (so the game never sees a lone release)...
-            if (_rightClickCapture.Value && (rightDown || ImGui.IsMouseReleased(ImGuiMouseButton.Right))) io.WantCaptureMouse = true;
-            // ...but clear on "not held", not on the release event, which is lost if Draw was skipped that frame.
-            if (!rightDown) _rightClickCapture = null;
-            return;
-        }
+        // The frame-level maintenance above owns both halves of an in-flight click.
+        if (_rightClickCapture.HasValue || _leftClickCapture) return;
 
         // Menu already open: pass the click through so the game closes it.
         if (_ctxMenuWasOpen)
@@ -61,7 +77,12 @@ public sealed partial class CompassHud
 
         if (!IsHoveringRect(min, max)) return;
         io.WantCaptureMouse = true;
-        if (allowLeft && ImGui.IsMouseClicked(ImGuiMouseButton.Left)) { _tm.Target = obj; return; }
+        if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        {
+            _leftClickCapture = true;
+            if (allowLeft) _tm.Target = obj;
+            return;
+        }
         if (ImGui.IsMouseClicked(ImGuiMouseButton.Right))
         {
             _rightClickCapture = true;

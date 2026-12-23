@@ -8,7 +8,7 @@ namespace SkyrimCompass;
 // A soft flowing ribbon beside the target name, colored by cast progress.
 internal static class Ribbon
 {
-    private const int MaxSamples = 28;
+    private const int MaxSamples = 24;
     private const int Glints = 2;
     private const float Amp = 3.6f, WaveLen = 36f;
 
@@ -26,10 +26,10 @@ internal static class Ribbon
         float phase, float grow, float energy, float cast, float wipe, float seed, float shadowPhase)
     {
         float len = MathF.Abs(to.X - from.X);
-        if (len < 8f || grow <= 0f) return;
+        if (len < 8f || grow <= 0f || alpha <= 0.001f) return;
 
         float dirX = to.X >= from.X ? 1f : -1f;
-        int n = Math.Clamp((int)(len / 6f), 10, MaxSamples);
+        int n = Math.Clamp((int)(len / 7f), 8, MaxSamples);
         float amp = Amp * (0.85f + 0.35f * energy);
         // shadowPhase is advanced independently by the caller using the old side-specific timing.
         float glint = Frac(phase * 0.10f + seed) * 1.15f - 0.08f;
@@ -89,15 +89,7 @@ internal static class Ribbon
             }
         }
 
-        // A fine offset edge catches the light and makes the main stroke feel like a ribbon.
-        for (int i = 0; i < n - 1; i++)
-        {
-            float light = (lum[i] + lum[i + 1]) * 0.5f;
-            if (light <= 0.02f) continue;
-            var a = V(pts[i].X, pts[i].Y - 1.25f);
-            var b = V(pts[i + 1].X, pts[i + 1].Y - 1.25f);
-            dl.AddLine(a, b, WithAlpha(Brighten(colors[i], 75u), 0.24f * light), 0.9f);
-        }
+        // The final bright layer supplies the edge highlight; avoid a duplicate per-segment stroke here.
 
         // Motes are randomly assigned to opposite paths, with independent start positions and speeds.
         bool firstGlintUsesShadow = Random01(seed, 0, 3u) >= 0.5f;

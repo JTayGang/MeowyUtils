@@ -61,13 +61,21 @@ https://raw.githubusercontent.com/JTayGang/MeowyUtils/main/repo.json
 
 ---
 
+## Latest UI update (2.1.0.8)
+
+- Combined quest, shop/repair, and travel NPC icons into one **Show NPC icons** checkbox. Existing configurations are migrated by preserving NPC icons if any of the former options were enabled; after migration, the combined checkbox controls all three groups together.
+- Moved **Show chest icon** above the treasure-chest size sliders for consistency with the other marker settings.
+
+## Status mirror compatibility update (2.1.0.9)
+
+- When a mirrored source status is unchanged, an existing destination status that was edited by another plugin is now left alone instead of being overwritten during reconciliation.
+- Genuine changes to the source status still propagate to the destination. Missing mirrored copies can still be restored, and the newer ledger recovery, retry, duplicate-detection, and safe-removal improvements from the merged build are retained.
+- This protection applies in both directions: Moodles → Loci and Loci → Moodles.
+
 ## Configuration
 
-Open with `/compass config`. Settings are split across four tabs (Look, Compass, Target, Advanced), and hovering most options explains what they do. **Reset all settings** at the bottom undoes any mess.
+Open with `/compass config`. Settings are split across three tabs: **Compass** (markers and navigation), **Target & Status** (health bars, status icons, and Moodles/Loci), and **Appearance** (size, position, visibility, and colors). The main feature switches stay at the top. On the Compass tab, marker categories use compact rows: when enabled, each row shows its checkbox, clickable name, color swatch, and expand arrow together; when disabled, only the checkbox and name remain. Click the name or arrow to expand/collapse a category; the checkbox only changes whether it is enabled. NPC quest, shop/repair, and travel icons share one checkbox, and the chest-icon switch appears before its size controls. Marker colors and conditional target/status colors are edited from compact swatches beside their related switches. The **Camera based compass** switch controls both compass direction and marker-distance origin; when off, both use your character. Choose **Auto**, **English**, or **日本語** from the language selector at the bottom; Auto follows Dalamud. **Reset all settings** restores defaults while keeping your language choice, custom player icon overrides, and Moodles/Loci mirror switch.
 
-<p align="center">
-  <img src="images/config.png" alt="Settings window" width="480">
-</p>
 
 ---
 
@@ -103,7 +111,6 @@ Needs the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (10.0
 
 ## Troubleshooting
 
-- **N and S swapped**: Advanced tab, click **Flip North and South**.
 - **Compass not showing**: run `/compass on`, then check the tick boxes at the top of the settings window.
 - **Build error, can't find Dalamud.dll**: confirm `DALAMUD_HOME` is set and XIVLauncher has been run at least once.
 - **`System.Runtime` version mismatch**: install .NET SDK 10.0.101 or later.

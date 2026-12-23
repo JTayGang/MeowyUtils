@@ -28,7 +28,7 @@ public class Configuration : IPluginConfiguration
 {
     public const float DefaultYOffset = 10f;
 
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public bool Enabled = true;
     public bool HasCompletedFirstTimeSetup;
     public LanguageSetting Language = LanguageSetting.Auto;
@@ -43,7 +43,10 @@ public class Configuration : IPluginConfiguration
     public float VisibleDegrees = 90f;
     public float LensStrength = 2f;
     public float RotationOffset;
+    // Camera-based compass controls both heading and distance origin. Keep the original field name
+    // for saved-config compatibility.
     public bool UseCameraDirection = true;
+    // Retained for saved-config compatibility; the camera-based compass switch now controls this too.
     public bool UseCameraPosition = true;
     public float FontScale = 1f;
     public bool HideDuringCutscenes = true;

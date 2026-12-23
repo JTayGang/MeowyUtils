@@ -68,7 +68,9 @@ internal static class StatusExpiryCodec
     /// <summary>Decodes a Moodles manager payload to GUID -> ExpiresAt; "" is valid (no statuses), false if undecodable.</summary>
     public static bool TryDecodeMoodles(string base64, Dictionary<Guid, long> into)
     {
+        if (into == null) return false;
         into.Clear();
+        if (base64 == null) return false;
         if (base64.Length == 0) return true;
         try
         {
@@ -83,7 +85,9 @@ internal static class StatusExpiryCodec
     /// <summary>Same as <see cref="TryDecodeMoodles"/> for Loci's manager payload.</summary>
     public static bool TryDecodeLoci(string base64, Dictionary<Guid, long> into)
     {
+        if (into == null) return false;
         into.Clear();
+        if (base64 == null) return false;
         if (base64.Length == 0) return true;
         try
         {
@@ -128,7 +132,8 @@ internal sealed class ExpiryFeed
         try { b64 = _fetch(addr); } catch { return; }
         // null = the plugin doesn't track this actor (not rendered / not registered). Nothing to read.
         if (b64 == null) return;
-        Ok = _decode(b64, _expiresAt);
+        try { Ok = _decode(b64, _expiresAt); }
+        catch { _expiresAt.Clear(); Ok = false; }
         if (!Ok && !_warned)
         {
             _warned = true;
@@ -142,9 +147,10 @@ internal sealed class ExpiryFeed
         remainingSeconds = 0f;
         if (!Ok || !_expiresAt.TryGetValue(guid, out var exp)) return ExpiryState.Unknown;
         if (exp == StatusExpiryCodec.NoExpiry) return ExpiryState.NoExpiry;
-        var remMs = exp - _nowMs();
-        if (remMs <= 0) return ExpiryState.Expired;
-        remainingSeconds = remMs / 1000f;
+        var now = _nowMs();
+        if (exp <= now) return ExpiryState.Expired;
+        // Subtract in double precision so a corrupt/extreme timestamp cannot overflow long arithmetic.
+        remainingSeconds = (float)(((double)exp - now) / 1000d);
         return ExpiryState.Active;
     }
 }

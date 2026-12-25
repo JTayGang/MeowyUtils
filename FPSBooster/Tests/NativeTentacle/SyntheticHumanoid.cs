@@ -35,7 +35,7 @@ sealed class SyntheticHumanoid
 
     public static SyntheticHumanoid Create(float scale = 1f, int seed = 7, LegLayout layout = LegLayout.KneeCalfPair, bool armsBentHard = false,
         SpineParent spine = SpineParent.NHara, bool toes = true,
-        bool shoulderHelpers = false)
+        bool shoulderHelpers = false, bool extremities = false)
     {
         var rng = new Random(seed);
         var names = new Dictionary<string, int>();
@@ -114,6 +114,27 @@ sealed class SyntheticHumanoid
         if (shoulderHelpers)
             foreach (var (side, sx) in new[] { ("l", 1f), ("r", -1f) })
                 Add("n_hkata_" + side, "j_ude_a_" + side, new Vector3(0.20f * sx, 1.42f, 0f));
+
+        // Whole fingers and a whole tail, for the parts that pose them. Also added last.
+        if (extremities)
+        {
+            foreach (var (side, sx) in new[] { ("l", 1f), ("r", -1f) })
+            {
+                Vector3 wrist = new(0.25f * sx, 0.88f, 0.05f);
+                foreach (var (finger, z, length) in new[] { ("j_hito", 0.028f, 0.085f), ("j_kusu", -0.018f, 0.082f), ("j_ko", -0.038f, 0.070f), ("j_oya", 0.035f, 0.040f) })
+                {
+                    Add(finger + "_a_" + side, "j_te_" + side, wrist + new Vector3(0f, -length, z));
+                    Add(finger + "_b_" + side, finger + "_a_" + side, wrist + new Vector3(0f, -length - 0.035f, z));
+                }
+                Add("j_naka_b_" + side, "j_naka_a_" + side, wrist + new Vector3(0f, -0.115f, 0.03f));
+            }
+            string parent = "n_sippo_a";
+            foreach (var (letter, at) in new[] { ('b', new Vector3(0, 0.86f, -0.20f)), ('c', new Vector3(0, 0.76f, -0.30f)), ('d', new Vector3(0, 0.64f, -0.36f)), ('e', new Vector3(0, 0.52f, -0.40f)) })
+            {
+                Add("n_sippo_" + letter, parent, at);
+                parent = "n_sippo_" + letter;
+            }
+        }
 
         var pose = new TentacleModelPose(positions.Count, parents.ToArray());
         for (int i = 0; i < positions.Count; i++)

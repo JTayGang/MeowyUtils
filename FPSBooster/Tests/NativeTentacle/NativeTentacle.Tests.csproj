@@ -23,6 +23,11 @@
     <Compile Include="../../Tentacle/TentacleHoldController.cs" />
     <Compile Include="../../Tentacle/TentacleHeldBody.cs" />
     <Compile Include="../../Tentacle/TentacleGrabRuntime.cs" />
+    <Compile Include="../../Tentacle/TentacleSkin.cs" />
+    <Compile Include="../../Tentacle/TentacleHands.cs" />
+    <Compile Include="../../Tentacle/TentacleTail.cs" />
+    <Compile Include="../../Tentacle/TentacleModelFile.cs" />
+    <Compile Include="../../Tentacle/TentaclePoseEncoder.cs" />
     <Compile Include="*.cs" />
     <Using Include="System.Numerics" />
     <Using Include="System.MathF" Static="true" />

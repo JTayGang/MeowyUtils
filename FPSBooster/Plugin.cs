@@ -69,7 +69,7 @@ public sealed class Plugin : IDalamudPlugin
         PerformanceProfiler = new PerformanceProfiler(fw, Culling, NativeTextureLifecycle);
         VfxAssetCatalog = new VfxAssetCatalog(data, log);
         NativeVfx = new NativeVfxProbe(data, ot, fw, interop, sigScanner, log, PenumbraAvfxReplacement);
-        TentacleGrabLab = new TentacleGrabLab(ot, fw, log, Liquid, interop, sigScanner);
+        TentacleGrabLab = new TentacleGrabLab(ot, fw, log, Liquid, interop, sigScanner, data, pi);
         _cfgWin = new ConfigWindow(this);
         _ws.AddWindow(_cfgWin);
 

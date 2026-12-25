@@ -1,3 +1,4 @@
+using Dalamud.Plugin;
 using System.Diagnostics;
 using System.Text;
 using Dalamud.Plugin.Services;
@@ -69,6 +70,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     string _lastWalkStatus = "Walk override is inactive.";
     bool _disposed;
 
+    readonly TentaclePoseShare _share;
+    readonly TailSettings _tailSettings = new();
+    bool _skinContact = true, _measureSkin = true, _flatHands = true, _sharePose;
+    float _rootDepth = 0.2f;
+
     public bool IsRunning => _running;
     public string Status => _status;
 
@@ -78,15 +84,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         IPluginLog log,
         LiquidLab liquid,
         IGameInteropProvider interop,
-        ISigScanner sigScanner)
+        ISigScanner sigScanner,
+        IDataManager data,
+        IDalamudPluginInterface plugin)
     {
+        _share = new TentaclePoseShare(plugin, log);
         _objects = objects;
         _framework = framework;
         _log = log;
         _liquid = liquid;
         _gpu = new TentacleGpuRenderer(log);
         _movementInputLock = new TentacleMovementInputLock(interop, sigScanner, log);
-        _visualLimbPose = new TentacleVisualLimbPose(objects, interop, sigScanner, log);
+        _visualLimbPose = new TentacleVisualLimbPose(objects, interop, sigScanner, log, data);
 
         _drivers = _crew.Drivers;
         _assignedLimbTargets = _crew.AssignedLimb;
@@ -190,6 +199,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.Checkbox("Tentacles go round the body##susp", ref _avoidBody);
             if (_avoidBody) ImGui.SliderFloat("Body clearance##susp", ref _bodyClearance, 0.6f, 1.6f, "×%.2f");
             ImGui.TextDisabled("Limpness: 0 = muscles hold the animated pose, 1 = nearly dead weight. Muscle strength scales every joint; Struggle adds bursts of effort against the hold.");
+            DrawBodyExtras();
             int legs = (int)_legConvention;
             ImGui.Text("Leg bones");
             ImGui.RadioButton("Auto-detect##legs", ref legs, (int)LegConvention.Auto);
@@ -304,11 +314,14 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             return;
 
         _gpu.Begin();
+        Span<Vector3> buried = stackalloc Vector3[CenterlineNodes + 2];
         for (int i = 0; i < DriverCount; i++)
         {
             GrabTentacleDriver driver = _drivers[i];
-            if (driver.IsEnabled)
-                _gpu.AddStrand(driver.Centerline, _baseRadius * driver.Presence, driver.IsHolding, driver.Phase);
+            if (!driver.IsEnabled)
+                continue;
+            TentacleMath.Bury(driver.Centerline, _rootDepth, buried);
+            _gpu.AddStrand(buried, _baseRadius * driver.Presence, driver.IsHolding, driver.Phase);
         }
 
         _renderStatus = _gpu.TryDraw((float)_clock.Elapsed.TotalSeconds, out string status)
@@ -470,6 +483,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
         {
             Enabled = _poseCharacter, Running = false, Hold = _holdConfig.Clone(), Solver = _bodySettings.Clone(), Legs = _legConvention,
+            SkinContact = _skinContact, MeasureSkin = _measureSkin, FlatHands = _flatHands,
         });
         _movementInputLock.SetLocked(false);
         for (int i = 0; i < DriverCount; i++)
@@ -482,7 +496,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
     void OnFrameworkUpdate(IFramework _)
     {
-        if (_disposed || !_running) return;
+        if (_disposed) return;
+        UpdateExtras();
+        if (!_running) return;
 
         float now = (float)_clock.Elapsed.TotalSeconds;
         float dt = Math.Clamp(now - _lastUpdate, 0f, 0.1f);
@@ -567,12 +583,56 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         }
     }
 
+    /// The parts that carry on whether or not tentacles are out: the tail, and keeping the shared pose current.
+    void UpdateExtras()
+    {
+        try
+        {
+            _visualLimbPose.SetTail(_tailSettings.Clone());
+            if (_tailSettings.Enabled && _tailSettings.Always && !_visualLimbPose.IsAvailable) _visualLimbPose.EnsureInstalled();
+            string? pose = _sharePose && _running ? _visualLimbPose.SharePose : null;
+            if (pose == null) _share.Clear();
+            else _share.Publish(pose, (float)_clock.Elapsed.TotalSeconds);
+        }
+        catch (Exception ex)
+        {
+            _sharePose = false;
+            _tailSettings.Always = false;
+            _log.Warning(ex, "FPSBooster: tail or pose sharing failed and was turned off.");
+        }
+    }
+
+    void DrawBodyExtras()
+    {
+        ImGui.Separator();
+        ImGui.Checkbox("Keep the body's surface out of the floor##susp", ref _skinContact);
+        if (_skinContact)
+        {
+            ImGui.Checkbox("Measure it from the models being worn##susp", ref _measureSkin);
+            ImGui.TextDisabled("Skin: " + (_measureSkin ? _visualLimbPose.SkinStatus : "rounded shape"));
+        }
+        ImGui.Checkbox("Lay hands flat, fingers spread, on the ground##susp", ref _flatHands);
+        ImGui.SliderFloat("Tentacle roots below ground (m)##susp", ref _rootDepth, 0.02f, 0.6f, "%.2f");
+        ImGui.Checkbox("Tail physics##susp", ref _tailSettings.Enabled);
+        if (_tailSettings.Enabled)
+        {
+            ImGui.Checkbox("Also while walking around##susp", ref _tailSettings.Always);
+            ImGui.SliderFloat("Tail stiffness##susp", ref _tailSettings.Stiffness, 3f, 30f, "%.1f");
+            ImGui.SliderFloat("Tail damping##susp", ref _tailSettings.Damping, 0.5f, 10f, "%.1f");
+            ImGui.SliderFloat("Tail weight##susp", ref _tailSettings.Gravity, 0f, 10f, "%.1f");
+        }
+        ImGui.Checkbox("Show the held pose to sync partners (needs SimpleHeels)##susp", ref _sharePose);
+        if (_visualLimbPose.ExtrasFault.Length > 0) ImGui.TextWrapped("Hands, skin, tail and sharing are off after an error: " + _visualLimbPose.ExtrasFault);
+        ImGui.TextDisabled("Sent once each time a pose settles, as SimpleHeels LivePose data. Partners see it if their SimpleHeels LivePose module is on. " + _share.Status);
+    }
+
     void PublishSuspensionOptions()
     {
         // Fresh clones every frame: the render thread keeps the reference it read and never sees a half-edited set.
         _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
         {
             Enabled = _poseCharacter,
+            SkinContact = _skinContact, MeasureSkin = _measureSkin, FlatHands = _flatHands, SharePose = _sharePose,
             Hold = _holdConfig.Clone(),
             Solver = _bodySettings.Clone(),
             Legs = _legConvention,
@@ -776,6 +836,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={RingCount}+{DriverCount - RingCount} relief");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}, legConvention={_legConvention}");
+        sb.AppendLine($"surface: skin={_skinContact}/{_measureSkin} ({_visualLimbPose.SkinStatus}), flatHands={_flatHands}, rootDepth={_rootDepth:F2}, tail={_tailSettings.Enabled}/{_tailSettings.Always}, share={_sharePose} ({_share.Status}), fault={_visualLimbPose.ExtrasFault}");
         sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundRaise:F3}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)

@@ -33,7 +33,7 @@ public enum GroundShape
 }
 
 /// The ways of being down on hands and knees.
-public enum CrawlStyle { Tabletop, Stride, SatBack, RearedUp, OneArmHauled }
+public enum CrawlStyle { Tabletop, Stride, SatBack, BothArmsBehind, OneArmBehind }
 
 /// How the legs are held in a lift once both ankles are gripped.
 public enum LegStyle
@@ -244,8 +244,8 @@ public sealed class HoldConfig
     public ArmPose Arms = ArmPose.Auto;
     /// The shape of a ground pin; Auto rolls it (flat is the only outcome at zero variety). Everything but Flat needs all four limbs, except LegsRaised, which needs both ankles. A shape the held limbs or a forced arm style cannot make falls back to Flat.
     public GroundShape GroundShape = GroundShape.Auto;
-    /// How far ground pins sit above the bare floor, in metres at scale 1.
-    public float GroundRaise = 0.045f;
+    /// Extra height for ground pins above the bare floor, in metres at scale 1 (skin contact does the real clearing).
+    public float GroundRaise = 0.015f;
     /// Size of the hip and chest heaves on the ground, as a multiple; the Struggle setting switches and scales it too.
     public float GroundStruggle = 1f;
     /// Auto picks per lift (needs both ankles for anything but Apart).
@@ -299,6 +299,7 @@ public sealed class TentacleHoldController
     readonly float[] _supportStrength = new float[Supports];
     int _supportLimbs = 0b0011;   // bit per limb whose grip the supports wait for
     float _struggleTime;
+    int _tiedWrists;         // bit per wrist that this shape binds behind the back on its own (the other arm stays free)
     bool _supportHigh;       // the back support holds the chest itself, for shapes whose shoulders are off the floor
     readonly bool[] _wasTied = new bool[Limbs];
     float _lift;
@@ -350,6 +351,12 @@ public sealed class TentacleHoldController
     public float Struggle { get; set; } = 0.3f;
     /// How far the caller should raise the solver's floor, in metres: ground pins sit a little above the bare ground.
     public float FloorLift { get; private set; }
+    /// Changes whenever the shape being held does, so that a settled pose can be recognised as a new one.
+    public int PoseSerial { get; private set; }
+    /// In place and not on its way to another pose.
+    public bool Settled => _lift >= 0.98f && _next == null;
+    /// How far the struggle is heaving the body right now, in metres.
+    public float Heave { get; private set; }
     public float BlendWeight => _blend;
     public bool MovementLocked { get; private set; }
     public int GrippedCount { get; private set; }
@@ -480,6 +487,7 @@ public sealed class TentacleHoldController
             _armKey = armKey;
             _poseRich = rich;
             _next = null;
+            PoseSerial++;
             if (!CanMake(_pose.Ground, _pose.Arms, (armKey & 1) != 0, (armKey & 2) != 0))
                 _pose = _pose with { Ground = GroundShape.Flat, Kind = _pose.Kind == LiftArchetype.Upright ? LiftArchetype.OnTummy : _pose.Kind };
         }
@@ -490,7 +498,7 @@ public sealed class TentacleHoldController
             LiftPose rolled = RollPose(cfg, rich, (armKey & 1) != 0, (armKey & 2) != 0);
             if (_poseRolled && !restyled && cfg.Style == HoldStyle.PinToGround && _lift > RepositionAbove && (rolled.Ground != _pose.Ground || rolled.Kind != _pose.Kind))
                 _next = rolled;
-            else { _pose = rolled; _next = null; }
+            else { _pose = rolled; _next = null; PoseSerial++; }
             _poseRolled = true;
             _rolledStyle = cfg.Style;
             _poseRich = rich;
@@ -501,6 +509,7 @@ public sealed class TentacleHoldController
         {
             _pose = next;
             _next = null;
+            PoseSerial++;
         }
 
         if (holding + letting > 0)
@@ -538,7 +547,7 @@ public sealed class TentacleHoldController
                 // Rotated poses already blend from the grip position inside the turning body's own frame, so a limb sweeps
                 // around the body instead of cutting through it; the others blend in a straight line.
                 Vector3 wanted = inBodyFrame ? templates[i] + tug : Vector3.Lerp(_capture[i] + tug, templates[i], ease);
-                bool tied = ArmsInEffect == ArmPose.BehindBack && IsForearm(i);
+                bool tied = IsForearm(i) && (ArmsInEffect == ArmPose.BehindBack || (_next == null && (_tiedWrists & (1 << i)) != 0));
                 // A wrist coming untied starts from where it actually is, not from the unused point its anchor had wandered to.
                 if (_wasTied[i] && !tied && i < limbEndWorld.Length) _anchorLocal[i] = ToLocal(limbEndWorld[i]);
                 _wasTied[i] = tied;
@@ -878,6 +887,7 @@ public sealed class TentacleHoldController
         Array.Clear(_hasSupportTarget);
         _supportLimbs = 0b0011;
         _supportHigh = false;
+        _tiedWrists = 0;
         ArmPose arms = wrists == 2 ? pose.Arms : ArmPose.Spread;
         if (arms == ArmPose.BehindBack && ankles != 2)
             arms = ArmPose.Spread;   // the legs must carry the body, and a free leg would stick out stiffly
@@ -1050,7 +1060,8 @@ public sealed class TentacleHoldController
             {
                 // Hips driven up between the shoulders, which stay on the floor, and the planted feet. On the back the knees are
                 // well bent (a bridge); face down the legs reach back nearly straight.
-                float height = Lerp(0.27f, 0.43f, depth) * k;
+                // Face down there are no bent knees to show the hips are up, so they ride higher than in the bridge.
+                float height = (zSign > 0f ? Lerp(0.27f, 0.43f, depth) : Lerp(0.43f, 0.53f, depth)) * k;
                 float rise = height - trunkFloor, run = Sqrt(Max(0f, Square(m.PelvisToShoulder) - rise * rise));
                 Vector3 pelvis = new(0f, height, 0f);
                 float shoulderZ = -zSign * run;
@@ -1115,7 +1126,7 @@ public sealed class TentacleHoldController
                 float pitch = way switch
                 {
                     CrawlStyle.SatBack => Lerp(2f, 18f, lean) * deg,
-                    CrawlStyle.RearedUp => Lerp(32f, 52f, depth) * deg,
+                    CrawlStyle.BothArmsBehind => Lerp(28f, 48f, depth) * deg,
                     _ => Lerp(-4f, 12f, depth) * deg,
                 };
                 float kneeZ = -0.2f * k, twist = skew * 0.06f * k;
@@ -1128,6 +1139,9 @@ public sealed class TentacleHoldController
                 float aside = Lerp(0.02f, 0.18f, lean) * k, rise = shoulders.Y - wristFloor;
                 float ahead = Math.Clamp(Sqrt(Max(0f, Square(armLen * 0.99f) - rise * rise - aside * aside)), 0.02f * k, 0.36f * k);
                 Knees(kneeZ, kneeFloor);
+                // A wrist that is not on the floor is bound behind the back, never left hanging in the air.
+                if (way == CrawlStyle.BothArmsBehind) _tiedWrists = 0b11;
+                else if (way == CrawlStyle.OneArmBehind) _tiedWrists = side > 0f ? 0b01 : 0b10;
                 for (int i = 0; i < Limbs; i++)
                 {
                     float s = IsLeft(i) ? 1f : -1f;
@@ -1147,8 +1161,6 @@ public sealed class TentacleHoldController
                     {
                         CrawlStyle.Stride => planted with { Z = shoulders.Z + (leading ? 0.2f : -0.08f) * k },
                         CrawlStyle.SatBack => planted with { Z = shoulders.Z + ahead },   // arms dragged out ahead
-                        CrawlStyle.RearedUp => shoulder + Vector3.Normalize(new Vector3(s, -Lerp(0.15f, 1.2f, lean), 0.25f)) * (armLen * 0.95f),
-                        CrawlStyle.OneArmHauled when leading => shoulder + Vector3.Normalize(new Vector3(s, Lerp(-0.2f, 0.8f, lean), 0.35f)) * (armLen * 0.95f),
                         _ => planted,
                     };
                 }
@@ -1174,6 +1186,7 @@ public sealed class TentacleHoldController
         // Struggling on the ground: bursts in which the hips and chest heave up and wrench from side to side. The muscles
         // alone barely show against the floor and the grips, so the supports themselves are moved.
         float heave = Sqrt(Saturate(Struggle)) * Math.Clamp(cfg.GroundStruggle, 0f, 2f) * 0.2f * k * TentaclePoseMath.SmoothStep(0.7f, 1f, _lift);
+        Heave = 0f;
         if (heave > 0.001f && _next == null)
         {
             if (shape == GroundShape.Flat)
@@ -1184,6 +1197,7 @@ public sealed class TentacleHoldController
             }
             float t = _struggleTime, burst = Max(0f, Sin(t * 1.7f + 1.2f * Sin(t * 0.6f))), effort = heave * burst * burst;
             float wrench = Sin(t * 5.9f + 1f), buck = Sin(t * 8.1f);
+            Heave = effort;
             if (hips is { } h) hips = h + new Vector3(0.7f * wrench, 0.7f + 0.3f * buck, 0f) * effort;
             if (back is { } b) back = b + new Vector3(-0.5f * wrench, 0.55f - 0.3f * buck, 0f) * effort;
         }

@@ -41,9 +41,9 @@ sealed class PipelineSim
     private readonly Vector3[] _prevAnchors = new Vector3[4];
     private readonly bool[] _hadAnchor = new bool[4];
 
-    public PipelineSim(float yaw, Vector3 position, float scale = 1f, LegLayout layout = LegLayout.KneeCalfPair, SpineParent spine = SpineParent.NHara)
+    public PipelineSim(float yaw, Vector3 position, float scale = 1f, LegLayout layout = LegLayout.KneeCalfPair, SpineParent spine = SpineParent.NHara, bool extremities = false)
     {
-        Body = SyntheticHumanoid.Create(scale, layout: layout, spine: spine);
+        Body = SyntheticHumanoid.Create(scale, layout: layout, spine: spine, extremities: extremities);
         Body.Resolve(LegConvention.Auto, out _);
         Controller.Config.PoseVariety = 0f; // the fixed layout, unless a test asks for variety
         Player = new PlayerFrame { Position = position, Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw) };

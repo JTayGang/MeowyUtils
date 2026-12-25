@@ -1,3 +1,26 @@
+# FPSBooster 0.3.0.157 — Tentacle Grab: skin contact, hands, tail, pose sharing
+
+## Added
+
+- Skin floor contact: outline points per bone, measured from the worn models' files (game or redirected, reshaped with the race deformer) with rounded limbs as the fallback. The neck bends for the face, the body rises for trunk and knees, hands and feet are reached again so they stay planted.
+- Hands near the ground lie flat with fingers straight and spread.
+- Tail physics while held, and optionally while walking.
+- "Show the held pose to sync partners": writes SimpleHeels' LivePose_v2 tag once per settled pose and restores the previous value afterwards. Off by default.
+- Tentacle roots carry on 0.2 m below ground.
+
+## Changed
+
+- Face-down hips raised rides higher.
+- Hands and knees: no wrist is held in the air; those poses bind one or both behind the back.
+- Extra ground-pin height defaults to 1.5 cm (skin contact does the clearing).
+
+## Validation
+
+- Headless: 339 passed, 0 failed.
+- The sources were type-checked against the Dalamud distribution's assemblies with no new errors compared with 0.3.0.156. Files that depend on Vortice or Penumbra.Api could not be checked (the renderer itself is unchanged), and the plugin was not built.
+- The model reader was checked on files written to the same layout; Lumina's parser read the version 5 test file the same way. Neither it nor the deformer has met a real game file.
+- Nothing has been run in game: the SimpleHeels exchange, hand orientation on real skeletons and the tail are untested there.
+
 # FPSBooster 0.3.0.156 — Tentacle Grab: ground-pin adjustments
 
 ## Changed

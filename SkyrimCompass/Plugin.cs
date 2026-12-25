@@ -26,6 +26,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly FirstTimeSetupWindow _ftsw;
     private readonly DynamicGameFontCache _fonts;
     private DateTime _nextErrorLog = DateTime.MinValue;
+    private bool? _appliedHideUiPrefs;
 
     public Plugin(
         IDalamudPluginInterface pi, ICommandManager cmd, IChatGui chat,
@@ -132,8 +133,10 @@ public sealed class Plugin : IDalamudPlugin
     private void ApplyUiHidePrefs()
     {
         bool hide = Config.HideDuringCutscenes;
+        if (_appliedHideUiPrefs == hide) return;
         PluginInterface.UiBuilder.DisableCutsceneUiHide = !hide;
         PluginInterface.UiBuilder.DisableGposeUiHide = !hide;
+        _appliedHideUiPrefs = hide;
     }
 
     private void OnDraw()

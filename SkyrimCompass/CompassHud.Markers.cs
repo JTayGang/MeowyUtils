@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game;
 using Dalamud.Game.ClientState.Fates;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
@@ -37,8 +38,7 @@ public sealed partial class CompassHud
     private readonly Dictionary<ulong, int> _npcMarkers = new();
     private readonly Dictionary<uint, int> _gathIconCache = new();
     private readonly Dictionary<uint, NpcCategory> _npcCatCache = new();
-    private readonly Dictionary<uint, string> _titleCache = new();
-    private readonly Dictionary<uint, string> _singularCache = new();
+    private readonly Dictionary<uint, (string Title, string Singular)> _npcTextCache = new();
     private readonly Dictionary<uint, uint> _roleColorCache = new();
     private readonly Dictionary<(ObjectKind Kind, uint BaseId), AetheryteKind> _aetheryteKindCache = new();
 
@@ -90,8 +90,16 @@ public sealed partial class CompassHud
                     _ => false,
                 };
                 if (!categoryEnabled) continue;
+
+                if (obj.ObjectKind==ObjectKind.BattleNpc &&
+                    (obj is not IBattleNpc bnpc || bnpc.BattleNpcKind!=BattleNpcSubKind.Combatant ||
+                     (_cfg.EnemiesOnlyIfEngaged && !(bnpc.StatusFlags.HasFlag(StatusFlags.InCombat) && player.StatusFlags.HasFlag(StatusFlags.InCombat)))))
+                    continue;
+                if (obj.ObjectKind==ObjectKind.GatheringPoint && _cfg.GatheringOnlyIfTargetable && !obj.IsTargetable)
+                    continue;
+
                 if (!TryBearing(obj.Position,origin,heading,maxDistSq,ext,out float dist,out float delta)) continue;
-                uint col=MarkerColor(obj,player,out var kind);
+                uint col=MarkerColor(obj,out var kind);
                 if (col==0) continue;
                 _candidates.Add((obj,null,dist,delta,1f-dist/maxDist,col,kind));
             }
@@ -108,7 +116,7 @@ public sealed partial class CompassHud
         }
 
         if (_candidates.Count==0) return;
-        _candidates.Sort(_cmpDistFar);
+        if (_candidates.Count>1) _candidates.Sort(_cmpDistFar);
 
         foreach (var cand in _candidates)
         {
@@ -260,20 +268,14 @@ public sealed partial class CompassHud
         return col;
     }
 
-    private string GetTitle(uint baseId)
+    private (string Title,string Singular) GetNpcText(uint baseId)
     {
-        if (_titleCache.TryGetValue(baseId,out var cached)) return cached;
-        string v=_npcSheet.GetRowOrDefault(baseId) is { } row ? row.Title.ToString() : "";
-        _titleCache[baseId]=v;
-        return v;
-    }
-
-    private string GetSingular(uint baseId)
-    {
-        if (_singularCache.TryGetValue(baseId,out var cached)) return cached;
-        string v=_npcSheet.GetRowOrDefault(baseId) is { } row ? row.Singular.ToString() : "";
-        _singularCache[baseId]=v;
-        return v;
+        if (_npcTextCache.TryGetValue(baseId,out var cached)) return cached;
+        var text=_npcSheet.GetRowOrDefault(baseId) is { } row
+            ? (row.Title.ToString(),row.Singular.ToString())
+            : (string.Empty,string.Empty);
+        _npcTextCache[baseId]=text;
+        return text;
     }
 
     private static bool HasKw(string text,string[] kw)
@@ -283,7 +285,11 @@ public sealed partial class CompassHud
         return false;
     }
 
-    private bool MatchesKw(uint baseId,string[] kw) => HasKw(GetTitle(baseId),kw) || HasKw(GetSingular(baseId),kw);
+    private bool MatchesKw(uint baseId,string[] kw)
+    {
+        var text=GetNpcText(baseId);
+        return HasKw(text.Title,kw) || HasKw(text.Singular,kw);
+    }
 
     private enum NpcCategory { None, Mender, Shop, Skipper, Ticketer, ChocoboKeep }
 
@@ -335,32 +341,22 @@ public sealed partial class CompassHud
         kind == AetheryteKind.Shard ? _cfg.AethernetShardIconId : _cfg.AetheryteIconId;
 
 
-    private uint MarkerColor(IGameObject obj,IPlayerCharacter player,out AetheryteKind kind)
+    private uint MarkerColor(IGameObject obj,out AetheryteKind kind)
     {
         kind=AetheryteKind.None;
         switch (obj.ObjectKind)
         {
-            case ObjectKind.Pc: return _cfg.ShowPlayers ? MarkerBaseColor(obj) : 0u;
-            case ObjectKind.BattleNpc:
-                if (!_cfg.ShowEnemies) return 0u;
-                if (obj is not IBattleNpc bnpc || bnpc.BattleNpcKind!=BattleNpcSubKind.Combatant) return 0u;
-                if (_cfg.EnemiesOnlyIfEngaged && !(bnpc.StatusFlags.HasFlag(StatusFlags.InCombat) && player.StatusFlags.HasFlag(StatusFlags.InCombat)))
-                    return 0u;
-                return MarkerBaseColor(obj);
+            case ObjectKind.Pc: return MarkerBaseColor(obj);
+            case ObjectKind.BattleNpc: return MarkerBaseColor(obj);
             case ObjectKind.EventNpc:
                 if (TryAetheryteColor(obj,out uint col,out kind)) return col;
-                if (!_cfg.ShowNpcs) return 0u;
-                if (_cfg.NpcsOnlyIfTargetable && !obj.IsTargetable) return 0u;
+                if (!_cfg.ShowNpcs || (_cfg.NpcsOnlyIfTargetable && !obj.IsTargetable)) return 0u;
                 return MarkerBaseColor(obj);
             case ObjectKind.EventObj:
                 if (TryAetheryteColor(obj,out col,out kind)) return col;
                 return 0u;
-            case ObjectKind.GatheringPoint:
-                if (!_cfg.ShowGatheringNodes) return 0u;
-                if (_cfg.GatheringOnlyIfTargetable && !obj.IsTargetable) return 0u;
-                return MarkerBaseColor(obj);
-            case ObjectKind.Treasure:
-                return _cfg.ShowTreasure ? MarkerBaseColor(obj) : 0u;
+            case ObjectKind.GatheringPoint: return MarkerBaseColor(obj);
+            case ObjectKind.Treasure: return MarkerBaseColor(obj);
             case ObjectKind.Aetheryte:
                 TryAetheryteColor(obj,out uint aCol,out kind);
                 return aCol;

@@ -119,8 +119,12 @@ public sealed partial class CompassHud
         }
         float maxTickH = MathF.Max(2f, (by + bh - 1f) - (labelTop + _tickLabelH));
 
-        for (int d = 0; d < 360; d += 5)
+        int firstTick = (int)MathF.Floor((heading - ext - 2f) / 5f) * 5;
+        int tickCount = ext >= 180f ? 72 : Math.Min(72, (int)MathF.Ceiling((ext * 2f + 4f) / 5f) + 2);
+        for (int i = 0; i < tickCount; i++)
         {
+            int d = (firstTick + i * 5) % 360;
+            if (d < 0) d += 360;
             float delta = Delta(heading, d);
             if (MathF.Abs(delta) > ext + 2f) continue;
             float sx = cx + Project(delta, halfVis, halfW, lens);

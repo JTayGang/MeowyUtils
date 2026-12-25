@@ -471,9 +471,23 @@ public sealed class StatusMirrorEngine : IDisposable
         _moodles = new MoodlesMirrorIpc(pi, log);
         _loci = new LociMirrorIpc(pi, log);
         _state = MirrorState.Load(pi, log);
-        _moodles.LocalStatusesChanged += addr => { if (_ot.LocalPlayer?.Address == addr) { _pendingReconcile = true; _mirrorsNeedRefresh = true; } };
-        _loci.LocalStatusesChanged += addr => { if (_ot.LocalPlayer?.Address == addr) { _pendingReconcile = true; _mirrorsNeedRefresh = true; } };
+        _moodles.LocalStatusesChanged += OnMoodlesStatusesChanged;
+        _loci.LocalStatusesChanged += OnLociStatusesChanged;
         fw.Update += OnUpdate;
+    }
+
+    private void OnMoodlesStatusesChanged(nint addr)
+    {
+        if (_ot.LocalPlayer?.Address != addr) return;
+        _pendingReconcile = true;
+        _mirrorsNeedRefresh = true;
+    }
+
+    private void OnLociStatusesChanged(nint addr)
+    {
+        if (_ot.LocalPlayer?.Address != addr) return;
+        _pendingReconcile = true;
+        _mirrorsNeedRefresh = true;
     }
 
     private bool IsRecentlyRemoved(System.Guid g)
@@ -914,6 +928,8 @@ public sealed class StatusMirrorEngine : IDisposable
     public void Dispose()
     {
         _fw.Update -= OnUpdate;
+        _moodles.LocalStatusesChanged -= OnMoodlesStatusesChanged;
+        _loci.LocalStatusesChanged -= OnLociStatusesChanged;
         if (_dirty) _state.Save(_pi, _log);
         _moodles.Dispose();
         _loci.Dispose();

@@ -26,8 +26,8 @@ internal static class Gfx
     public static float Delta(float from, float to)
     {
         float d = to - from;
-        while (d > 180f) d -= 360f;
-        while (d < -180f) d += 360f;
+        if (d > 180f) d -= 360f;
+        else if (d < -180f) d += 360f;
         return d;
     }
 

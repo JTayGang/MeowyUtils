@@ -9,7 +9,11 @@ internal sealed class GrabTentacleDriver
 
     readonly VerletStrand3 _strand = new(CenterlineNodes);
     readonly Vector3[] _guide = new Vector3[CenterlineNodes];
-    readonly Vector3[] _holdFromGuide = new Vector3[CenterlineNodes];
+    // Where the strand physically was when it last changed what it is doing; the new guide is eased in from there, so a
+    // state change never moves the pinned tip or rewrites every link's rest length in a single frame.
+    readonly Vector3[] _fromPose = new Vector3[CenterlineNodes];
+    float _blendAge, _blendSeconds;
+    GrabState _guideState;
     Vector3 _anchor;
     Vector3 _rootWorld;
     float _yaw;
@@ -17,7 +21,6 @@ internal sealed class GrabTentacleDriver
     float _stateAge;
     GrabState _state;
     bool _enabled;
-    bool _blendIntoHold;
     int _wrapStartIndex;
     bool _hasWrapTarget;
     readonly TentacleSkinWrap _skinWrap = new();
@@ -31,6 +34,7 @@ internal sealed class GrabTentacleDriver
     TentacleBodyShape? _body;
     int _bodyLimb = -1;
     const float EmergeSeconds = 0.35f, RetireSeconds = 0.55f;
+    const float ReachBlendSeconds = 0.30f, HoldBlendSeconds = 0.32f, ReleaseBlendSeconds = 0.55f;
 
     /// World position of the tentacle's ground root (the pre-lift tug direction and the strand's start).
     public Vector3 RootWorld => _rootWorld;
@@ -88,7 +92,8 @@ internal sealed class GrabTentacleDriver
         _phase = phase;
         _stateAge = 0f;
         _state = GrabState.Idle;
-        _blendIntoHold = false;
+        _blendSeconds = 0f;
+        _guideState = GrabState.Idle;
         _hasWrapTarget = false;
         _skinWrap.Reset();
         _bodyLimb = -1;
@@ -108,7 +113,6 @@ internal sealed class GrabTentacleDriver
             return;
         _state = GrabState.Releasing;
         _stateAge = 0f;
-        _blendIntoHold = false;
     }
 
     /// Lets go and sinks away; the driver stops itself once it has faded out.
@@ -168,9 +172,7 @@ internal sealed class GrabTentacleDriver
                 }
                 else if (Vector3.Distance(_strand.Pos[CenterlineNodes - 1], limbDistal) < 0.24f || _stateAge >= 0.85f)
                 {
-                    Array.Copy(_guide, _holdFromGuide, CenterlineNodes);
                     _skinWrap.Reset(); // a new grip picks its start angle and winding from the strand's approach
-                    _blendIntoHold = true;
                     _state = GrabState.Holding;
                     _stateAge = 0f;
                 }
@@ -183,7 +185,9 @@ internal sealed class GrabTentacleDriver
                 }
                 break;
             case GrabState.Releasing:
-                if (Vector3.Distance(_strand.Pos[CenterlineNodes - 1], _guide[CenterlineNodes - 1]) < 0.30f)
+                // Only once the guide has finished easing back: on the first frames it still lies where the grip was, so the
+                // tip is trivially "home" and the strand would jump to its idle shape without ever retracting.
+                if (_stateAge >= ReleaseBlendSeconds && Vector3.Distance(_strand.Pos[CenterlineNodes - 1], _guide[CenterlineNodes - 1]) < 0.30f)
                 {
                     _state = GrabState.Idle;
                     _stateAge = 0f;
@@ -205,15 +209,6 @@ internal sealed class GrabTentacleDriver
                 break;
             case GrabState.Holding:
                 BuildWrapGuide(limbProximal, limbDistal, tentacleBaseRadius);
-                if (_blendIntoHold)
-                {
-                    float blend = Saturate(_stateAge / 0.32f);
-                    blend = blend * blend * (3f - 2f * blend);
-                    for (int i = 0; i < CenterlineNodes; i++)
-                        _guide[i] = Vector3.Lerp(_holdFromGuide[i], _guide[i], blend);
-                    if (blend >= 0.999f)
-                        _blendIntoHold = false;
-                }
                 _strand.ShapeStiffness = 154f;
                 _strand.Drag = 10f;
                 // The old 0.68 bend resistance fought the tight curvature needed to encircle
@@ -222,21 +217,22 @@ internal sealed class GrabTentacleDriver
                 _strand.PinEnd = true;
                 break;
             case GrabState.Releasing:
-                _blendIntoHold = false;
                 BuildIdleGuide(now);
                 _strand.ShapeStiffness = 92f;
-                _strand.Drag = 7f;
+                _strand.Drag = 14f; // damping ratio ~0.7: it draws back once instead of bouncing
                 _strand.BendStiffness = 0.34f;
                 _strand.PinEnd = false;
                 break;
             default:
                 BuildIdleGuide(now);
                 _strand.ShapeStiffness = 56f;
-                _strand.Drag = 5.5f;
+                _strand.Drag = 9.5f;
                 _strand.BendStiffness = 0.28f;
                 _strand.PinEnd = false;
                 break;
         }
+
+        EaseInNewGuide(safeDt);
 
         if (_body is { Count: > 0 } body)
         {
@@ -257,6 +253,37 @@ internal sealed class GrabTentacleDriver
             _strand.Target[i] = _guide[i];
         _strand.SetEnds(_rootWorld, _guide[CenterlineNodes - 1]);
         _strand.Step(dt);
+    }
+
+    /// Settling from releasing into idle keeps the same guide, so only real changes of intent start a blend.
+    void EaseInNewGuide(float dt)
+    {
+        if (_state != _guideState)
+        {
+            float seconds = _state switch
+            {
+                GrabState.Reaching => ReachBlendSeconds,
+                GrabState.Holding => HoldBlendSeconds,
+                GrabState.Releasing => ReleaseBlendSeconds,
+                _ => 0f,
+            };
+            if (seconds > 0f)
+            {
+                _strand.Pos.CopyTo(_fromPose, 0);
+                _collider.Reset(); // that pose already includes the old detour, so the route starts over from it
+                _blendAge = 0f;
+                _blendSeconds = seconds;
+            }
+            _guideState = _state;
+        }
+
+        if (_blendSeconds <= 0f) return;
+        _blendAge += dt;
+        float t = Saturate(_blendAge / _blendSeconds);
+        if (t >= 1f) { _blendSeconds = 0f; return; }
+        float blend = t * t * (3f - 2f * t);
+        for (int i = 0; i < CenterlineNodes; i++)
+            _guide[i] = Vector3.Lerp(_fromPose[i], _guide[i], blend);
     }
 
     void BuildIdleGuide(float now)

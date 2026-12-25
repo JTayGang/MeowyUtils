@@ -14,7 +14,52 @@ public enum HoldStyle
 /// The overall shape a lift takes. Rolled afresh for every lift so no two look alike.
 public enum LiftArchetype { Upright, OnBack, OnTummy, Inverted, OnSide }
 
-/// How the arms are held once both wrists are gripped. Auto picks one per lift; with fewer than two wrists held the arms are always spread.
+/// The shape a ground pin takes: how far the body has been got down, and which part of it is still holding out.
+public enum GroundShape
+{
+    Auto,
+    /// Spread flat on the back or tummy (the original layout).
+    Flat,
+    /// Trunk and arms down, legs still up: feet off the floor on the back, shins raised on the tummy.
+    LegsRaised,
+    /// Hips down, upper body pushed up off the floor on the arms: propped from behind, or pressed up from face down.
+    TorsoRaised,
+    /// Shoulders and feet down, hips arched off the floor.
+    HipsRaised,
+    /// Brought down onto the knees, trunk upright.
+    Kneeling,
+    /// Forced forward onto hands and knees.
+    HandsAndKnees,
+}
+
+/// The ways of being down on hands and knees.
+public enum CrawlStyle { Tabletop, Stride, SatBack, RearedUp, OneArmHauled }
+
+/// How the legs are held in a lift once both ankles are gripped.
+public enum LegStyle
+{
+    Auto,
+    /// Each ankle out to its own side (the original layout).
+    Apart,
+    /// Ankles side by side.
+    Together,
+    /// Knees drawn up and shins folded back, a curled-up hang.
+    Tucked,
+}
+
+/// How a suspended body is moved about once it is up. The motion carries every anchor together, so the holds never fight.
+public enum HoldMotion
+{
+    Auto,
+    Still,
+    /// A slow pendulum swing.
+    Sway,
+    /// Turned slowly one way and back.
+    Twirl,
+    /// Dipped and raised.
+    Bounce,
+}
+
 public enum ArmPose
 {
     Auto,
@@ -22,11 +67,51 @@ public enum ArmPose
     Spread,
     /// Both wrists gathered together above the head.
     Overhead,
-    /// Both wrists together at the small of the back, the body leaning forward from them.
+    /// Both wrists together at the small of the back, in any orientation.
     BehindBack,
 }
 
 /// One rolled lift: how the whole body is oriented while held (rotation about the pelvis) and how the limbs are spread. Identity reproduces the original fixed layout.
+/// Keeps a held body facing the way it was caught. The character underneath may still be turned (a right-mouse drag, an
+/// auto-face, a forced turn); the drawn, simulated body is computed against the latched rotation instead, so it stays put.
+/// Once movement is free again it eases round to wherever the character now faces.
+public struct FacingLatch
+{
+    Quaternion _held;
+    Vector3 _position;
+    bool _latched;
+    const float ReturnSpeed = 4f; // radians per second
+    const float TeleportDistance = 3f;
+
+    public readonly bool Latched => _latched;
+
+    /// locked: movement is currently stopped by the hold. active: the controller still has any part of the body.
+    public Quaternion Update(float dt, Quaternion actual, Vector3 position, bool locked, bool active)
+    {
+        if (_latched && (!active || Vector3.DistanceSquared(position, _position) > TeleportDistance * TeleportDistance))
+            _latched = false;
+        _position = position;
+        if (!_latched)
+        {
+            if (!(locked && active)) return actual;
+            _latched = true;
+            _held = actual;
+            return _held;
+        }
+
+        if (!locked)
+        {
+            float angle = TentaclePoseMath.AngleBetween(_held, actual), most = ReturnSpeed * Math.Max(0f, dt);
+            if (angle <= most || angle < 1e-3f) { _latched = false; return actual; }
+            _held = Quaternion.Normalize(Quaternion.Slerp(_held, actual, most / angle));
+        }
+
+        return _held;
+    }
+
+    public void Reset() => _latched = false;
+}
+
 public readonly struct LiftPose
 {
     public LiftArchetype Kind { get; init; }
@@ -47,6 +132,17 @@ public readonly struct LiftPose
     public float HeightScale { get; init; }
     /// How the arms are held when both wrists are gripped (never Auto here: it is resolved when the pose is rolled).
     public ArmPose Arms { get; init; }
+    public LegStyle Legs { get; init; }
+    public HoldMotion Motion { get; init; }
+    /// The shape of a ground pin (Auto on a lift).
+    public GroundShape Ground { get; init; }
+    /// Ground pins, both 0..1: how far into the shape (how high, or how far sunk), and a second variation on it (lean, knee bend or arm reach).
+    public float GroundDepth { get; init; }
+    public float GroundLean { get; init; }
+    /// Ground pins: 0..1 picks among a shape's distinct ways (see CrawlStyle; knees drawn up when sat back), and -1..1
+    /// how lopsided it is and toward which side.
+    public float GroundStyle { get; init; }
+    public float GroundSkew { get; init; }
     /// Gap between the two gathered wrists, as a multiple of body scale: overhead, or at the small of the back.
     public float WristGap { get; init; }
     /// Overhead: how far in front of the shoulders the joined hands are held, as a multiple of body scale.
@@ -58,13 +154,15 @@ public readonly struct LiftPose
     public static LiftPose Identity => new()
     {
         Kind = LiftArchetype.Upright, ArmSpread = 1f, LegSpread = 1f, HeightScale = 1f,
-        Arms = ArmPose.Spread, WristGap = 0.09f, HandsForward = 0.04f, BackHeight = 0.4f, BackDepth = 0.2f,
+        Arms = ArmPose.Spread, Legs = LegStyle.Apart, Motion = HoldMotion.Still, WristGap = 0.09f, HandsForward = 0.04f, BackHeight = 0.4f, BackDepth = 0.2f,
     };
 
     public override string ToString()
     {
         const float deg = 180f / PI;
-        return $"{Kind} (pitch {Pitch * deg:F0}°, roll {Roll * deg:F0}°, yaw {Yaw * deg:F0}°, arms {Arms} ×{ArmSpread:F2}, legs ×{LegSpread:F2})";
+        if (Ground != GroundShape.Auto)
+            return $"{Ground} on the ground ({Kind}, depth {GroundDepth:F2}, lean {GroundLean:F2}, yaw {Yaw * deg:F0}°, arms {Arms} ×{ArmSpread:F2}, legs ×{LegSpread:F2})";
+        return $"{Kind} (pitch {Pitch * deg:F0}°, roll {Roll * deg:F0}°, yaw {Yaw * deg:F0}°, arms {Arms} ×{ArmSpread:F2}, legs {Legs} ×{LegSpread:F2}, {Motion})";
     }
 }
 
@@ -80,8 +178,12 @@ public struct BodyMetrics
 {
     public float Scale;
     public float ArmLength, LegLength;
+    /// Hip to knee, and knee to ankle.
+    public float ThighLength, ShinLength;
     /// Pelvis to shoulder height along the spine.
     public float PelvisToShoulder;
+    /// Pelvis to the middle of the back along the spine: where a body with its arms tied is supported.
+    public float PelvisToMidBack;
     /// Pelvis to the top of the head.
     public float PelvisToHeadTop;
     public float ShoulderHalf, HipHalf;
@@ -101,8 +203,11 @@ public struct BodyMetrics
                 + Dist(j, BodyJoint.HipR, BodyJoint.KneeR) + Dist(j, BodyJoint.KneeR, BodyJoint.AnkleR)),
             ShoulderHalf = shoulderWidth * 0.5f,
             HipHalf = Dist(j, BodyJoint.HipL, BodyJoint.HipR) * 0.5f,
+            ThighLength = 0.5f * (Dist(j, BodyJoint.HipL, BodyJoint.KneeL) + Dist(j, BodyJoint.HipR, BodyJoint.KneeR)),
+            ShinLength = 0.5f * (Dist(j, BodyJoint.KneeL, BodyJoint.AnkleL) + Dist(j, BodyJoint.KneeR, BodyJoint.AnkleR)),
         };
         float spine = Dist(j, BodyJoint.Pelvis, BodyJoint.Spine1) + Dist(j, BodyJoint.Spine1, BodyJoint.Spine2) + Dist(j, BodyJoint.Spine2, BodyJoint.Chest);
+        m.PelvisToMidBack = Dist(j, BodyJoint.Pelvis, BodyJoint.Spine1) + Dist(j, BodyJoint.Spine1, BodyJoint.Spine2);
         m.PelvisToShoulder = spine + 0.08f * m.Scale;
         m.PelvisToHeadTop = spine + Dist(j, BodyJoint.Chest, BodyJoint.Neck) + Dist(j, BodyJoint.Neck, BodyJoint.Head) + 0.17f * m.Scale;
         m.AnkleToSole = 0.09f * m.Scale;
@@ -132,11 +237,24 @@ public sealed class HoldConfig
     public float Splay = 1f;
     /// 0 = always the same pose; 1 = anything from upright to inverted, on the back, tummy or side, with varied spread.
     public float PoseVariety = 0.85f;
-    /// Forces the overall shape of a lift of three or more limbs instead of rolling it (null = roll). Wrists bound behind the back always hang the body head down, whatever is chosen here.
+    /// Forces the overall shape of a lift of three or more limbs instead of rolling it (null = roll).
     public LiftArchetype? ForceKind;
     /// How the arms are held when both wrists are gripped; Auto rolls it for each lift from the two chances below.
-    /// BehindBack also needs both ankles gripped: the wrists are tied to the back and carry nothing (a body hung from them would need its shoulders hyper-extended), so the legs hang it head down. With only one ankle held the free leg would stick out stiffly at its hip stop, so that case keeps the arms spread.
+    /// BehindBack also needs both ankles gripped: the wrists are tied to the back and carry nothing (a body hung from them would need its shoulders hyper-extended). Head down, the legs carry it; in every other orientation the coils round the bound forearms also bear on the back and carry it there. With only one ankle held the free leg would stick out stiffly at its hip stop, so that case keeps the arms spread.
     public ArmPose Arms = ArmPose.Auto;
+    /// The shape of a ground pin; Auto rolls it (flat is the only outcome at zero variety). Everything but Flat needs all four limbs, except LegsRaised, which needs both ankles. A shape the held limbs or a forced arm style cannot make falls back to Flat.
+    public GroundShape GroundShape = GroundShape.Auto;
+    /// How far ground pins sit above the bare floor, in metres at scale 1.
+    public float GroundRaise = 0.045f;
+    /// Size of the hip and chest heaves on the ground, as a multiple; the Struggle setting switches and scales it too.
+    public float GroundStruggle = 1f;
+    /// Auto picks per lift (needs both ankles for anything but Apart).
+    public LegStyle LegStyle = LegStyle.Auto;
+    /// Auto picks per lift; MotionStrength scales how far it travels.
+    public HoldMotion Motion = HoldMotion.Still;
+    public float MotionStrength = 1f;
+    /// While suspended, move on to a new random pose after this many seconds (0 = keep the one caught in).
+    public float AutoRerollSeconds;
     /// In Auto, the chance that a pair of gripped wrists is gathered overhead, or held together behind the back (the rest stay spread).
     public float OverheadChance = 0.3f, BehindBackChance = 0.2f;
     /// 0 = a different pose every time; any other value repeats the same sequence of poses (for testing).
@@ -158,6 +276,15 @@ public struct LimbHoldInput
 public sealed class TentacleHoldController
 {
     public const int Limbs = 4; // 0 forearm L, 1 forearm R, 2 shin L, 3 shin R
+    /// Index in Holds of the extra grip on the middle of the back, used while a bound body is not hanging by its legs.
+    public const int BackSupport = Limbs;
+    /// Index in Holds of the soft support under the pelvis, used by ground shapes that keep the hips up.
+    public const int HipSupport = Limbs + 1;
+    /// Index in Holds of the left knee's guide (the right follows), used by the two shapes that rest on the knees.
+    public const int KneeSupport = Limbs + 2;
+    const int Supports = 4; // back, hips, left knee, right knee
+    static readonly BodyJoint[] SupportJoint = { BodyJoint.Spine2, BodyJoint.Pelvis, BodyJoint.KneeL, BodyJoint.KneeR };
+    public const int HoldCount = Limbs + Supports;
 
     public HoldConfig Config { get; set; } = new();
 
@@ -165,7 +292,15 @@ public sealed class TentacleHoldController
     readonly float[] _gripTime = new float[Limbs];
     readonly Vector3[] _capture = new Vector3[Limbs];     // player-local, at the moment the grip began
     readonly Vector3[] _anchorLocal = new Vector3[Limbs]; // speed-limited, player-local
-    readonly SuspensionHold[] _holds = new SuspensionHold[Limbs];
+    readonly SuspensionHold[] _holds = new SuspensionHold[HoldCount];
+    // Supports (see SupportJoint), player-local.
+    readonly Vector3[] _supportTarget = new Vector3[Supports], _supportAnchor = new Vector3[Supports];
+    readonly bool[] _hasSupportTarget = new bool[Supports];
+    readonly float[] _supportStrength = new float[Supports];
+    int _supportLimbs = 0b0011;   // bit per limb whose grip the supports wait for
+    float _struggleTime;
+    bool _supportHigh;       // the back support holds the chest itself, for shapes whose shoulders are off the floor
+    readonly bool[] _wasTied = new bool[Limbs];
     float _lift;
     float _blend;
     float _releaseTime;
@@ -176,6 +311,23 @@ public sealed class TentacleHoldController
     readonly Vector3[] _homePrev = new Vector3[Limbs];
     readonly float[] _influence = new float[Segments];
     LiftPose _pose = LiftPose.Identity;
+    // A different ground pose waiting for the body to be hauled back up. Sliding the anchors of a body that is already down
+    // straight across to another shape wrings it, sometimes for good; going down from upright is the path that works.
+    LiftPose? _next;
+    HoldStyle _rolledStyle;   // the style _pose was chosen for
+    const float RepositionAbove = 0.5f; // below this the body is still near upright and takes a new shape directly
+    // The orientation the laid-out body currently has. It follows the rolled pose at a limited rate, so a re-roll (or a grip
+    // coming and going) turns the whole set of anchors rigidly instead of sending each one off on its own straight line,
+    // which would wring the body between them until it snapped through.
+    Quaternion _turnNow = Quaternion.Identity;
+    bool _turnHas;
+    float _dt;
+    const float TurnSpeed = 1.5f; // radians per second
+    // Overhead and behind the back are a long way apart; in the air, arms change between them by way of out-to-the-sides.
+    ArmPose _armsShown = ArmPose.Spread;
+    float _armsVia;
+    const float ViaSpreadSeconds = 1.2f;
+    float _motionTime, _sinceRoll;
     bool _poseRolled, _poseRich;
     int _armKey;   // which limb pairs were gripped when the pose was rolled: bit 0 both wrists, bit 1 both ankles
     int _rerollSeen;
@@ -194,6 +346,10 @@ public sealed class TentacleHoldController
     public ArmPose ArmsInEffect { get; private set; } = ArmPose.Spread;
     public float Lift => _lift;
     public float LimpScale { get; private set; }
+    /// How hard the body is struggling, 0..1 (the solver's setting); drives the heaving of a ground pin.
+    public float Struggle { get; set; } = 0.3f;
+    /// How far the caller should raise the solver's floor, in metres: ground pins sit a little above the bare ground.
+    public float FloorLift { get; private set; }
     public float BlendWeight => _blend;
     public bool MovementLocked { get; private set; }
     public int GrippedCount { get; private set; }
@@ -207,13 +363,17 @@ public sealed class TentacleHoldController
 
     public void Reset()
     {
+        FloorLift = 0f; _struggleTime = 0f;
         Array.Clear(_held, 0, Limbs);
         Array.Clear(_gripTime, 0, Limbs);
-        Array.Clear(_holds, 0, Limbs);
+        Array.Clear(_holds);
+        Array.Clear(_supportStrength); Array.Clear(_wasTied);
+        _turnHas = false; _armsShown = ArmPose.Spread; _armsVia = 0f;
+        _motionTime = _sinceRoll = 0f;
         _lift = 0f; _blend = 0f; _releaseTime = 0f; _wasLifted = false;
         Array.Clear(_influence, 0, Segments);
         Array.Clear(_letting, 0, Limbs); Array.Clear(_letGoTime, 0, Limbs); Array.Clear(_gripAtLetGo, 0, Limbs);
-        _pose = LiftPose.Identity; _poseRolled = false; _rerollSeen = 0; ArmsInEffect = ArmPose.Spread;
+        _pose = LiftPose.Identity; _next = null; _poseRolled = false; _rerollSeen = 0; ArmsInEffect = ArmPose.Spread;
         LimpScale = 0f; MovementLocked = false; GrippedCount = 0; Phase = HoldPhase.Idle;
     }
 
@@ -222,6 +382,8 @@ public sealed class TentacleHoldController
         ReadOnlySpan<Vector3> animatedEndWorld = default)
     {
         dt = Math.Clamp(dt, 0f, 0.1f);
+        _dt = dt;
+        _struggleTime += dt;
         _time += dt;
         HoldConfig cfg = Config;
         Quaternion toWorld = player.Rotation, toLocal = Quaternion.Inverse(player.Rotation);
@@ -298,7 +460,7 @@ public sealed class TentacleHoldController
         GrippedCount = holding;
 
         bool eligible = cfg.EnableSuspension && gripped >= Math.Max(1, cfg.MinLimbsToSuspend);
-        float liftTarget = eligible ? 1f : 0f;
+        float liftTarget = eligible && _next == null ? 1f : 0f;
         float liftRate = liftTarget > _lift ? 1f / Max(0.2f, cfg.LiftSeconds) : 1f / Max(0.2f, cfg.LiftSeconds * 0.7f);
         float previousLift = _lift;
         _lift = MoveToward(_lift, liftTarget, liftRate * dt);
@@ -309,13 +471,36 @@ public sealed class TentacleHoldController
             if (_held[i]) { if (IsForearm(i)) wristsHeld++; else anklesHeld++; }
         bool rich = wristsHeld + anklesHeld >= 3;
         int armKey = (wristsHeld == 2 ? 1 : 0) | (anklesHeld == 2 ? 2 : 0);
-        if (eligible && (!_poseRolled || rich != _poseRich || armKey != _armKey || cfg.RerollRequest != _rerollSeen))
+        _sinceRoll = _lift >= 0.98f ? _sinceRoll + dt : 0f;
+        bool due = cfg.AutoRerollSeconds > 0f && _sinceRoll >= Max(2f, cfg.AutoRerollSeconds);
+        // A grip lost under a ground pin is not a reason to choose again: the body keeps its shape if what is left can
+        // still make it, and otherwise sags flat the way it was facing.
+        if (cfg.Style == HoldStyle.PinToGround && _poseRolled && (armKey & ~_armKey) == 0 && armKey != _armKey && cfg.RerollRequest == _rerollSeen)
         {
-            _pose = RollPose(cfg, rich, (armKey & 1) != 0, (armKey & 2) != 0);
+            _armKey = armKey;
+            _poseRich = rich;
+            _next = null;
+            if (!CanMake(_pose.Ground, _pose.Arms, (armKey & 1) != 0, (armKey & 2) != 0))
+                _pose = _pose with { Ground = GroundShape.Flat, Kind = _pose.Kind == LiftArchetype.Upright ? LiftArchetype.OnTummy : _pose.Kind };
+        }
+        bool restyled = _poseRolled && cfg.Style != _rolledStyle;
+        if (eligible && (!_poseRolled || restyled || rich != _poseRich || armKey != _armKey || cfg.RerollRequest != _rerollSeen || due))
+        {
+            _sinceRoll = 0f;
+            LiftPose rolled = RollPose(cfg, rich, (armKey & 1) != 0, (armKey & 2) != 0);
+            if (_poseRolled && !restyled && cfg.Style == HoldStyle.PinToGround && _lift > RepositionAbove && (rolled.Ground != _pose.Ground || rolled.Kind != _pose.Kind))
+                _next = rolled;
+            else { _pose = rolled; _next = null; }
             _poseRolled = true;
+            _rolledStyle = cfg.Style;
             _poseRich = rich;
             _armKey = armKey;
             _rerollSeen = cfg.RerollRequest;
+        }
+        if (_next is { } next && (_lift <= 0.02f || cfg.Style != HoldStyle.PinToGround))
+        {
+            _pose = next;
+            _next = null;
         }
 
         if (holding + letting > 0)
@@ -325,6 +510,7 @@ public sealed class TentacleHoldController
             if (_lift > 0.15f) _wasLifted = true;
             Span<Vector3> templates = stackalloc Vector3[Limbs];
             bool inBodyFrame = ComputeTemplates(body, cfg, ease, templates);
+            ApplyMotion(dt, body, cfg, ease, templates);
             float scale = body.Scale;
             for (int i = 0; i < Limbs; i++)
             {
@@ -352,24 +538,31 @@ public sealed class TentacleHoldController
                 // Rotated poses already blend from the grip position inside the turning body's own frame, so a limb sweeps
                 // around the body instead of cutting through it; the others blend in a straight line.
                 Vector3 wanted = inBodyFrame ? templates[i] + tug : Vector3.Lerp(_capture[i] + tug, templates[i], ease);
+                bool tied = ArmsInEffect == ArmPose.BehindBack && IsForearm(i);
+                // A wrist coming untied starts from where it actually is, not from the unused point its anchor had wandered to.
+                if (_wasTied[i] && !tied && i < limbEndWorld.Length) _anchorLocal[i] = ToLocal(limbEndWorld[i]);
+                _wasTied[i] = tied;
                 // Speed-limited follow: adding or losing a tentacle can never teleport a limb.
                 Vector3 step = wanted - _anchorLocal[i];
                 float maxStep = cfg.MaxAnchorSpeed * scale * dt;
                 float len = step.Length();
                 _anchorLocal[i] = len > maxStep && len > 1e-6f ? _anchorLocal[i] + step * (maxStep / len) : wanted;
-                bool tied = ArmsInEffect == ArmPose.BehindBack && IsForearm(i);
                 _holds[i] = new SuspensionHold
                 {
                     Active = true, Joint = JointOf(i), Anchor = ToWorld(_anchorLocal[i]), Grip = grip[i],
                     TiedToBack = tied, TieOffset = tied ? TieOffset(i, body, _pose) : default,
                 };
             }
+            UpdateSupports(dt, player, grip, ease);
             LimpScale = Lerp(0.18f * maxGrip, 1f, ease);
             UpdateInfluence(dt, grip, ease);
         }
         else
         {
-            Array.Clear(_holds, 0, Limbs);
+            Array.Clear(_holds);
+            Array.Clear(_supportStrength); Array.Clear(_wasTied);
+            _turnHas = false; _armsShown = ArmPose.Spread; _armsVia = 0f;
+            _next = null;
             if (_blend > 0f)
             {
                 _releaseTime += dt;
@@ -382,11 +575,11 @@ public sealed class TentacleHoldController
                 if (!_wasLifted) FadeInfluence(dt);
                 if (_blend <= 0f)
                 {
-                    _wasLifted = false; LimpScale = 0f; _poseRolled = false;
+                    _wasLifted = false; LimpScale = 0f; _poseRolled = false; _next = null;
                     Array.Clear(_influence, 0, Segments);
                 }
             }
-            else { _lift = 0f; _poseRolled = false; }
+            else { _lift = 0f; _poseRolled = false; _next = null; }
         }
 
         // Movement stops when enough limbs are gripped or the player is off the ground.
@@ -396,6 +589,81 @@ public sealed class TentacleHoldController
             : _lift >= 0.98f ? HoldPhase.Suspended
             : _lift > 0.02f ? (_lift > previousLift ? HoldPhase.Rising : HoldPhase.Lowering)
             : (gripped < holding || maxGrip < 1f) ? HoldPhase.Gripping : HoldPhase.Tugging;
+    }
+
+    /// Moves every anchor of a lifted body together: one rigid motion, so no hold ever pulls against another.
+    void ApplyMotion(float dt, BodyMetrics m, HoldConfig cfg, float ease, Span<Vector3> templates)
+    {
+        HoldMotion motion = cfg.Motion != HoldMotion.Auto ? cfg.Motion : _pose.Motion;
+        float strength = Saturate(cfg.MotionStrength * 0.5f) * 2f; // 0..2
+        if (cfg.Style != HoldStyle.Suspend || motion is HoldMotion.Still or HoldMotion.Auto || strength <= 0f || _lift < 0.5f)
+        {
+            _motionTime = 0f;
+            return;
+        }
+
+        _motionTime += dt;
+        // Grows from nothing over the first seconds in the air, and vanishes with the lift.
+        float t = _motionTime, k = strength * ease * TentaclePoseMath.SmoothStep(0f, 3f, t), s = m.Scale;
+        Vector3 offset = Vector3.Zero;
+        Quaternion twist = Quaternion.Identity;
+        switch (motion)
+        {
+            case HoldMotion.Sway:
+                offset = new Vector3(0.20f * Sin(t * 1.35f), 0.02f * (1f - Cos(t * 2.7f)), 0.11f * Sin(t * 0.85f + 1f)) * (k * s);
+                break;
+            case HoldMotion.Twirl:
+                twist = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.65f * k * Sin(t * 0.55f));
+                break;
+            case HoldMotion.Bounce:
+                offset = new Vector3(0f, 0.11f * Sin(t * 2.6f), 0f) * (k * s);
+                break;
+        }
+
+        for (int i = 0; i < Limbs; i++) templates[i] = Vector3.Transform(templates[i], twist) + offset;
+        for (int i = 0; i < Supports; i++) _supportTarget[i] = Vector3.Transform(_supportTarget[i], twist) + offset;
+    }
+
+    /// Soft holds on the trunk and knees. Bound arms carry nothing, so unless the legs are doing it (head down) the body needs holding
+    /// at the back, whether to carry it in the air or to keep it down on the ground. Ground shapes that are not flat also use
+    /// these, standing for the effort that keeps the hips or chest off the floor, and to say which way the knees go down. The grip grows with the lift; the solver
+    /// starts each pin where the body is and brings it to the anchor at a limited speed.
+    void UpdateSupports(float dt, PlayerFrame player, ReadOnlySpan<float> grip, float ease)
+    {
+        float weakest = 1f;
+        bool letting = false;
+        for (int limb = 0; limb < Limbs; limb++)
+        {
+            if ((_supportLimbs & (1 << limb)) == 0) continue;
+            weakest = Min(weakest, grip[limb]);
+            letting |= _letting[limb];
+        }
+        for (int i = 0; i < Supports; i++)
+        {
+            bool wanted = _hasSupportTarget[i] && !letting;
+            // A knee is only guided: left rigid it would fight the ankle grip for the shin.
+            // The hips come first: drawn down together with everything else, the trunk can get there ahead of them and trap
+            // them on the floor (under an upright chest, or between planted feet).
+            float early = i == 1 ? Min(1f, ease * 2.5f) : ease;
+            // Being hauled back up to change pose, the supports stay firm all the way to the top.
+            if (_next != null) early = 1f;
+            float strength = wanted ? weakest * early * (i >= 2 ? 0.6f : 1f) : 0f;
+            // Eased both ways: a pose that stops needing the support hands the weight over instead of dropping it in one frame.
+            _supportStrength[i] = MoveToward(_supportStrength[i], strength, dt / 0.6f);
+            if (_supportStrength[i] <= 0.001f)
+            {
+                _holds[Limbs + i] = default;
+                continue;
+            }
+
+            // While fading out it stays where it was: the target now belongs to a different pose.
+            if (wanted) _supportAnchor[i] = _supportTarget[i];
+            _holds[Limbs + i] = new SuspensionHold
+            {
+                Active = true, Joint = i == 0 && _supportHigh ? BodyJoint.Chest : SupportJoint[i], Grip = _supportStrength[i],
+                Anchor = player.Position + Vector3.Transform(_supportAnchor[i], player.Rotation),
+            };
+        }
     }
 
     // ------------------------------------------------------------ how much of the body is simulated
@@ -444,9 +712,16 @@ public sealed class TentacleHoldController
     LiftPose RollPose(HoldConfig cfg, bool rich, bool pair, bool anklePair)
     {
         float v = Saturate(cfg.PoseVariety);
-        ArmPose forced = cfg.Style == HoldStyle.Suspend ? cfg.Arms : ArmPose.Spread;
+        ArmPose forced = cfg.Arms;
         LiftArchetype? forcedKind = cfg.Style == HoldStyle.Suspend && rich ? cfg.ForceKind : null;
-        if (v <= 0.001f && forcedKind == null) return forced == ArmPose.Auto ? LiftPose.Identity : LiftPose.Identity with { Arms = forced };
+        bool pinned = cfg.Style == HoldStyle.PinToGround;
+        if (v <= 0.001f && forcedKind == null && (!pinned || cfg.GroundShape is GroundShape.Auto or GroundShape.Flat))
+            return LiftPose.Identity with
+            {
+                Ground = pinned ? GroundShape.Flat : GroundShape.Auto,
+                Arms = forced == ArmPose.Auto ? ArmPose.Spread : forced,
+                Legs = cfg.LegStyle == LegStyle.Auto || !anklePair ? LegStyle.Apart : cfg.LegStyle,
+            };
         if (_rng == null || _seedUsed != cfg.PoseSeed)
         {
             _seedUsed = cfg.PoseSeed;
@@ -484,10 +759,10 @@ public sealed class TentacleHoldController
             float overhead = pair ? Saturate(cfg.OverheadChance) : 0f, behind = behindOk ? Saturate(cfg.BehindBackChance) : 0f, draw = U(0f, 1f);
             arms = draw < overhead ? ArmPose.Overhead : draw < overhead + behind ? ArmPose.BehindBack : ArmPose.Spread;
         }
-        // Wrists tied behind the back carry nothing, so the legs hang the body: head down by both ankles, the bound arms just hang with it.
         bool bound = arms == ArmPose.BehindBack && behindOk;
-        if (bound)
-            kind = LiftArchetype.Inverted;   // whatever shape was asked for: any other would drop the body onto the floor
+        // Pinned to the ground with the arms tied goes face down: lying on the bound hands would bury them.
+        if (bound && cfg.Style == HoldStyle.PinToGround)
+            kind = LiftArchetype.OnTummy;
 
         float pitch = kind switch
         {
@@ -498,10 +773,10 @@ public sealed class TentacleHoldController
             _ => U(-10f, 10f) * v,
         };
         if (bound && kind == LiftArchetype.Inverted)
-            pitch = Sign() * U(165f, 180f);
+            pitch = Sign() * U(165f, 180f);   // hung by the ankles with no help from the arms: close to straight down
         float roll = kind == LiftArchetype.OnSide ? Sign() * U(60f, 95f) : U(-12f, 12f) * v * (rich ? 1f : 0f);
         float yaw = U(-40f, 40f) * v;
-        return new LiftPose
+        var rolled = new LiftPose
         {
             Kind = kind,
             Pitch = pitch * deg,
@@ -519,6 +794,68 @@ public sealed class TentacleHoldController
             BackHeight = U(0.34f, 0.46f),
             BackDepth = U(0.18f, 0.22f),
         };
+
+        // These are drawn last, so the rest of a seed's pose is the same whatever they come out as.
+        float legDraw = U(0f, 1f), motionDraw = U(0f, 1f);
+        LegStyle legs = cfg.LegStyle != LegStyle.Auto ? cfg.LegStyle
+            : legDraw < 0.22f * v ? LegStyle.Together : legDraw < 0.40f * v ? LegStyle.Tucked : LegStyle.Apart;
+        // Hung by the ankles the body's weight straightens the knees, so a tuck can only be had when something else carries it.
+        if (!anklePair || (legs == LegStyle.Tucked && kind == LiftArchetype.Inverted)) legs = LegStyle.Apart;
+        HoldMotion motion = motionDraw >= 0.6f * v ? HoldMotion.Still
+            : (HoldMotion)((int)HoldMotion.Sway + Math.Min(2, (int)(motionDraw / (0.6f * v) * 3f)));
+        rolled = rolled with { Legs = legs, Motion = motion };
+        if (!pinned) return rolled;
+
+        // The shape is chosen first and the arms fitted to it: drawn the other way round, the arm styles that need the hands
+        // free would rule half the shapes out and most pins would come out flat. A forced arm style still limits the shapes.
+        GroundShape shape = RollGroundShape(cfg.GroundShape, v, cfg.Arms == ArmPose.Auto ? ArmPose.Spread : arms, pair, anklePair, U(0f, 1f));
+        if (cfg.Arms == ArmPose.Auto && !CanMake(shape, arms, pair, anklePair))
+            arms = ArmPose.Spread;
+        // Which way up the shape goes. Bound arms go face down wherever that is possible; upright and face-up shapes keep clear of them by design.
+        LiftArchetype facing = shape switch
+        {
+            GroundShape.Kneeling => LiftArchetype.Upright,
+            GroundShape.HandsAndKnees => LiftArchetype.OnTummy,
+            _ => rolled.Kind,
+        };
+        return rolled with
+        {
+            Arms = arms, WristGap = arms == rolled.Arms ? rolled.WristGap : 0.09f, Kind = facing, Pitch = 0f, Roll = 0f, Motion = HoldMotion.Still, Legs = LegStyle.Apart, Ground = shape,
+            GroundDepth = Lerp(0.5f, U(0f, 1f), Min(1f, v * 1.2f)), GroundLean = Lerp(0.5f, U(0f, 1f), Min(1f, v * 1.2f)),
+            GroundStyle = v > 0.001f ? U(0f, 1f) : 0f, GroundSkew = U(-1f, 1f) * Min(1f, v * 1.2f),
+        };
+    }
+
+    /// Whether the held limbs can make this ground shape with these arms.
+    static bool CanMake(GroundShape shape, ArmPose arms, bool wristPair, bool anklePair) => shape switch
+    {
+        GroundShape.LegsRaised => anklePair,
+        GroundShape.Kneeling => wristPair && anklePair,
+        // The hands are on the floor, out to the sides. (A bridge with the wrists gathered overhead never came to rest.)
+        GroundShape.TorsoRaised or GroundShape.HandsAndKnees or GroundShape.HipsRaised => wristPair && anklePair && arms == ArmPose.Spread,
+        _ => true,
+    };
+
+    /// Picks among the shapes that can be made; flat always can, and takes everything at zero variety.
+    static GroundShape RollGroundShape(GroundShape forced, float variety, ArmPose arms, bool wristPair, bool anklePair, float draw)
+    {
+        if (forced != GroundShape.Auto)
+            return CanMake(forced, arms, wristPair, anklePair) ? forced : GroundShape.Flat;
+
+        ReadOnlySpan<(GroundShape Shape, float Weight)> choices =
+        [
+            (GroundShape.Flat, 0.18f), (GroundShape.Kneeling, 0.22f), (GroundShape.LegsRaised, 0.18f),
+            (GroundShape.TorsoRaised, 0.16f), (GroundShape.HipsRaised, 0.14f), (GroundShape.HandsAndKnees, 0.12f),
+        ];
+        float Weight((GroundShape Shape, float Weight) c)
+            => !CanMake(c.Shape, arms, wristPair, anklePair) ? 0f : c.Shape == GroundShape.Flat ? c.Weight + Square(1f - variety) : c.Weight * variety;
+
+        float total = 0f;
+        foreach (var c in choices) total += Weight(c);
+        float pick = draw * total;
+        foreach (var c in choices)
+            if ((pick -= Weight(c)) < 0f) return c.Shape;
+        return GroundShape.Flat;
     }
 
     /// Target anchor for each held limb from one consistent body layout (pelvis, body rotation, limb angles), so any combination of held limbs is feasible by construction. Three or more held: the body is posed whole and rotated rigidly into Pose by ease (lift progress); fewer: gravity decides the orientation. True when the templates already include the blend from where each limb was grabbed.
@@ -538,30 +875,31 @@ public sealed class TentacleHoldController
 
         float legLen = m.LegLength * 0.985f, armLen = m.ArmLength * 0.985f;
         Quaternion yaw = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.Yaw);
-        ArmPose arms = wrists == 2 && cfg.Style == HoldStyle.Suspend ? pose.Arms : ArmPose.Spread;
+        Array.Clear(_hasSupportTarget);
+        _supportLimbs = 0b0011;
+        _supportHigh = false;
+        ArmPose arms = wrists == 2 ? pose.Arms : ArmPose.Spread;
         if (arms == ArmPose.BehindBack && ankles != 2)
             arms = ArmPose.Spread;   // the legs must carry the body, and a free leg would stick out stiffly
+        if (_lift > 0.3f && arms != _armsShown && arms != ArmPose.Spread && _armsShown != ArmPose.Spread) _armsVia = ViaSpreadSeconds;
+        if (_armsVia > 0f && wrists == 2)
+        {
+            _armsVia -= _dt;
+            _armsShown = ArmPose.Spread;
+            arms = ArmPose.Spread;
+        }
+        else { _armsVia = 0f; _armsShown = arms; }
         ArmsInEffect = arms;
 
-        if (cfg.Style == HoldStyle.PinToGround)
+        if (cfg.Style != HoldStyle.PinToGround) FloorLift = 0f;
+        else
         {
-            // Head toward the back of the player (-Z) and feet forward, so a standing body is taken down onto its back;
-            // mirrored front to back when the body is to end up on its tummy.
-            float arm = 40f * splay * deg * pose.ArmSpread, leg = 16f * splay * deg * pose.LegSpread;
-            float zSign = pose.Kind == LiftArchetype.OnTummy ? -1f : 1f;
-            for (int i = 0; i < Limbs; i++)
-            {
-                float s = IsLeft(i) ? 1f : -1f;
-                Vector3 girdle = TentacleShoulderGirdle.ShoulderShift(PI - arm, m.ShoulderHalf, s);
-                Vector3 local = IsForearm(i)
-                    ? new Vector3(s * (m.ShoulderHalf + armLen * Sin(arm)) + girdle.X, 0.04f * m.Scale, -zSign * (m.PelvisToShoulder + girdle.Y + armLen * Cos(arm)))
-                    : new Vector3(s * (m.HipHalf + legLen * Sin(leg)), 0.07f * m.Scale, zSign * legLen * Cos(leg));
-                templates[i] = Vector3.Transform(local, yaw);
-            }
+            ComputeGroundTemplates(cfg, m, pose, arms, splay, ease, yaw, templates);
             return false;
         }
 
-        bool rotated = pose.Kind != LiftArchetype.Upright || Abs(pose.Pitch) + Abs(pose.Roll) > 1e-4f;
+        // A bound body is always laid out whole, so there is a definite place to support it from.
+        bool rotated = arms == ArmPose.BehindBack || pose.Legs != LegStyle.Apart || pose.Kind != LiftArchetype.Upright || Abs(pose.Pitch) + Abs(pose.Roll) > 1e-4f;
         if (rich && rotated)
         {
             ComputeRotatedTemplates(m, cfg, ease, arms, armBase, legBase, armLen, legLen, templates);
@@ -592,6 +930,281 @@ public sealed class TentacleHoldController
             templates[i] = pelvis + Vector3.Transform(local, yaw);
         }
         return false;
+    }
+
+    /// Ground pins. Every shape is laid out in the player's frame (+Z forward, +X left, floor at zero), with the head toward
+    /// the back of the player on a face-up shape and toward the front on a face-down one, then turned by the pose's yaw.
+    void ComputeGroundTemplates(HoldConfig cfg, BodyMetrics m, LiftPose pose, ArmPose arms, float splay, float ease, Quaternion yaw, Span<Vector3> templates)
+    {
+        const float deg = PI / 180f;
+        float k = m.Scale, depth = pose.GroundDepth, lean = pose.GroundLean, style = pose.GroundStyle, skew = pose.GroundSkew;
+        float armLen = m.ArmLength * 0.985f, legLen = m.LegLength * 0.985f;
+        float arm = 40f * splay * deg * pose.ArmSpread, leg = Max(13f, 16f * splay * pose.LegSpread) * deg;
+        float zSign = pose.Kind == LiftArchetype.OnTummy ? -1f : 1f;
+        float wristFloor = 0.04f * k, ankleFloor = 0.07f * k, kneeFloor = 0.065f * k, trunkFloor = 0.11f * k;
+        float chestUp = m.PelvisToShoulder - 0.08f * k;   // pelvis to the chest joint along the spine
+        // Half the gap between the ankles, and between the knees. They are never closer than this whatever the splay: any
+        // narrower and the coils on one leg pass through the other and the knees meet.
+        float wider = Max(0f, splay * Math.Clamp(pose.LegSpread, 0.7f, 1.3f) - 0.7f);
+        float ankleApart = m.HipHalf + (0.14f + 0.12f * wider) * k, kneeApart = m.HipHalf + (0.11f + 0.06f * wider) * k;
+        GroundShape shape = pose.Ground;
+        if (shape == GroundShape.Auto || !CanMake(shape, arms,
+                _held[0] && _held[1], _held[2] && _held[3]))
+            shape = GroundShape.Flat;
+        Span<Vector3> local = stackalloc Vector3[Limbs];
+
+        // The arms lying on the floor, from shoulders that are at this place along Z.
+        void ArmsOnFloor(Span<Vector3> into, float shoulderZ)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                float s = IsLeft(i) ? 1f : -1f;
+                Vector3 girdle = TentacleShoulderGirdle.ShoulderShift(PI - arm, m.ShoulderHalf, s);
+                into[i] = arms == ArmPose.Overhead // stretched out past the head, wrists together
+                    ? new Vector3(s * pose.WristGap * k * 0.5f, wristFloor, shoulderZ - zSign * armLen * 0.95f)
+                    : new Vector3(s * (m.ShoulderHalf + armLen * Sin(arm)) + girdle.X, wristFloor, shoulderZ - zSign * (girdle.Y + armLen * Cos(arm)));
+            }
+        }
+
+        // Where a knee comes to between a hip and a foot, both as (Z, Y): bent upward on the back, downward face down.
+        Vector2 Knee(Vector2 hip, Vector2 foot)
+        {
+            float span = Math.Clamp(Vector2.Distance(hip, foot), Abs(m.ThighLength - m.ShinLength) + 0.01f * k, m.ThighLength + m.ShinLength);
+            float along = (Square(m.ThighLength) - Square(m.ShinLength) + span * span) / (2f * span);
+            Vector2 toFoot = Vector2.Normalize(foot - hip);
+            return hip + toFoot * along + new Vector2(-toFoot.Y, toFoot.X) * Sqrt(Max(0f, Square(m.ThighLength) - along * along));
+        }
+
+        // Lying flat: what a pose that does not say otherwise keeps.
+        ArmsOnFloor(local, -zSign * m.PelvisToShoulder);
+        for (int i = 2; i < Limbs; i++)
+        {
+            float s = IsLeft(i) ? 1f : -1f;
+            local[i] = new Vector3(s * Max(ankleApart, m.HipHalf + legLen * Sin(leg)), ankleFloor, zSign * legLen * Cos(leg));
+        }
+
+        Vector3? back = null, hips = null, kneeL = null, kneeR = null;
+        void Knees(float z, float y) { kneeL = new Vector3(kneeApart, y, z); kneeR = new Vector3(-kneeApart, y, z); }
+        switch (shape)
+        {
+            case GroundShape.LegsRaised:
+            {
+                // A low hang: hips and legs up by the ankles, shoulders and head left on the floor.
+                float height = Lerp(0.24f, 0.42f, depth) * k, footHeight = Lerp(0.74f, 1.0f, depth) * k;
+                float rise = height - trunkFloor, run = Sqrt(Max(0f, Square(m.PelvisToShoulder) - rise * rise));
+                Vector3 pelvis = new(0f, height, 0f), toShoulders = Vector3.Normalize(new Vector3(0f, -rise, -zSign * run));
+                hips = pelvis;
+                back = pelvis + toShoulders * m.PelvisToMidBack;
+                ArmsOnFloor(local, -zSign * run);
+                float reach = legLen * Lerp(0.985f, 0.95f, lean), foot = 0f;
+                for (int i = 2; i < Limbs; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f, high = footHeight + s * skew * 0.07f * k;
+                    float ahead = Sqrt(Max(Square(0.35f * reach), Square(reach) - Square(high - height)));
+                    local[i] = new Vector3(s * ankleApart, high, zSign * ahead);
+                    foot += ahead * 0.5f;
+                }
+                break;
+            }
+            case GroundShape.TorsoRaised when zSign > 0f:
+            {
+                // Sat back on the hands: trunk well up, legs out in front or drawn part way in with the knees up.
+                float highest = Asin(Saturate((armLen * 0.97f + wristFloor - trunkFloor) / m.PelvisToShoulder));
+                float up = Min(highest, Lerp(50f, 68f, depth) * deg);
+                var along = new Vector3(0f, Sin(up), -Cos(up));
+                Vector3 pelvis = new(0f, trunkFloor, 0f), shoulders = pelvis + along * m.PelvisToShoulder;
+                back = pelvis + along * chestUp;
+                _supportHigh = true;
+                hips = pelvis;
+                float rise = shoulders.Y - wristFloor, run = Sqrt(Max(Square(0.12f * k), Square(armLen) - rise * rise));
+                for (int i = 0; i < 2; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f, outward = Lerp(0.55f, 0.9f, lean);
+                    local[i] = new Vector3(s * (m.ShoulderHalf + run * outward), wristFloor, shoulders.Z - run * Sqrt(1f - outward * outward));
+                }
+                float drawn = Saturate((style - 0.35f) / 0.5f), footZ = Lerp(legLen * Cos(leg), legLen * 0.62f, drawn);
+                for (int i = 2; i < Limbs; i++) local[i] = new Vector3((IsLeft(i) ? 1f : -1f) * ankleApart, ankleFloor, footZ);
+                Vector2 knee = Knee(new Vector2(0f, trunkFloor), new Vector2(footZ, ankleFloor));
+                Knees(knee.X, knee.Y);
+                break;
+            }
+            case GroundShape.TorsoRaised:
+            {
+                // Pressing up from face down: hips and legs stay flat, the chest is pushed up off the floor on the arms.
+                float up = Lerp(32f, 42f, depth) * deg;
+                var along = new Vector3(0f, Sin(up), Cos(up));
+                Vector3 pelvis = new(0f, trunkFloor, 0f), shoulders = pelvis + along * m.PelvisToShoulder;
+                back = pelvis + along * chestUp;
+                _supportHigh = true;
+                hips = pelvis;
+                // The arms are all but straight: a deeply bent supporting arm never settles (the elbow hunts for a place).
+                float rise = shoulders.Y - wristFloor, run = Sqrt(Max(Square(0.12f * k), Square(armLen) - rise * rise));
+                for (int i = 0; i < 2; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f, outward = Lerp(0.25f, 0.65f, lean);
+                    local[i] = new Vector3(s * (m.ShoulderHalf + run * outward), wristFloor, shoulders.Z + run * Sqrt(1f - outward * outward));
+                }
+                break;
+            }
+            case GroundShape.HipsRaised:
+            {
+                // Hips driven up between the shoulders, which stay on the floor, and the planted feet. On the back the knees are
+                // well bent (a bridge); face down the legs reach back nearly straight.
+                float height = Lerp(0.27f, 0.43f, depth) * k;
+                float rise = height - trunkFloor, run = Sqrt(Max(0f, Square(m.PelvisToShoulder) - rise * rise));
+                Vector3 pelvis = new(0f, height, 0f);
+                float shoulderZ = -zSign * run;
+                hips = pelvis;
+                // The chest is held where it belongs as well, or the trunk can slump the wrong way over the hips.
+                back = pelvis + Vector3.Normalize(new Vector3(0f, -rise, -zSign * run)) * chestUp;
+                _supportHigh = true;
+                float footZ = zSign > 0f
+                    ? Lerp(0.52f, 0.42f, depth) * k
+                    : -Sqrt(Max(Square(0.3f * legLen), Square(legLen * Lerp(0.97f, 0.9f, lean)) - Square(height - ankleFloor)));
+                float out_ = Lerp(55f, 125f, lean) * deg;   // from "past the head" round to "down by the sides"
+                for (int i = 0; i < Limbs; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f;
+                    local[i] = IsForearm(i)
+                        ? new Vector3(s * (m.ShoulderHalf + armLen * 0.96f * Sin(out_)), wristFloor, shoulderZ - zSign * armLen * 0.96f * Cos(out_))
+                        : new Vector3(s * ankleApart, ankleFloor, footZ + s * skew * 0.05f * k);
+                }
+                // Face down the legs are all but straight, and a guide for a knee that barely bends only twists the leg.
+                if (zSign > 0f)
+                {
+                    Vector2 knee = Knee(new Vector2(0f, height), new Vector2(footZ, ankleFloor));
+                    Knees(knee.X, knee.Y);
+                }
+                break;
+            }
+            case GroundShape.Kneeling:
+            {
+                // Thighs from upright to sat well back toward the heels; trunk from just arched back to bowed forward.
+                float sit = Lerp(0f, 52f, depth) * deg, bow = Lerp(-6f, 30f, lean) * deg;
+                float kneeZ = m.ThighLength * Sin(sit) * 0.7f;
+                var pelvis = new Vector3(0f, kneeFloor + m.ThighLength * Cos(sit) + 0.02f * k, kneeZ - m.ThighLength * Sin(sit));
+                Quaternion bowed = Quaternion.CreateFromAxisAngle(Vector3.UnitX, bow);
+                Vector3 Body(Vector3 p) => pelvis + Vector3.Transform(p, bowed);
+                hips = pelvis;
+                back = Body(new Vector3(0f, m.PelvisToMidBack, 0f));
+                Knees(kneeZ, kneeFloor);
+                for (int i = 0; i < Limbs; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f;
+                    if (!IsForearm(i))
+                        local[i] = new Vector3(s * ankleApart, ankleFloor, kneeZ - m.ShinLength * 0.98f);
+                    else if (arms != ArmPose.Spread)
+                        local[i] = Body(WristLocal(i, m, pose, arms, 0f, armLen));
+                    else
+                    {
+                        // Held out to the sides, anywhere from dragged down by the hips to pulled up level with the shoulders.
+                        float out_ = Lerp(38f, 100f, Saturate(0.5f + (pose.ArmSpread - 1f) * 0.6f)) * deg + s * pose.Asymmetry;
+                        Vector3 shoulder = Body(new Vector3(s * m.ShoulderHalf, m.PelvisToShoulder, 0f));
+                        local[i] = shoulder + new Vector3(s * Sin(out_), -Cos(out_), Sin(pose.ArmForward) * 0.5f) * (armLen * 0.95f);
+                        local[i].Y = Max(wristFloor, local[i].Y);
+                    }
+                }
+                break;
+            }
+            case GroundShape.HandsAndKnees:
+            {
+                // On the knees and pitched forward, in one of five ways.
+                var way = (CrawlStyle)Math.Clamp((int)(style * 5f), 0, 4);
+                float side = skew >= 0f ? 1f : -1f;   // which side leads
+                float sit = way == CrawlStyle.SatBack ? Lerp(36f, 52f, depth) * deg : 0f;
+                float pitch = way switch
+                {
+                    CrawlStyle.SatBack => Lerp(2f, 18f, lean) * deg,
+                    CrawlStyle.RearedUp => Lerp(32f, 52f, depth) * deg,
+                    _ => Lerp(-4f, 12f, depth) * deg,
+                };
+                float kneeZ = -0.2f * k, twist = skew * 0.06f * k;
+                var pelvis = new Vector3(-twist, kneeFloor + m.ThighLength * 0.98f * Cos(sit) + 0.02f * k, kneeZ - m.ThighLength * Sin(sit));
+                var along = Vector3.Normalize(new Vector3(2f * twist / m.PelvisToShoulder, Sin(pitch), Cos(pitch)));
+                Vector3 shoulders = pelvis + along * m.PelvisToShoulder;
+                hips = pelvis;
+                back = pelvis + along * chestUp;
+                _supportHigh = true;
+                float aside = Lerp(0.02f, 0.18f, lean) * k, rise = shoulders.Y - wristFloor;
+                float ahead = Math.Clamp(Sqrt(Max(0f, Square(armLen * 0.99f) - rise * rise - aside * aside)), 0.02f * k, 0.36f * k);
+                Knees(kneeZ, kneeFloor);
+                for (int i = 0; i < Limbs; i++)
+                {
+                    float s = IsLeft(i) ? 1f : -1f;
+                    bool leading = s == side;
+                    if (!IsForearm(i))
+                    {
+                        // Crawling, the knee opposite the leading hand is forward.
+                        float step = way == CrawlStyle.Stride ? (leading ? -0.11f : 0.13f) * k : 0f;
+                        local[i] = new Vector3(s * ankleApart, ankleFloor, kneeZ + step - m.ShinLength * 0.98f);
+                        if (leading) { if (s > 0f) kneeL = kneeL!.Value with { Z = kneeZ + step }; else kneeR = kneeR!.Value with { Z = kneeZ + step }; }
+                        else { if (s > 0f) kneeL = kneeL!.Value with { Z = kneeZ + step }; else kneeR = kneeR!.Value with { Z = kneeZ + step }; }
+                        continue;
+                    }
+                    var shoulder = new Vector3(shoulders.X + s * m.ShoulderHalf, shoulders.Y, shoulders.Z);
+                    var planted = new Vector3(shoulder.X + s * aside, wristFloor, shoulders.Z + Min(ahead, 0.16f * k));
+                    local[i] = way switch
+                    {
+                        CrawlStyle.Stride => planted with { Z = shoulders.Z + (leading ? 0.2f : -0.08f) * k },
+                        CrawlStyle.SatBack => planted with { Z = shoulders.Z + ahead },   // arms dragged out ahead
+                        CrawlStyle.RearedUp => shoulder + Vector3.Normalize(new Vector3(s, -Lerp(0.15f, 1.2f, lean), 0.25f)) * (armLen * 0.95f),
+                        CrawlStyle.OneArmHauled when leading => shoulder + Vector3.Normalize(new Vector3(s, Lerp(-0.2f, 0.8f, lean), 0.35f)) * (armLen * 0.95f),
+                        _ => planted,
+                    };
+                }
+                break;
+            }
+        }
+
+        // Bound arms pin nothing, so a lying torso is held down at the back too; otherwise it rolls about on its ankles.
+        if (back == null && arms == ArmPose.BehindBack)
+            back = new Vector3(0f, trunkFloor, -zSign * m.PelvisToMidBack);
+
+        // Which limbs must be gripped for the supports to work.
+        int held = (_held[0] ? 1 : 0) | (_held[1] ? 2 : 0) | (_held[2] ? 4 : 0) | (_held[3] ? 8 : 0);
+        _supportLimbs = shape switch { GroundShape.LegsRaised => 0b1100, GroundShape.Flat => 0b0011, _ => 0b1111 };
+
+        // A body on its way back up to take another pose is held at the hips and back, so that it really does get upright.
+        if (_next != null)
+        {
+            back ??= new Vector3(0f, trunkFloor, -zSign * m.PelvisToMidBack);
+            hips ??= new Vector3(0f, trunkFloor, 0f);
+        }
+
+        // Struggling on the ground: bursts in which the hips and chest heave up and wrench from side to side. The muscles
+        // alone barely show against the floor and the grips, so the supports themselves are moved.
+        float heave = Sqrt(Saturate(Struggle)) * Math.Clamp(cfg.GroundStruggle, 0f, 2f) * 0.2f * k * TentaclePoseMath.SmoothStep(0.7f, 1f, _lift);
+        if (heave > 0.001f && _next == null)
+        {
+            if (shape == GroundShape.Flat)
+            {
+                hips ??= new Vector3(0f, trunkFloor, 0f);
+                if (back == null) { back = new Vector3(0f, trunkFloor, -zSign * chestUp); _supportHigh = true; }
+                _supportLimbs = held;
+            }
+            float t = _struggleTime, burst = Max(0f, Sin(t * 1.7f + 1.2f * Sin(t * 0.6f))), effort = heave * burst * burst;
+            float wrench = Sin(t * 5.9f + 1f), buck = Sin(t * 8.1f);
+            if (hips is { } h) hips = h + new Vector3(0.7f * wrench, 0.7f + 0.3f * buck, 0f) * effort;
+            if (back is { } b) back = b + new Vector3(-0.5f * wrench, 0.55f - 0.3f * buck, 0f) * effort;
+        }
+
+        // Everything sits a little above the bare floor, which stands for the depth of the flesh under the bones.
+        float raise = Math.Clamp(cfg.GroundRaise, 0f, 0.15f) * k;
+        FloorLift = raise * ease;
+        var lift = new Vector3(0f, raise, 0f);
+        for (int i = 0; i < Limbs; i++) templates[i] = Vector3.Transform(local[i], yaw) + lift;
+
+        // Supports go from the standing body down to their place as the hold takes over, like the limbs do.
+        var standing = new Vector3(0f, m.LegLength * 0.985f + m.AnkleToSole, 0f);
+        void Support(int index, Vector3? target, Vector3 from)
+        {
+            _hasSupportTarget[index] = target != null;
+            if (target is { } to) _supportTarget[index] = Vector3.Lerp(from, Vector3.Transform(to, yaw) + lift, ease);
+        }
+        Support(0, back, standing + new Vector3(0f, _supportHigh ? chestUp : m.PelvisToMidBack, 0f));
+        Support(1, hips, standing);
+        Support(2, kneeL, new Vector3(kneeApart, m.AnkleToSole + m.ShinLength, 0f));
+        Support(3, kneeR, new Vector3(-kneeApart, m.AnkleToSole + m.ShinLength, 0f));
     }
 
     /// Where a bound wrist is tied on the back: sideways (+ is left), height above the pelvis along the spine, and depth behind it, in metres.
@@ -633,6 +1246,13 @@ public sealed class TentacleHoldController
         Quaternion full = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.Yaw)
             * Quaternion.CreateFromAxisAngle(Vector3.UnitZ, pose.Roll)
             * Quaternion.CreateFromAxisAngle(Vector3.UnitX, -pose.Pitch);
+        if (!_turnHas || _lift < 0.05f) { _turnNow = full; _turnHas = true; } // on the ground the lift itself eases it in
+        else
+        {
+            float angle = TentaclePoseMath.AngleBetween(_turnNow, full), most = TurnSpeed * _dt;
+            _turnNow = angle > most && angle > 1e-4f ? Quaternion.Normalize(Quaternion.Slerp(_turnNow, full, most / angle)) : full;
+        }
+        full = _turnNow;
         Quaternion turn = Quaternion.Slerp(Quaternion.Identity, full, ease);
 
         // The body in its own frame, pelvis at the origin, +Y up the spine and +Z forward.
@@ -647,7 +1267,13 @@ public sealed class TentacleHoldController
             else
             {
                 float b = legBase + side * pose.Asymmetry, f = pose.LegForward;
-                limb[i] = new Vector3(side * (m.HipHalf + legLen * Sin(b) * Cos(f)), -legLen * Cos(b), legLen * Sin(b) * Sin(f));
+                limb[i] = pose.Legs switch
+                {
+                    LegStyle.Together => new Vector3(side * 0.125f * m.Scale, -legLen * 0.995f * Cos(f * 0.5f), legLen * Sin(f * 0.5f)),
+                    // Ankles behind and below the hips: the knees bend forward and the shins fold back under.
+                    LegStyle.Tucked => new Vector3(side * (m.HipHalf + 0.05f * m.Scale), -legLen * (0.46f + 0.05f * Cos(f)), -legLen * (0.27f - side * pose.Asymmetry)),
+                    _ => new Vector3(side * (m.HipHalf + legLen * Sin(b) * Cos(f)), -legLen * Cos(b), legLen * Sin(b) * Sin(f)),
+                };
             }
         }
 
@@ -660,6 +1286,12 @@ public sealed class TentacleHoldController
         Probe(new Vector3(m.HipHalf, 0f, 0f)); Probe(new Vector3(-m.HipHalf, 0f, 0f));
         Probe(new Vector3(0f, 0f, -0.1f * m.Scale)); Probe(new Vector3(0f, 0f, 0.1f * m.Scale));
         for (int i = 0; i < Limbs; i++) Probe(limb[i] + (i >= 2 ? new Vector3(0f, -m.AnkleToSole, 0f) : default));
+        if (arms == ArmPose.BehindBack)
+        {
+            // The folded elbows stick out behind the back, lowest of all when the body lies face up.
+            Probe(new Vector3(m.ShoulderHalf, m.PelvisToMidBack, -0.3f * m.Scale));
+            Probe(new Vector3(-m.ShoulderHalf, m.PelvisToMidBack, -0.3f * m.Scale));
+        }
         float pelvisFinalY = cfg.LiftHeight * pose.HeightScale + 0.12f * m.Scale - lowest;
         float pelvisStandY = m.LegLength * 0.985f + m.AnkleToSole;
         var pelvis = new Vector3(0f, Lerp(pelvisStandY, pelvisFinalY, ease), 0f);
@@ -667,6 +1299,8 @@ public sealed class TentacleHoldController
         // Each limb goes from where it was grabbed (relative to the standing pelvis) to its place in the spread body, in the
         // body's own frame, and the frame turns and rises as a whole.
         var standing = new Vector3(0f, pelvisStandY, 0f);
+        _hasSupportTarget[0] = arms == ArmPose.BehindBack && pose.Kind != LiftArchetype.Inverted;
+        _supportTarget[0] = pelvis + Vector3.Transform(new Vector3(0f, m.PelvisToMidBack, 0f), turn);
         for (int i = 0; i < Limbs; i++)
             templates[i] = _held[i] ? pelvis + Vector3.Transform(Vector3.Lerp(_capture[i] - standing, limb[i], ease), turn) : Vector3.Zero;
     }

@@ -56,6 +56,8 @@ public sealed class BodyRig
     public int ClavicleL = -1, ClavicleR = -1;
     /// Shoulder skin helpers (n_hkata), when the skeleton has them.
     public int HelperL = -1, HelperR = -1;
+    /// The knee bone (j_asi_b) when it sits at the knee above a calf bone that is the real hinge: it takes part of the bend.
+    public int KneeBoneL = -1, KneeBoneR = -1;
     /// Whole-body root (n_hara when it is an ancestor of the pelvis, else the pelvis bone).
     public int Root = -1;
     public LegConvention Convention;
@@ -241,6 +243,19 @@ public static class TentacleBodyRigResolver
         if (helperL >= 0 && helperL < pose.Count && pose.IsDescendant(r[BodyJoint.Chest], helperL)) r.HelperL = helperL;
         if (helperR >= 0 && helperR < pose.Count && pose.IsDescendant(r[BodyJoint.Chest], helperR)) r.HelperR = helperR;
 
+        // With the knee at j_asi_c, j_asi_b beside it shares the bend. A j_asi_b far up the thigh is some other helper.
+        if (r.Convention == LegConvention.KneeIsC)
+        {
+            int KneeBone(string name, BodyJoint hip, BodyJoint knee)
+            {
+                int b = find(name);
+                return b >= 0 && b < pose.Count && b != r[knee] && pose.IsDescendant(r[hip], b)
+                    && Dist(pose, b, r[knee]) < 0.3f * Dist(pose, r[hip], r[knee]) ? b : -1;
+            }
+            r.KneeBoneL = KneeBone("j_asi_b_l", BodyJoint.HipL, BodyJoint.KneeL);
+            r.KneeBoneR = KneeBone("j_asi_b_r", BodyJoint.HipR, BodyJoint.KneeR);
+        }
+
         // What else hangs on the left girdle, with parents: modded skeletons add skin bones here that a pose edit should know about.
         var girdleBones = new System.Collections.Generic.List<string>();
         foreach (int bone in pose.Subtree(r.ClavicleL >= 0 ? r.ClavicleL : r[BodyJoint.ShoulderL]))
@@ -255,7 +270,7 @@ public static class TentacleBodyRigResolver
         }
 
         string forks = pose.IsDescendant(r[BodyJoint.Pelvis], r[BodyJoint.Spine1]) ? "spine under pelvis" : $"spine and pelvis fork at {Name(root)}";
-        r.Report = $"legs={r.Convention} [{legLog.Trim()}] arms [L {armWhy}] root={Name(root)} ({forks}) clavicles={(r.ClavicleL >= 0 ? "L" : "-")}{(r.ClavicleR >= 0 ? "R" : "-")} shoulderHelpers={(r.HelperL >= 0 ? "L" : "-")}{(r.HelperR >= 0 ? "R" : "-")} knee={Name(r[BodyJoint.KneeL])} ankle={Name(r[BodyJoint.AnkleL])} toe={(r[BodyJoint.ToeL] == r[BodyJoint.AnkleL] ? "none" : Name(r[BodyJoint.ToeL]))} leftGirdle=[{string.Join(", ", girdleBones)}]";
+        r.Report = $"legs={r.Convention} [{legLog.Trim()}] arms [L {armWhy}] root={Name(root)} ({forks}) clavicles={(r.ClavicleL >= 0 ? "L" : "-")}{(r.ClavicleR >= 0 ? "R" : "-")} shoulderHelpers={(r.HelperL >= 0 ? "L" : "-")}{(r.HelperR >= 0 ? "R" : "-")} knee={Name(r[BodyJoint.KneeL])} kneeBone={Name(r.KneeBoneL)} ankle={Name(r[BodyJoint.AnkleL])} toe={(r[BodyJoint.ToeL] == r[BodyJoint.AnkleL] ? "none" : Name(r[BodyJoint.ToeL]))} leftGirdle=[{string.Join(", ", girdleBones)}]";
         return true;
     }
 

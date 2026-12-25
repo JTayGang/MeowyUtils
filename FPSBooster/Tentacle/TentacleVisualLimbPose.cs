@@ -10,7 +10,7 @@ using Skeleton = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Skeleton;
 namespace FPSBooster;
 
 /// Experimental local-player render pose. The render detour runs after the game has posed the character, then the whole-body suspension (below) tugs, lifts or hangs the model-space skeleton by the held forearms and shins. It never writes GameObject.Position, movement state, collision, or physics.
-public sealed unsafe class TentacleVisualLimbPose : IDisposable
+public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
 {
     const string RenderSignature = "E8 ?? ?? ?? ?? 48 81 C3 ?? ?? ?? ?? BF ?? ?? ?? ?? 33 ED";
     const int LivePoseScaleFactor1Offset = 0x2A0;
@@ -516,6 +516,10 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         public HoldConfig Hold = new();
         public TentacleSuspensionSettings Solver = new();
         public LegConvention Legs = LegConvention.Auto;
+        /// While movement is stopped, keep the drawn body facing the way it was, whatever the character does underneath.
+        public bool HoldFacing;
+        /// False once the test has stopped: after the body has settled back, the hook stops doing anything at all.
+        public bool Running = true;
     }
 
     public sealed record HoldStatus(HoldPhase Phase, float Lift, float Limp, float Blend, bool MovementLocked,
@@ -551,6 +555,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     bool _sRigTried;
     string _sRigFailure = string.Empty;
     bool _sWasActive;
+    FacingLatch _sFacing;
     long _sFrames;
     readonly TentacleHoldController _controller = new();
     readonly TentacleRagdoll _ragdoll = new();
@@ -568,6 +573,15 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
     hkQsTransformf[] _hungScratch = new hkQsTransformf[256];
 
     public void SetSuspensionOptions(SuspensionOptions? options) => Volatile.Write(ref _suspensionOptions, options);
+
+    readonly HeldBodyInputs _inputs = new();
+    readonly SuspensionHold[] _sHolds = new SuspensionHold[TentacleHoldController.HoldCount + HeldBodyInputs.MaxPins];
+    volatile bool _bodyHeld;
+
+    public bool IsBodyHeld => _bodyHeld;
+    public void Nudge(BodyJoint joint, Vector3 velocity) => _inputs.Nudge(joint, velocity);
+    public bool SetPin(string key, BodyJoint joint, Vector3 world, float grip) => _inputs.SetPin(key, joint, world, grip);
+    public void ClearPin(string key) => _inputs.ClearPin(key);
 
     public HoldStatus? GetHoldStatus() => Volatile.Read(ref _holdStatus);
 
@@ -614,6 +628,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         _sSkeleton = 0;
         _sBoneCount = 0;
         _sWasActive = false;
+        _sFacing.Reset();
+        _inputs.Clear();
+        _bodyHeld = false;
         _sDeclinedReason = null;
         Volatile.Write(ref _posedSnapshot, null);
         Volatile.Write(ref _holdStatus, null);
@@ -641,10 +658,12 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         PoseRequest[] requests, float dt)
     {
         SuspensionOptions? options = Volatile.Read(ref _suspensionOptions);
-        if (options == null || !options.Enabled)
+        bool finished = options is { Running: false } && !_controller.Active;
+        if (options == null || !options.Enabled || finished)
         {
+            _bodyHeld = false;
             if (_sBaseline != null || _posedSnapshot != null) ResetSuspension();
-            Volatile.Write(ref _status, "Installed; body posing is off, so the animation pose is untouched.");
+            Volatile.Write(ref _status, finished ? "Installed; idle until the test is started again." : "Installed; body posing is off, so the animation pose is untouched.");
             return;
         }
 
@@ -664,6 +683,10 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
             _controller.Reset();
             _ragdoll.Invalidate();
         }
+
+        // The rotation everything is simulated against: the character's own, or the one it was caught with.
+        Quaternion facing = _sFacing.Update(dt, rootRotation, rootPosition,
+            options.HoldFacing && (_controller.MovementLocked || _controller.Phase == HoldPhase.Releasing), _controller.Active);
 
         TentacleModelPose baseline = _sBaseline, work = _sWork;
         for (int i = 0; i < count; i++)
@@ -709,7 +732,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         TentacleRagdollRig ragdollRig = _sRagdollRig!;
 
         RagdollAnimation animation = _sAnimation;
-        ragdollRig.Sample(baseline, rootPosition, rootRotation, rootScale, animation);
+        ragdollRig.Sample(baseline, rootPosition, facing, rootScale, animation);
         for (int j = 0; j < TentacleJoints.Count; j++)
             if (!TentaclePoseMath.IsFinite(animation.Joint[j])) { Decline("the animation pose contains a non-finite joint"); return; }
         BodyMetrics metrics = BodyMetrics.FromJoints(animation.Joint);
@@ -731,18 +754,21 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         }
 
         _controller.Config = options.Hold;
+        _controller.Struggle = options.Solver.Struggle;
         Span<Vector3> animated = stackalloc Vector3[TentacleHoldController.Limbs];
         for (int limb = 0; limb < TentacleHoldController.Limbs; limb++) animated[limb] = animation.World(TentacleHoldController.JointOf(limb));
-        _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = rootRotation }, metrics, input, ends, animated);
+        _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = facing }, metrics, input, ends, animated);
 
         bool wrote = false;
         if (_controller.Active)
         {
             _controller.Influence.CopyTo(_ragdoll.Influence);
-            _ragdoll.Step(dt, animation, _controller.Holds, rootPosition.Y, _controller.LimpScale, options.Solver);
+            _inputs.Deliver(_ragdoll);
+            int holds = _inputs.Compose(_controller.Holds, _sHolds);
+            _ragdoll.Step(dt, animation, _sHolds.AsSpan(0, holds), rootPosition.Y + _controller.FloorLift, _controller.LimpScale, options.Solver);
             work.CopyTransformsFrom(baseline);
             float miss = ragdollRig.Apply(work, baseline, _ragdoll, animation, rootRotation, rootScale, _controller.BlendWeight,
-                options.Solver.ShoulderHelper);
+                options.Solver.ShoulderHelper, facing, options.Solver.KneeBoneShare);
             wrote = WriteSuspensionPose(pose, work);
             if (wrote)
             {
@@ -762,9 +788,11 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable
         }
         else
         {
+            _inputs.Deliver(null); // nothing to shove
             _ragdoll.Invalidate();
             Array.Clear(_sPinLoad);
         }
+        _bodyHeld = wrote;
         if (!wrote)
         {
             work.CopyTransformsFrom(baseline);

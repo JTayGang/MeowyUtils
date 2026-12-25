@@ -1,10 +1,10 @@
-# FPSBooster 0.3.0.151
+# FPSBooster 0.3.0.156
 
 FPSBooster is a Dalamud plugin for FFXIV. Housing-furniture visibility culling is its production feature; the other tabs are opt-in research tools and prototypes, not production-ready systems.
 
 ## Current release
 
-0.3.0.151 fixes the stale RealDebuffs helper import left after the v0.3.0.150 cleanup. The small scalar helpers used by Tentacle Grab now live in `Tentacle/TentacleMath.cs`; the obsolete RealDebuffs vendoring script is removed. See `MANIFEST.md` for the complete release history and validation evidence.
+0.3.0.156 adjusts the Tentacle Grab ground-pin poses, height and struggle. See `MANIFEST.md` for details and for what has and has not been verified.
 
 ## Build
 
@@ -44,7 +44,7 @@ The project-local `nuget.config` clears external package sources; required frame
 - **Liquid Lab:** 2D Surface, BGCollision-grounded patch, 3D particle fluid, and Character Drips. Drips supports Water beads, cohesive Drool/Slime strands, custom bone anchors, and persistent ground pools.
 - **Collision Lab:** BGCollision ray/sweep sampling and ground-frame visualization.
 - **RD Research:** isolated rendering and attachment-anchor experiments for RealDebuffs.
-- **Tentacle Grab:** experimental world-space GPU tentacles (four primary plus up to four temporary relief strands), forearm/shin discovery, skin-aware coils, and an 18-segment post-animation local body-pose solver for tugging, lifting, hanging, or pinning. Movement restraint filters ground/flight input at its configured held-limb threshold; optional jump/right-mouse hooks are separate and unverified. The pose layer changes only the locally rendered skeleton, not player world position, hitbox, collision, velocity, or physics; it is not a server-side movement freeze and may conflict with other pose-editing plugins.
+- **Tentacle Grab:** experimental world-space GPU tentacles (four primary plus up to four temporary relief strands), forearm/shin discovery, skin-aware coils, and an 18-segment post-animation local body-pose solver for tugging, lifting, hanging, or pinning. Lifts vary in orientation, arm and leg style and motion; ground pins vary between flat, legs or torso or hips raised, kneeling and hands and knees; other code can shove or tether the held body through `IHeldBody`. Movement restraint filters ground/flight input at its configured held-limb threshold; optional jump-key and facing blocks are separate hooks that still need in-game confirmation. The pose layer changes only the locally rendered skeleton, not player world position, hitbox, collision, velocity, or physics; it is not a server-side movement freeze and may conflict with other pose-editing plugins.
 
 ## Safety and scope
 

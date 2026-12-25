@@ -159,6 +159,216 @@ static class ArmPoseTests
             $"worst {(IsBound(arms, limbs) ? "ankle anchor (wrists are tied to the back)" : "anchor")} {worstErr * 100:F1}cm, joint gap {worstJoint * 100:F1}cm, min head clearance {minHead * 100:F0}cm, min torso clearance {minTorso * 100:F0}cm, resets {resets}; {mix}" + (firstBad != null ? $"; {bad} bad, first {firstBad}" : ""));
     }
 
+    /// <summary>How much further left the left joint is than the right, in the body's own shoulder line; negative is crossed.</summary>
+    static float Apart(PipelineSim sim, BodyJoint left, BodyJoint right)
+        => Vector3.Dot(sim.PostedOf(left) - sim.PostedOf(right), Vector3.Normalize(sim.PostedOf(BodyJoint.ShoulderL) - sim.PostedOf(BodyJoint.ShoulderR)));
+
+    static float ForearmDistance(PipelineSim sim)
+        => TentacleBodyShape.Closest(sim.PostedOf(BodyJoint.ElbowL), sim.PostedOf(BodyJoint.WristL),
+            sim.PostedOf(BodyJoint.ElbowR), sim.PostedOf(BodyJoint.WristR), out _, out _);
+
+    /// <summary>Bound arms in every shape of lift, limp and struggling, judged on every frame after the grips close.</summary>
+    static void Orientations()
+    {
+        foreach (LiftArchetype kind in Enum.GetValues<LiftArchetype>())
+        {
+            float elbows = 9f, wrists = 9f, forearms = 9f, torso = 9f, core = 9f, ankle = 0f, gap = 0f;
+            bool shape = true, settled = true;
+            for (int seed = 1; seed <= 8; seed++)
+            {
+                var sim = new PipelineSim(0.37f * seed, new Vector3(100f, 12f, -40f));
+                sim.Controller.Config.Arms = ArmPose.BehindBack;
+                sim.Controller.Config.PoseVariety = 1f; sim.Controller.Config.PoseSeed = seed; sim.Controller.Config.ForceKind = kind;
+                sim.Settings.Struggle = seed % 2 == 0 ? 0f : 0.3f;
+                sim.Run(0.5f);
+                for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+                for (int f = 0; f < 60 * 12; f++)
+                {
+                    sim.Step();
+                    if (f < 60) continue;
+                    elbows = MathF.Min(elbows, Apart(sim, BodyJoint.ElbowL, BodyJoint.ElbowR));
+                    wrists = MathF.Min(wrists, Apart(sim, BodyJoint.WristL, BodyJoint.WristR));
+                    forearms = MathF.Min(forearms, ForearmDistance(sim));
+                }
+                torso = MathF.Min(torso, MathF.Min(MinToTorso(sim, BodyJoint.ElbowL, BodyJoint.WristL), MinToTorso(sim, BodyJoint.ElbowR, BodyJoint.WristR)));
+                foreach (var j in new[] { BodyJoint.Pelvis, BodyJoint.Chest, BodyJoint.Neck, BodyJoint.Head }) core = MathF.Min(core, Local(sim, j).Y);
+                for (int i = 2; i < 4; i++) ankle = MathF.Max(ankle, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
+                gap = MathF.Max(gap, sim.MaxGap);
+                shape &= sim.Controller.Pose.Kind == kind && sim.Controller.ArmsInEffect == ArmPose.BehindBack;
+                settled &= sim.Controller.Phase == HoldPhase.Suspended && sim.Resets == 0
+                    && sim.Controller.Holds[TentacleHoldController.BackSupport].Active == (kind != LiftArchetype.Inverted);
+            }
+            T.Check($"behind the back, {kind}: elbows and wrists never cross and forearms never pass through each other",
+                elbows > 0.15f && wrists > 0.02f && forearms > 0.04f, $"elbows ≥{elbows * 100:F0}cm, wrists ≥{wrists * 100:F0}cm, forearm axes ≥{forearms * 100:F1}cm apart");
+            T.Check($"behind the back, {kind}: the shape asked for is used, held up clear of the floor, arms outside the torso",
+                shape && settled && core > 0.35f && torso > 0.1f && ankle < 0.03f && gap < 0.03f,
+                $"torso/head ≥{core * 100:F0}cm up, forearms ≥{torso * 100:F0}cm off the spine, ankle err {ankle * 100:F1}cm, joint gap {gap * 100:F1}cm");
+        }
+
+        {
+            var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+            sim.Controller.Config.Arms = ArmPose.BehindBack;
+            sim.Controller.Config.Style = HoldStyle.PinToGround;
+            sim.Settings.Struggle = 0f; // a struggling pin heaves on purpose
+            sim.Run(0.5f);
+            for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+            sim.Run(12f);
+            var before = (Vector3[])sim.PostedWorld.Clone();
+            sim.Run(0.5f);
+            float motion = 0f;
+            for (int j = 0; j < before.Length; j++) motion = MathF.Max(motion, Vector3.Distance(before[j], sim.PostedWorld[j]));
+            T.Check("behind the back while pinned to the ground: face down, held down and at rest", sim.Controller.ArmsInEffect == ArmPose.BehindBack
+                && Local(sim, BodyJoint.Chest).Y < 0.35f && Local(sim, BodyJoint.Pelvis).Y < 0.35f && Apart(sim, BodyJoint.ElbowL, BodyJoint.ElbowR) > 0.15f && motion < 0.02f,
+                $"chest {Local(sim, BodyJoint.Chest).Y * 100:F0}cm, pelvis {Local(sim, BodyJoint.Pelvis).Y * 100:F0}cm up, moved {motion * 100:F1}cm in 0.5 s");
+        }
+    }
+
+    /// <summary>Binding, losing a grip part way (back to spread arms) and being dropped must all be continuous.</summary>
+    static void Transitions()
+    {
+        float worst = 0f; string where = "";
+        foreach (LiftArchetype kind in Enum.GetValues<LiftArchetype>())
+        {
+            var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+            sim.Controller.Config.Arms = ArmPose.BehindBack;
+            sim.Controller.Config.PoseVariety = 1f; sim.Controller.Config.PoseSeed = 5; sim.Controller.Config.ForceKind = kind;
+            sim.Run(0.5f);
+            TentacleModelPose? previous = null;
+            void Watch(float seconds, string phase)
+            {
+                for (int f = 0; f < (int)(seconds * 60f); f++)
+                {
+                    sim.Step();
+                    if (previous != null)
+                        foreach (int bone in sim.Body.Rig.Bone)
+                        {
+                            float step = TentaclePoseMath.AngleBetween(previous.Rotation[bone], sim.Work.Rotation[bone]) * 180f / MathF.PI;
+                            if (step > worst) { worst = step; where = $"{kind}, {phase}"; }
+                        }
+                    previous = sim.Work.Clone();
+                }
+            }
+            for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+            Watch(6f, "binding");
+            sim.Holding[3] = false;
+            Watch(3f, "one ankle let go");
+        }
+        T.Check("binding in any shape, then losing an ankle grip, never snaps a bone", worst < 25f, $"worst {worst:F1}°/frame ({where})");
+    }
+
+    /// <summary>Turning the character under a held body (right-mouse drag) must not turn what is drawn.</summary>
+    static void Facing()
+    {
+        var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f)) { HoldFacing = true };
+        sim.Settings.Struggle = 0f;
+        sim.Run(0.5f);
+        for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+        sim.Run(10f);
+        var before = (Vector3[])sim.PostedWorld.Clone();
+        for (int f = 0; f < 120; f++)
+        {
+            sim.Player = new PlayerFrame { Position = sim.Player.Position, Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.8f + f * 0.03f) };
+            sim.Step();
+        }
+        float moved = 0f;
+        for (int j = 0; j < before.Length; j++) moved = MathF.Max(moved, Vector3.Distance(before[j], sim.PostedWorld[j]));
+        T.Check("a held body keeps its facing while the character turns underneath it", moved < 0.03f, $"worst joint moved {moved * 100:F1} cm over 206° of turning");
+
+        // Dropped: it eases round to where the character now faces instead of snapping.
+        for (int l = 0; l < 4; l++) sim.Holding[l] = false;
+        TentacleModelPose? previous = null;
+        float worst = 0f;
+        for (int f = 0; f < 60 * 8; f++)
+        {
+            sim.Step();
+            var world = (Vector3[])sim.PostedWorld.Clone();
+            if (previous != null)
+                foreach (int bone in sim.Body.Rig.Bone)
+                    worst = MathF.Max(worst, TentaclePoseMath.AngleBetween(previous.Rotation[bone], sim.Work.Rotation[bone]) * 180f / MathF.PI);
+            previous = sim.Work.Clone();
+        }
+        float off = Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.AnimWorld(BodyJoint.WristL));
+        T.Check("and after release it returns to the animation at the character's new facing without snapping",
+            worst < 25f && off < 0.01f && !sim.Controller.Active, $"worst {worst:F1}°/frame, left wrist {off * 100:F1} cm from the animation");
+    }
+
+    static void Variety()
+    {
+        foreach (var (legs, motion) in new[] { (LegStyle.Together, HoldMotion.Sway), (LegStyle.Tucked, HoldMotion.Twirl), (LegStyle.Apart, HoldMotion.Sway), (LegStyle.Tucked, HoldMotion.Bounce) })
+        {
+            var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+            sim.Controller.Config.LegStyle = legs; sim.Controller.Config.Motion = motion;
+            sim.Run(0.4f);
+            for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+            float anchor = 0f, low = 9f;
+            Vector3 lo = new(9999f), hi = new(-9999f);
+            for (int f = 0; f < 60 * 14; f++)
+            {
+                sim.Step();
+                if (f < 60 * 6) continue;
+                for (int i = 0; i < 4; i++) anchor = MathF.Max(anchor, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
+                low = MathF.Min(low, sim.LowestJointY() - sim.Player.Position.Y);
+                lo = Vector3.Min(lo, sim.PostedOf(BodyJoint.Pelvis)); hi = Vector3.Max(hi, sim.PostedOf(BodyJoint.Pelvis));
+            }
+            float travel = (hi - lo).Length();
+            float ankles = Vector3.Distance(sim.PostedOf(BodyJoint.AnkleL), sim.PostedOf(BodyJoint.AnkleR));
+            bool shape = legs != LegStyle.Together || ankles < 0.3f;
+            T.Check($"legs {legs}, motion {motion}: the body moves as one, on its anchors, clear of the floor",
+                travel > 0.1f && anchor < 0.03f && low > 0.05f && shape && sim.Resets == 0 && sim.MaxGap < 0.03f,
+                $"pelvis travels {travel * 100:F0}cm, anchor lag {anchor * 100:F1}cm, lowest {low * 100:F0}cm, ankles {ankles * 100:F0}cm apart");
+        }
+
+        var again = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+        again.Controller.Config.PoseVariety = 1f; again.Controller.Config.PoseSeed = 3; again.Controller.Config.AutoRerollSeconds = 4f;
+        again.Run(0.4f);
+        for (int l = 0; l < 4; l++) again.Holding[l] = true;
+        var seen = new HashSet<string>();
+        for (int f = 0; f < 60 * 20; f++) { again.Step(); seen.Add(again.Controller.Pose.ToString()); }
+        T.Check("auto re-pose moves on to new poses while held", seen.Count >= 3 && again.Resets == 0, $"{seen.Count} poses in 20 s");
+    }
+
+    static void Integration()
+    {
+        var inputs = new HeldBodyInputs();
+        var rejected = !inputs.SetPin("a", BodyJoint.WristL, default, 1f) && !inputs.SetPin("a", BodyJoint.Spine2, default, 1f)
+            && !inputs.SetPin("a", BodyJoint.Head, new Vector3(float.NaN), 1f);
+        var limited = inputs.SetPin("a", BodyJoint.Head, default, 1f) && inputs.SetPin("b", BodyJoint.Neck, default, 1f)
+            && !inputs.SetPin("c", BodyJoint.Neck, default, 1f) && inputs.SetPin("c", BodyJoint.Pelvis, default, 1f)
+            && !inputs.SetPin("d", BodyJoint.Chest, default, 1f);
+        T.Check("external pins: limb ends, the back support joint and bad values are refused, and slots are limited", rejected && limited, "");
+
+        var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+        sim.Settings.Struggle = 0f;
+        sim.Run(0.4f);
+        for (int l = 0; l < 4; l++) sim.Holding[l] = true;
+        sim.Run(10f);
+        Vector3 chest = sim.PostedOf(BodyJoint.Chest);
+        sim.Ragdoll.Nudge(BodyJoint.Chest, new Vector3(0f, 0f, 3f));
+        float swung = 0f;
+        for (int f = 0; f < 30; f++) { sim.Step(); swung = MathF.Max(swung, Vector3.Distance(chest, sim.PostedOf(BodyJoint.Chest))); }
+        sim.Run(8f);
+        float after = Vector3.Distance(chest, sim.PostedOf(BodyJoint.Chest));
+        T.Check("a nudge shoves the held body and it settles back", swung > 0.03f && after < 0.02f && sim.Resets == 0 && sim.MaxGap < 0.03f,
+            $"swung {swung * 100:F1}cm, {after * 100:F1}cm from rest 8 s later");
+
+        // A tether pulls its joint toward the point, starting from where it is.
+        var pins = new HeldBodyInputs();
+        Vector3 head = sim.PostedOf(BodyJoint.Head), target = head + new Vector3(0.25f, 0f, 0f);
+        pins.SetPin("leash", BodyJoint.Head, target, 1f);
+        var holds = new SuspensionHold[TentacleHoldController.HoldCount + HeldBodyInputs.MaxPins];
+        float step = 0f;
+        Vector3 last = head;
+        for (int f = 0; f < 120; f++)
+        {
+            sim.ExtraPins = pins;
+            sim.Step();
+            step = MathF.Max(step, Vector3.Distance(last, sim.PostedOf(BodyJoint.Head)));
+            last = sim.PostedOf(BodyJoint.Head);
+        }
+        float toward = Vector3.Distance(head, target) - Vector3.Distance(sim.PostedOf(BodyJoint.Head), target);
+        T.Check("a tether pin draws the joint toward its point without a jump", toward > 0.08f && step < 0.05f, $"moved {toward * 100:F1}cm closer, {step * 100:F1}cm/frame at most");
+    }
+
     public static void Run(string outDir = "")
     {
         T.Section("S. Arm poses: wrists gathered overhead and held behind the back");
@@ -184,12 +394,11 @@ static class ArmPoseTests
             Dump(outDir, name, sim);
         }
 
-        {
-            var forced = Lift(ArmPose.BehindBack, new[] { 0, 1, 2, 3 }, variety: 1f, kind: LiftArchetype.Upright, seed: 11);
-            var fr = Measure(forced, _forwardSign);
-            T.Check("bound wrists override a forced upright shape and still hang the torso and head clear of the floor", forced.Controller.Pose.Kind == LiftArchetype.Inverted && fr.LowestCore > 0.35f,
-                $"shape {forced.Controller.Pose.Kind}, torso and head at least {fr.LowestCore * 100:F0}cm above the floor");
-        }
+        Orientations();
+        Transitions();
+        Facing();
+        Variety();
+        Integration();
 
         // Every random archetype, yaw and spread, not just the fixed layouts above.
         Func<Report, PipelineSim, string?> overhead = (r, sim) =>
@@ -204,7 +413,8 @@ static class ArmPoseTests
         Func<Report, PipelineSim, string?> bound = (r, sim) =>
             r.AnkleAnchorErr > 0.03f ? $"ankle {r.AnkleAnchorErr * 100:F1}cm off its anchor"
             : r.WristGap > 0.16f ? $"wrists {r.WristGap * 100:F0}cm apart"
-            : MathF.Min(r.ElbowFlexL, r.ElbowFlexR) < 60f || MathF.Max(r.ElbowFlexL, r.ElbowFlexR) > 140f ? $"elbows not folded behind the back ({r.ElbowFlexL:F0}°/{r.ElbowFlexR:F0}°)"
+            // Head down the elbows fold 60° and more; lying or sitting the sag between the holds opens them a little (≥ 55°).
+            : MathF.Min(r.ElbowFlexL, r.ElbowFlexR) < 50f || MathF.Max(r.ElbowFlexL, r.ElbowFlexR) > 140f ? $"elbows not folded behind the back ({r.ElbowFlexL:F0}°/{r.ElbowFlexR:F0}°)"
             : r.WristsBehindBackBy < 0.08f || r.WristsBehindBackBy > 0.25f ? $"wrists {r.WristsBehindBackBy * 100:F0}cm behind the lumbar spine"
             : MathF.Min(r.TorsoClearanceL, r.TorsoClearanceR) < 0.07f ? $"forearm {MathF.Min(r.TorsoClearanceL, r.TorsoClearanceR) * 100:F0}cm from the spine"
             : r.MaxGap > 0.03f ? $"joint gap {r.MaxGap * 100:F1}cm" : null;

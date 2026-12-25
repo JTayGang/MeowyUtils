@@ -21,6 +21,7 @@
     <Compile Include="../../Tentacle/TentacleRagdoll.cs" />
     <Compile Include="../../Tentacle/TentacleSkinWrap.cs" />
     <Compile Include="../../Tentacle/TentacleHoldController.cs" />
+    <Compile Include="../../Tentacle/TentacleHeldBody.cs" />
     <Compile Include="../../Tentacle/TentacleGrabRuntime.cs" />
     <Compile Include="*.cs" />
     <Using Include="System.Numerics" />

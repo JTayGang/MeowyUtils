@@ -101,12 +101,12 @@ public sealed class TentacleBodyShape
 /// One strand's collision with the body. Prepare once per frame, Route the guide curve, then the strand calls Resolve after every sub-step.
 public sealed class TentacleBodyCollider : IStrandCollider
 {
-    const int MaxPairs = 192;
+    const int MaxPairs = 24 * TentacleBodyShape.MaxCapsules; // every link against every capsule: none is ever silently dropped
     readonly int[] _link = new int[MaxPairs], _capsule = new int[MaxPairs];
     int _pairs, _freeEnd, _exempt = -1;
     float[] _tube = Array.Empty<float>();
     // Last frame's detour per node, so the route keeps to the side it chose and can only change gradually.
-    Vector3[] _detour = Array.Empty<Vector3>(), _raw = Array.Empty<Vector3>();
+    Vector3[] _detour = Array.Empty<Vector3>(), _raw = Array.Empty<Vector3>(), _offset = Array.Empty<Vector3>();
     TentacleBodyShape? _body;
     Vector3 _root;
 
@@ -115,7 +115,7 @@ public sealed class TentacleBodyCollider : IStrandCollider
     {
         _body = body; _root = root; _exempt = limb;
         _freeEnd = Math.Clamp(freeEnd, 1, nodes);
-        if (_tube.Length != nodes) { _tube = new float[nodes]; _detour = new Vector3[nodes]; _raw = new Vector3[nodes]; }
+        if (_tube.Length != nodes) { _tube = new float[nodes]; _detour = new Vector3[nodes]; _raw = new Vector3[nodes]; _offset = new Vector3[nodes]; }
         for (int i = 0; i < nodes; i++) _tube[i] = baseRadius * TentacleProfile.Taper(i / (nodes - 1f)) * 0.85f;
         _pairs = 0;
     }
@@ -143,21 +143,25 @@ public sealed class TentacleBodyCollider : IStrandCollider
     /// Forgets the route taken so far, for a tentacle that starts afresh.
     public void Reset() => Array.Clear(_detour);
 
-    /// Bends the guide curve round the body. A point deep inside is sent out on the side the tentacle's root is on.
+    const float DetourFade = 0.9f, DetourSmoothing = 0.22f, DetourResponse = 14f, DetourSpeed = 1.2f;
+    const int RoutePasses = 4, CoilTaperNodes = 4;
+
+    /// Bends the guide curve round the body. A point deep inside is sent out on the side the tentacle's root is on. The
+    /// result is continuous in the inputs and in time: every step (push, smoothing, follow) varies smoothly as the body moves,
+    /// so a strand grazing the body cannot flip between two routes on alternate frames.
     public void Route(Vector3[] guide, float floorY, float dt)
     {
         if (_body == null) return;
-        for (int i = 0; i < guide.Length; i++)
+        int n = guide.Length, end = Math.Min(n, _freeEnd);
+        for (int i = 0; i < n; i++)
         {
             _raw[i] = guide[i];
-            if (i > 0 && i < _freeEnd) guide[i] += _detour[i] * 0.9f; // fades once nothing is in the way
+            _offset[i] = i > 0 && i < end ? _detour[i] * DetourFade : default; // fades once nothing is in the way
         }
-        Span<bool> moved = stackalloc bool[guide.Length];
-        const int Passes = 4;
-        for (int pass = 0; pass < Passes; pass++)
+        for (int pass = 0; pass < RoutePasses; pass++)
         {
-            moved.Clear();
-            for (int i = 0; i < guide.Length - 1 && i < _freeEnd; i++)
+            for (int i = 0; i < n; i++) guide[i] = _raw[i] + _offset[i];
+            for (int i = 0; i < n - 1 && i < end; i++)
                 for (int c = 0; c < _body.Count; c++)
                 {
                     ref readonly TentacleBodyShape.Capsule cap = ref _body.Capsules[c];
@@ -174,36 +178,43 @@ public sealed class TentacleBodyCollider : IStrandCollider
                     Vector3 side = TentaclePoseMath.NormalizeOr(TentaclePoseMath.ProjectOnPlane(_root - q, axis), Vector3.UnitX);
                     Vector3 away = Vector3.Lerp(guide[i], guide[i + 1], t) - q;
                     Vector3 dir = TentaclePoseMath.NormalizeOr(away + side * (radius - dist), side);
-                    Push(guide, i, t, dir * (radius - dist), moved);
+                    Push(guide, i, t, dir * (radius - dist));
                 }
-            if (pass == Passes - 1) break;
-            // Spread each bump over its neighbours so the curve goes round the body in an arc, not with a kink.
-            for (int i = 1; i < guide.Length - 1 && i < _freeEnd; i++)
-                if (moved[i - 1] || moved[i] || moved[i + 1])
-                    guide[i] = Vector3.Lerp(guide[i], (guide[i - 1] + guide[i + 1]) * 0.5f, 0.3f);
+            for (int i = 0; i < n; i++) _offset[i] = guide[i] - _raw[i];
+            if (pass == RoutePasses - 1) break;
+            // Spread each bump over its neighbours so the curve goes round the body in an arc, not with a kink. Applied to the
+            // offset everywhere (not only where something was pushed this frame), so it cannot switch on and off.
+            Vector3 previous = _offset[0];
+            for (int i = 1; i < n - 1 && i < end; i++)
+            {
+                Vector3 here = _offset[i];
+                _offset[i] = Vector3.Lerp(here, (previous + _offset[i + 1]) * 0.5f, DetourSmoothing);
+                previous = here;
+            }
         }
-        // However the route changes its mind, the curve only moves so fast: a jump would yank the strand's links with it.
-        float most = 1.2f * Max(dt, 0f);
-        for (int i = 1; i < guide.Length && i < _freeEnd; i++)
+        // The route eases toward what it wants and never faster than DetourSpeed: a jump would yank the strand's links with it.
+        float follow = 1f - Exp(-DetourResponse * Max(dt, 0f)), most = DetourSpeed * Max(dt, 0f);
+        for (int i = 0; i < n; i++)
         {
-            Vector3 change = guide[i] - _raw[i] - _detour[i];
+            Vector3 change = (_offset[i] - _detour[i]) * follow;
             float length = change.Length();
             if (length > most) change *= most / length;
             _detour[i] += change;
-            guide[i] = _raw[i] + _detour[i];
-            if (guide[i].Y < floorY) guide[i].Y = floorY;
+            // Tapered into the coil, which is already laid on the skin, instead of being cut off where it starts.
+            float weight = i == 0 ? 0f : _freeEnd >= n ? 1f : Saturate((_freeEnd - i) / (float)CoilTaperNodes);
+            guide[i] = _raw[i] + _detour[i] * weight;
+            if (i > 0 && i < end && guide[i].Y < floorY) guide[i].Y = floorY;
         }
-        for (int i = Math.Max(1, _freeEnd); i < guide.Length; i++) _detour[i] = default;
     }
 
-    void Push(Vector3[] pts, int i, float t, Vector3 push, Span<bool> moved)
+    void Push(Vector3[] pts, int i, float t, Vector3 push)
     {
         float w0 = i > 0 && i < _freeEnd ? 1f - t : 0f;
         float w1 = i + 1 < _freeEnd && i + 1 < pts.Length ? t : 0f;
         float norm = w0 * w0 + w1 * w1;
         if (norm < 0.04f) return;
-        if (w0 > 0f) { pts[i] += push * (w0 / norm); moved[i] = true; }
-        if (w1 > 0f) { pts[i + 1] += push * (w1 / norm); moved[i + 1] = true; }
+        if (w0 > 0f) pts[i] += push * (w0 / norm);
+        if (w1 > 0f) pts[i + 1] += push * (w1 / norm);
     }
 
     /// The hard contact: whatever the springs and the moving body did, the strand ends the sub-step outside.

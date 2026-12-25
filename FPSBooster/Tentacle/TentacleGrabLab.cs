@@ -42,7 +42,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     bool _lockMovement = true;
     // Whole-body suspension (controller -> body solver -> retargeter, running in the render hook).
     bool _poseCharacter = true;
-    readonly HoldConfig _holdConfig = new();
+    readonly HoldConfig _holdConfig = new() { Motion = HoldMotion.Auto };
     readonly TentacleSuspensionSettings _bodySettings = new();
     readonly TentacleBodyShape _bodyShape = new();
     readonly Vector3[] _bodyJoints = new Vector3[TentacleJoints.Count];
@@ -134,6 +134,15 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.SameLine();
             ImGui.RadioButton("Pull down and pin to the ground##susp", ref style, (int)HoldStyle.PinToGround);
             _holdConfig.Style = (HoldStyle)style;
+            if (_holdConfig.Style == HoldStyle.PinToGround)
+            {
+                string[] groundChoices = ["Roll one (see variety)", "Flat", "Legs raised", "Torso raised on the arms", "Hips raised", "Kneeling", "Hands and knees"];
+                int ground = (int)_holdConfig.GroundShape;
+                if (ImGui.Combo("Ground pose##susp", ref ground, groundChoices, groundChoices.Length)) _holdConfig.GroundShape = (GroundShape)ground;
+                ImGui.SliderFloat("Height above the floor (m)##susp", ref _holdConfig.GroundRaise, 0f, 0.12f, "%.3f");
+                ImGui.SliderFloat("Hip and chest struggle on the ground##susp", ref _holdConfig.GroundStruggle, 0f, 2f, "%.2f");
+                ImGui.TextDisabled("Legs raised needs both ankles held; the other raised and kneeling poses need all four limbs, and some need the arms spread. A pose that cannot be made shows as Flat. Pose variety 0 is always flat unless a pose is chosen here.");
+            }
             ImGui.SliderFloat("Height of the lowest body part above the ground##susp", ref _holdConfig.LiftHeight, 0.0f, 1.6f, "%.2f yalms");
             ImGui.SliderFloat("Lift duration##susp", ref _holdConfig.LiftSeconds, 0.8f, 8f, "%.1f s");
             ImGui.SliderFloat("Grip tightening time##susp", ref _holdConfig.GripSeconds, 0.1f, 1.5f, "%.2f s");
@@ -149,10 +158,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 ImGui.SliderFloat("Chance of wrists overhead##susp", ref _holdConfig.OverheadChance, 0f, 1f, "%.2f");
                 ImGui.SliderFloat("Chance of wrists behind the back (all four limbs held)##susp", ref _holdConfig.BehindBackChance, 0f, 1f, "%.2f");
             }
-            ImGui.TextDisabled("Behind the back hangs the player head down by both ankles with the wrists tied to the small of the back: wrists cannot carry a body without hyper-extending the shoulders, so the legs do. With fewer limbs held the arms stay spread.");
+            ImGui.TextDisabled("Behind the back ties the wrists at the small of the back, in any pose shape. Head down, the legs carry the body; otherwise the coils round the bound forearms also support the back, since bound wrists cannot take weight. It needs both wrists and both ankles; with fewer the arms stay spread.");
             string[] kindChoices = ["Roll one (see variety)", "Upright", "On the back", "On the tummy", "Inverted", "On a side"];
             int kind = _holdConfig.ForceKind is { } k ? (int)k + 1 : 0;
             if (ImGui.Combo("Pose shape (three or more limbs)##susp", ref kind, kindChoices, kindChoices.Length)) _holdConfig.ForceKind = kind == 0 ? null : (LiftArchetype)(kind - 1);
+            string[] legChoices = ["Roll one (see variety)", "Apart", "Together", "Tucked (not while hung by the ankles)"];
+            int legStyle = (int)_holdConfig.LegStyle;
+            if (ImGui.Combo("Leg style (both ankles held)##susp", ref legStyle, legChoices, legChoices.Length)) _holdConfig.LegStyle = (LegStyle)legStyle;
+            string[] motionChoices = ["Roll one (see variety)", "Still", "Sway", "Twirl", "Bounce"];
+            int motion = (int)_holdConfig.Motion;
+            if (ImGui.Combo("Motion while suspended##susp", ref motion, motionChoices, motionChoices.Length)) _holdConfig.Motion = (HoldMotion)motion;
+            ImGui.SliderFloat("Motion strength##susp", ref _holdConfig.MotionStrength, 0f, 2f, "×%.2f");
+            ImGui.SliderFloat("Move on to a new pose every##susp", ref _holdConfig.AutoRerollSeconds, 0f, 30f, _holdConfig.AutoRerollSeconds > 0f ? "%.0f s" : "off");
             ImGui.InputInt("Pose seed (0 = random every time)##susp", ref _holdConfig.PoseSeed);
             if (ImGui.Button("Roll a new pose now##susp")) _holdConfig.RerollRequest++;
             ImGui.SliderFloat("Muscle strength##susp", ref _bodySettings.Muscle, 0.2f, 2.5f, "×%.2f");
@@ -168,6 +185,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             ImGui.Checkbox("Collide with the ground plane under the player##susp", ref _bodySettings.Floor);
             ImGui.SliderFloat("Shoulder girdle follows the arms##susp", ref _bodySettings.Girdle, 0f, 1.25f, "×%.2f");
             ImGui.SliderFloat("Shoulder skin helper follow##susp", ref _bodySettings.ShoulderHelper, 0f, 1f, "%.2f");
+            ImGui.SliderFloat("Knee bone share of the knee bend##susp", ref _bodySettings.KneeBoneShare, 0f, 0.7f, "%.2f");
             ImGui.TextDisabled("Girdle: the clavicles lift and roll back as an arm goes up, and draw back as it reaches behind. Helper: how far n_hkata goes from the clavicle toward the upper arm; 0.5 keeps volume in the deltoid, 1 is the old rigid behaviour.");
             ImGui.Checkbox("Tentacles go round the body##susp", ref _avoidBody);
             if (_avoidBody) ImGui.SliderFloat("Body clearance##susp", ref _bodyClearance, 0.6f, 1.6f, "×%.2f");
@@ -223,8 +241,8 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         if (_lockMovement)
         {
             ImGui.Checkbox("Also block jumping while held##lock", ref _movementInputLock.BlockJump);
-            ImGui.Checkbox("Also block turning with the right mouse button held (left-drag camera orbit still works)##lock", ref _movementInputLock.BlockMouseTurn);
-            ImGui.TextDisabled($"Jump hook: {(_movementInputLock.JumpBlockAvailable ? "installed" : "not installed yet")}, vetoed {_movementInputLock.VetoedJumps} · right-mouse hook: {(_movementInputLock.MouseTurnBlockAvailable ? "installed" : "not installed yet")}, masked {_movementInputLock.MaskedMouseTurnQueries} queries. Hooks are installed the first time movement is stopped.");
+            ImGui.Checkbox("Also keep the character facing the same way while held (the camera still orbits)##lock", ref _movementInputLock.BlockMouseTurn);
+            ImGui.TextDisabled($"Jump hook: {(_movementInputLock.JumpBlockAvailable ? "installed" : "not installed yet")}, vetoed {_movementInputLock.VetoedJumps} · turn block: {(_movementInputLock.MouseTurnBlockAvailable ? "installed" : "not installed yet")}, blocked {_movementInputLock.BlockedTurns} turns. Hooks are installed the first time movement is stopped.");
         }
         ImGui.TextDisabled("Enabled by default. Ground input filtering zeros normal movement/turn axes only when the game's ordinary-input gates are active; flight filtering zeros its directional/vertical/turn axes. Knockbacks, server corrections, scripted displacement, teleports, and separate action inputs remain untouched. Stop Tentacle Grab for emergency release.");
         ImGui.TextWrapped("Restraint: " + RestraintText());
@@ -448,6 +466,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         _running = false;
         _visualLimbPose.ClearRequests();
+        // Lets the body finish settling, after which the render hook stops sampling the skeleton altogether.
+        _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
+        {
+            Enabled = _poseCharacter, Running = false, Hold = _holdConfig.Clone(), Solver = _bodySettings.Clone(), Legs = _legConvention,
+        });
         _movementInputLock.SetLocked(false);
         for (int i = 0; i < DriverCount; i++)
             _drivers[i].Stop();
@@ -522,6 +545,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             bool suppressed = wantLock && _movementInputLock.SetLocked(true);
             if (!wantLock)
                 _movementInputLock.SetLocked(false);
+            _movementInputLock.KeepFacing(player.Address);
 
             // Walk while a tentacle holds, until movement is actually stopped.
             if (_forceWalkWhileHeld && anyHolding && !suppressed)
@@ -552,6 +576,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             Hold = _holdConfig.Clone(),
             Solver = _bodySettings.Clone(),
             Legs = _legConvention,
+            HoldFacing = _lockMovement && _movementInputLock.BlockMouseTurn,
         });
     }
 
@@ -751,7 +776,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={RingCount}+{DriverCount - RingCount} relief");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}, legConvention={_legConvention}");
-        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundRaise:F3}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {
@@ -773,7 +798,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"activation={_activationRadius:F2}, release={_releaseDistance:F2}, rootRadius={_rootRadius:F2}, baseRadius={_baseRadius:F3}, centerlineNodes={CenterlineNodes}");
         sb.AppendLine($"forceWalkWhileHeld={_forceWalkWhileHeld}, walkOverrideActive={_walkOverrideActive}, previousIsWalking={_walkStateBeforeOverride}, walkStatus={_lastWalkStatus}");
         sb.AppendLine($"lockMovement={_lockMovement}, limbsToStopMovement={_holdConfig.MinLimbsToHalt}, movementInputLocked={_movementInputLock.IsLocked}, restraintStatus={RestraintText()}");
-        sb.AppendLine($"movementInputStatus={_movementInputLock.Status}, suppressedWalkFrames={_movementInputLock.SuppressedWalkFrames}, suppressedFlyFrames={_movementInputLock.SuppressedFlyFrames}, blockJump={_movementInputLock.BlockJump}/hooked={_movementInputLock.JumpBlockAvailable}/vetoed={_movementInputLock.VetoedJumps}, blockMouseTurn={_movementInputLock.BlockMouseTurn}/hooked={_movementInputLock.MouseTurnBlockAvailable}/masked={_movementInputLock.MaskedMouseTurnQueries}");
+        sb.AppendLine($"movementInputStatus={_movementInputLock.Status}, suppressedWalkFrames={_movementInputLock.SuppressedWalkFrames}, suppressedFlyFrames={_movementInputLock.SuppressedFlyFrames}, blockJump={_movementInputLock.BlockJump}/hooked={_movementInputLock.JumpBlockAvailable}/vetoed={_movementInputLock.VetoedJumps}, blockMouseTurn={_movementInputLock.BlockMouseTurn}/hooked={_movementInputLock.MouseTurnBlockAvailable}/blocked={_movementInputLock.BlockedTurns}");
         sb.AppendLine($"poseHookAvailable={_visualLimbPose.IsAvailable}, poseFrames={_visualLimbPose.PoseFrames}, poseSkippedFrames={_visualLimbPose.SkippedFrames}, poseStatus={_visualLimbPose.Status}");
         sb.AppendLine("Safety: ground movement hook zeros normal directional/turn axes only when both ordinary-input gates pass; flight hook zeros its directional/vertical/turn axes while restraint is active. This is not a server/forced-motion freeze. GameObject.Position/SetPosition, hitbox, collision, velocity, and physics are not modified.");
         sb.AppendLine("Bone status: " + _boneStatus);

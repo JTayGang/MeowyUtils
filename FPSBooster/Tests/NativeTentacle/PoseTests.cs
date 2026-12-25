@@ -286,6 +286,9 @@ static class PoseTests
         }
 
         Ground();
+        GroundShapes();
+        GroundSpacingStruggleAndVariety();
+        KneeShare();
         Reroll();
     }
 
@@ -296,20 +299,265 @@ static class PoseTests
         const int seeds = 40;
         for (int seed = 1; seed <= seeds; seed++)
         {
-            PipelineSim sim = Hung(seed, Four, 0.85f, 1f, HoldStyle.PinToGround);
+            PipelineSim sim = Pinned(seed, GroundShape.Flat);
             sim.Run(11f);
             Vector3 front = Vector3.Transform(Vector3.UnitZ, sim.Ragdoll.Orientation(3));
             if (front.Y > 0.6f) supine++; else if (front.Y < -0.6f) prone++;
             if (sim.PostedOf(BodyJoint.Pelvis).Y - sim.Player.Position.Y < 0.35f) flat++;
             float e = 0f;
-            for (int i = 0; i < 4; i++) e = MathF.Max(e, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
+            for (int i = 0; i < 4; i++)
+                if (!sim.Controller.Holds[i].TiedToBack) // a wrist tied to the back is held to the body, not to its anchor
+                    e = MathF.Max(e, Vector3.Distance(sim.PostedOf(TentacleHoldController.JointOf(i)), sim.Controller.Holds[i].Anchor));
             if (e < 0.04f) held++;
             miss = MathF.Max(miss, e);
             low = MathF.Min(low, sim.LowestJointY() - sim.Player.Position.Y);
         }
-        T.Check($"pinned to the ground ({seeds} lifts): on the back and on the tummy both turn up", supine >= 6 && prone >= 6, $"{supine} on the back, {prone} on the tummy");
-        T.Check("pinned to the ground: always down on the floor, limbs on their anchors, nothing underground", flat == seeds && held == seeds && low > -0.02f,
+        T.Check($"pinned flat ({seeds} lifts): on the back and on the tummy both turn up", supine >= 6 && prone >= 6, $"{supine} on the back, {prone} on the tummy");
+        T.Check("pinned flat: always down on the floor, limbs on their anchors, nothing underground", flat == seeds && held == seeds && low > -0.02f,
             $"{flat}/{seeds} flat, {held}/{seeds} held (worst miss {miss * 100:F1} cm), lowest {low * 100:F1} cm");
+    }
+
+    static readonly GroundShape[] Shapes = Enum.GetValues<GroundShape>().Where(s => s != GroundShape.Auto).ToArray();
+
+    static PipelineSim Pinned(int seed, GroundShape shape, float scale = 1f, int[]? limbs = null)
+    {
+        PipelineSim sim = Hung(seed, limbs ?? Four, 0.85f, scale, HoldStyle.PinToGround);
+        sim.Controller.Config.GroundShape = shape; // Hung only lets the grips start; nothing has been rolled yet
+        return sim;
+    }
+
+    /// <summary>The farthest any anchored or supported joint is from where the hold wants it, at body scale 1.</summary>
+    static float Stray(PipelineSim sim)
+    {
+        float worst = 0f;
+        foreach (SuspensionHold h in sim.Controller.Holds)
+            if (h.Active && !h.TiedToBack) worst = MathF.Max(worst, Vector3.Distance(sim.PostedOf(h.Joint), h.Anchor) / sim.Metrics.Scale);
+        return worst;
+    }
+
+    /// <summary>The largest one-frame turn of any body bone while running.</summary>
+    static float Turn(PipelineSim sim, float seconds)
+    {
+        float worst = 0f;
+        TentacleModelPose previous = sim.Work.Clone();
+        for (int f = 0; f < (int)(seconds * 60f); f++)
+        {
+            sim.Step();
+            foreach (int b in sim.Body.Rig.Bone) worst = MathF.Max(worst, TentaclePoseMath.AngleBetween(previous.Rotation[b], sim.Work.Rotation[b]));
+            previous = sim.Work.Clone();
+        }
+        return worst / Rad;
+    }
+
+    /// <summary>Whether the body shows the thing each shape is named for.</summary>
+    static bool Shows(PipelineSim sim, GroundShape shape)
+    {
+        float Y(BodyJoint j) => (sim.PostedOf(j).Y - sim.Player.Position.Y) / sim.Metrics.Scale;
+        float pelvis = Y(BodyJoint.Pelvis), chest = Y(BodyJoint.Chest);
+        float ankles = MathF.Min(Y(BodyJoint.AnkleL), Y(BodyJoint.AnkleR)), knees = MathF.Max(Y(BodyJoint.KneeL), Y(BodyJoint.KneeR));
+        return shape switch
+        {
+            GroundShape.Flat => pelvis < 0.35f && chest < 0.3f,
+            GroundShape.LegsRaised => ankles > 0.6f && pelvis > 0.2f && chest < pelvis && chest < 0.3f,
+            GroundShape.TorsoRaised => chest > 0.25f && pelvis < 0.25f,
+            GroundShape.HipsRaised => pelvis > 0.25f && chest < pelvis && ankles < 0.17f,
+            GroundShape.Kneeling => chest > 0.5f && pelvis > 0.25f && knees < 0.15f,
+            GroundShape.HandsAndKnees => pelvis > 0.25f && chest > 0.25f && knees < 0.19f,
+            _ => false,
+        };
+    }
+
+    static void GroundShapes()
+    {
+        const int seeds = 30;
+        foreach (GroundShape shape in Shapes)
+        {
+            int shown = 0, rolled = 0;
+            float stray = 0f, low = 9f;
+            for (int seed = 1; seed <= seeds; seed++)
+            {
+                PipelineSim sim = Pinned(seed, shape, seed % 3 == 0 ? 0.7f : seed % 3 == 1 ? 1f : 1.3f);
+                sim.Run(12f);
+                if (sim.Controller.Pose.Ground == shape) rolled++;
+                if (Shows(sim, shape)) shown++;
+                stray = MathF.Max(stray, Stray(sim));
+                low = MathF.Min(low, sim.LowestJointY() - sim.Player.Position.Y);
+            }
+            T.Check($"ground shape {shape}: {seeds} pins across three sizes take the shape and reach it", rolled == seeds && shown == seeds && stray < 0.1f && low > -0.02f,
+                $"{shown}/{seeds} show it, farthest from its hold {stray * 100:F1} cm, lowest {low * 100:F1} cm");
+        }
+
+        var seen = new Dictionary<GroundShape, int>();
+        int still = 0;
+        for (int seed = 1; seed <= 120; seed++)
+        {
+            PipelineSim sim = Pinned(seed, GroundShape.Auto);
+            sim.Run(1.2f);
+            GroundShape g = sim.Controller.Pose.Ground;
+            seen[g] = seen.GetValueOrDefault(g) + 1;
+            var plain = Hung(seed, Four, 0f, 1f, HoldStyle.PinToGround);
+            plain.Run(1.2f);
+            if (plain.Controller.Pose.Ground == GroundShape.Flat) still++;
+        }
+        T.Check("rolled ground pins: every shape turns up (120 pins)", Shapes.All(s => seen.GetValueOrDefault(s) >= 5), string.Join(", ", seen));
+        T.Check("rolled ground pins: variety 0 is always flat", still == 120, $"{still}/120");
+
+        PipelineSim two = Pinned(3, GroundShape.Kneeling, 1f, new[] { 0, 1 });
+        two.Run(6f);
+        T.Check("a shape the held limbs cannot make shows as flat", two.Controller.Pose.Ground == GroundShape.Flat, two.Controller.Pose.ToString());
+
+        // Changing shape while down goes back up through standing; sliding straight across used to wring the body.
+        float turn = 0f, lost = 0f, dropped = 0f, far = 0f;
+        foreach (GroundShape a in Shapes)
+            foreach (GroundShape b in Shapes)
+            {
+                if (a == b) continue;
+                for (int seed = 3; seed <= 6; seed += 3)
+                {
+                    PipelineSim sim = Pinned(seed, a);
+                    sim.Run(9f);
+                    sim.Controller.Config.GroundShape = b;
+                    sim.Controller.Config.RerollRequest++;
+                    turn = MathF.Max(turn, Turn(sim, 15f));
+                    far = MathF.Max(far, Stray(sim));
+                    sim.Holding[seed % 4] = false;
+                    lost = MathF.Max(lost, Turn(sim, 6f));
+                    Array.Clear(sim.Holding);
+                    dropped = MathF.Max(dropped, Turn(sim, 6f));
+                }
+            }
+        T.Check("changing ground shape while pinned arrives from every shape to every other, without a snap", far < 0.1f && turn < 40f,
+            $"farthest from its hold {far * 100:F1} cm, worst {turn:F1}°/frame");
+        // The limit on a lost grip leaves room for a hand striking the floor as a kneeling body drops.
+        T.Check("losing a grip and then letting go of a ground shape do not snap the body", lost < 50f && dropped < 40f,
+            $"grip lost {lost:F1}°/frame, released {dropped:F1}°/frame");
+    }
+
+    static void GroundSpacingStruggleAndVariety()
+    {
+        // Ankles and knees keep apart, even with the splay turned right down.
+        float ankles = 9f, knees = 9f;
+        foreach (GroundShape shape in Shapes)
+            for (int seed = 1; seed <= 8; seed++)
+            {
+                PipelineSim sim = Pinned(seed, shape);
+                sim.Controller.Config.Splay = 0f;
+                sim.Run(10f);
+                ankles = MathF.Min(ankles, Vector3.Distance(sim.PostedOf(BodyJoint.AnkleL), sim.PostedOf(BodyJoint.AnkleR)));
+                knees = MathF.Min(knees, Vector3.Distance(sim.PostedOf(BodyJoint.KneeL), sim.PostedOf(BodyJoint.KneeR)));
+            }
+        T.Check("ground pins keep the ankles and knees apart with no splay at all", ankles > 0.4f && knees > 0.14f,
+            $"ankles ≥{ankles * 100:F0} cm, knees ≥{knees * 100:F0} cm");
+
+        // Struggling shows in the hips and chest; with it off the body rests.
+        foreach (GroundShape shape in Shapes)
+        {
+            float Travel(float struggle)
+            {
+                PipelineSim sim = Pinned(5, shape);
+                sim.Settings.Struggle = struggle;
+                sim.Run(8f);
+                Vector3 pelvis = sim.PostedOf(BodyJoint.Pelvis), chest = sim.PostedOf(BodyJoint.Chest);
+                float most = 0f;
+                for (int f = 0; f < 480; f++)
+                {
+                    sim.Step();
+                    most = MathF.Max(most, MathF.Max(Vector3.Distance(pelvis, sim.PostedOf(BodyJoint.Pelvis)), Vector3.Distance(chest, sim.PostedOf(BodyJoint.Chest))));
+                }
+                return most;
+            }
+            float calm = Travel(0f), fighting = Travel(0.3f);
+            T.Check($"ground pin {shape}: the default struggle visibly heaves the hips or chest", fighting > 0.05f && calm < 0.02f,
+                $"{fighting * 100:F1} cm struggling, {calm * 100:F1} cm calm");
+        }
+
+        // Height above the floor is what the setting says.
+        float LowestAt(float raise)
+        {
+            PipelineSim sim = Pinned(2, GroundShape.Flat);
+            sim.Controller.Config.GroundRaise = raise;
+            sim.Settings.Struggle = 0f;
+            sim.Run(10f);
+            return sim.PostedOf(BodyJoint.Pelvis).Y - sim.Player.Position.Y;
+        }
+        float bare = LowestAt(0f), raised = LowestAt(0.045f);
+        T.Check("ground pins sit above the bare floor by the height setting", raised - bare > 0.03f && raised - bare < 0.06f, $"pelvis {bare * 100:F1} → {raised * 100:F1} cm");
+
+        // The distinct ways of being on hands and knees all come up and all differ.
+        var ways = new Dictionary<int, Vector3>();
+        for (int seed = 1; seed <= 60; seed++)
+        {
+            PipelineSim sim = Pinned(seed, GroundShape.HandsAndKnees);
+            sim.Run(10f);
+            int way = Math.Clamp((int)(sim.Controller.Pose.GroundStyle * 5f), 0, 4);
+            if (ways.ContainsKey(way)) continue;
+            float Y(BodyJoint j) => sim.PostedOf(j).Y - sim.Player.Position.Y;
+            ways[way] = new Vector3(Y(BodyJoint.Chest), MathF.Max(Y(BodyJoint.WristL), Y(BodyJoint.WristR)), Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.PostedOf(BodyJoint.AnkleL)));
+        }
+        T.Check("hands and knees: all five ways turn up", ways.Count == 5, $"{ways.Count}/5");
+
+        // Raised hips go both ways up.
+        var up = new HashSet<LiftArchetype>();
+        for (int seed = 1; seed <= 20; seed++)
+        {
+            PipelineSim sim = Pinned(seed, GroundShape.HipsRaised);
+            sim.Run(1.2f);
+            up.Add(sim.Controller.Pose.Kind);
+        }
+        T.Check("hips raised: rolls face up and face down", up.Contains(LiftArchetype.OnBack) && up.Contains(LiftArchetype.OnTummy), string.Join(", ", up));
+    }
+
+    static void KneeShare()
+    {
+        // Which skeletons have a knee bone to share with.
+        foreach (var (layout, has) in new[] { (LegLayout.RueLive, true), (LegLayout.KneeCalfPair, true), (LegLayout.ThighHelper, false), (LegLayout.Standard, false) })
+        {
+            var h = SyntheticHumanoid.Create(layout: layout);
+            bool ok = h.Resolve(LegConvention.Auto, out string why);
+            T.Check($"{layout} legs: the knee bend is {(has ? "shared with the knee bone" : "left at the one knee bone")}",
+                ok && (h.Rig.KneeBoneL >= 0) == has && (h.Rig.KneeBoneR >= 0) == has, ok ? h.Rig.Report : why);
+        }
+
+        foreach (LegLayout layout in new[] { LegLayout.RueLive, LegLayout.KneeCalfPair })
+        {
+            float shareLo = 9f, shareHi = 0f, drift = 0f, most = 0f;
+            foreach (GroundShape shape in new[] { GroundShape.Kneeling, GroundShape.HandsAndKnees, GroundShape.HipsRaised, GroundShape.LegsRaised })
+                for (int seed = 1; seed <= 6; seed++)
+                {
+                    var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f), 1f, layout);
+                    var c = sim.Controller.Config;
+                    c.Style = HoldStyle.PinToGround; c.PoseSeed = seed; c.GroundShape = shape;
+                    sim.Run(0.4f);
+                    foreach (int l in Four) sim.Holding[l] = true;
+                    sim.Run(10f);
+
+                    TentacleModelPose Posed(float share)
+                    {
+                        TentacleModelPose pose = sim.Anim.Clone();
+                        sim.Map.Apply(pose, sim.Anim, sim.Ragdoll, sim.Animation, sim.Player.Rotation, Vector3.One, 1f, kneeShare: share);
+                        return pose;
+                    }
+                    TentacleModelPose single = Posed(0f), shared = Posed(sim.Settings.KneeBoneShare);
+                    foreach (string side in new[] { "_l", "_r" })
+                    {
+                        int hip = sim.Body.Find("j_asi_a" + side), knee = sim.Body.Find("j_asi_b" + side), calf = sim.Body.Find("j_asi_c" + side);
+                        // How far a bone has turned against its parent, compared with the animation.
+                        float Bend(int bone, int parent) => TentaclePoseMath.AngleBetween(
+                            Quaternion.Conjugate(sim.Anim.Rotation[parent]) * sim.Anim.Rotation[bone],
+                            Quaternion.Conjugate(shared.Rotation[parent]) * shared.Rotation[bone]);
+                        float upper = Bend(knee, hip), lower = Bend(calf, knee);
+                        int ankle = sim.Body.Find("j_asi_d" + side);
+                        drift = MathF.Max(drift, Vector3.Distance(single.Position[ankle], shared.Position[ankle]));
+                        if (upper + lower < 30f * Rad) continue;
+                        most = MathF.Max(most, upper + lower);
+                        shareLo = MathF.Min(shareLo, upper / (upper + lower));
+                        shareHi = MathF.Max(shareHi, upper / (upper + lower));
+                    }
+                }
+            T.Check($"{layout}: a little under half of a deep knee bend is made at the knee bone", shareLo > 0.42f && shareHi < 0.48f && most > 90f * Rad,
+                $"share {shareLo:F2} to {shareHi:F2}, bends up to {most / Rad:F0}°");
+            T.Check($"{layout}: sharing the bend leaves the ankles where the grips have them", drift < 0.008f, $"moved {drift * 100:F2} cm at most");
+        }
     }
 
     static void Reroll()

@@ -32,6 +32,12 @@ sealed class PipelineSim
     public int Resets;
     public float MaxAnchorStep;
     public readonly bool[] Holding = new bool[4];
+    /// <summary>As the plugin's render hook does it: keep the drawn body facing the way it was while movement is stopped.</summary>
+    public bool HoldFacing;
+    /// <summary>External pins, composed with the hold's own as the render hook does.</summary>
+    public HeldBodyInputs? ExtraPins;
+    private readonly SuspensionHold[] _composed = new SuspensionHold[TentacleHoldController.HoldCount + HeldBodyInputs.MaxPins];
+    FacingLatch _facing;
     private readonly Vector3[] _prevAnchors = new Vector3[4];
     private readonly bool[] _hadAnchor = new bool[4];
 
@@ -67,7 +73,8 @@ sealed class PipelineSim
     {
         Time += Dt;
         if (Animate != null) Anim = Animate(Time);
-        Map.Sample(Anim, Player.Position, Player.Rotation, Vector3.One, Animation);
+        Quaternion facing = _facing.Update(Dt, Player.Rotation, Player.Position, HoldFacing && (Controller.MovementLocked || Controller.Phase == HoldPhase.Releasing), Controller.Active);
+        Map.Sample(Anim, Player.Position, facing, Vector3.One, Animation);
         Span<LimbHoldInput> input = stackalloc LimbHoldInput[4];
         Span<Vector3> ends = stackalloc Vector3[4];
         for (int i = 0; i < 4; i++)
@@ -77,7 +84,8 @@ sealed class PipelineSim
         }
         Span<Vector3> animated = stackalloc Vector3[4];
         for (int i = 0; i < 4; i++) animated[i] = AnimWorld(TentacleHoldController.JointOf(i));
-        Controller.Update(Dt, Player, Metrics, input, ends, animated);
+        Controller.Struggle = Settings.Struggle;
+        Controller.Update(Dt, new PlayerFrame { Position = Player.Position, Rotation = facing }, Metrics, input, ends, animated);
 
         for (int i = 0; i < 4; i++)
         {
@@ -100,11 +108,12 @@ sealed class PipelineSim
 
         Controller.Influence.CopyTo(Ragdoll.Influence);
         if (FullBodyAlways) Array.Fill(Ragdoll.Influence, 1f);
-        Ragdoll.Step(Dt, Animation, Controller.Holds, Player.Position.Y, Controller.LimpScale, Settings);
+        int holds = ExtraPins?.Compose(Controller.Holds, _composed) ?? 0;
+        Ragdoll.Step(Dt, Animation, ExtraPins == null ? Controller.Holds : _composed.AsSpan(0, holds), Player.Position.Y + Controller.FloorLift, Controller.LimpScale, Settings);
         MaxGap = MathF.Max(MaxGap, Ragdoll.MaxJointGap());
         Resets = Ragdoll.Resets;
         Work.CopyTransformsFrom(Anim);
-        Map.Apply(Work, Anim, Ragdoll, Animation, Player.Rotation, Vector3.One, Controller.BlendWeight);
+        Map.Apply(Work, Anim, Ragdoll, Animation, Player.Rotation, Vector3.One, Controller.BlendWeight, sampledRotation: facing);
         for (int i = 0; i < PostedWorld.Length; i++) PostedWorld[i] = ToWorld(Work.Position[Body.Rig.Bone[i]]);
     }
 

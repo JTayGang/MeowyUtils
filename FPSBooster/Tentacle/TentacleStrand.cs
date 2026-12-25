@@ -57,7 +57,7 @@ public sealed class VerletStrand3
 
     Vector3 _startFrom, _startTo, _endFrom, _endTo;
     float _lastH = SubstepSeconds;
-    bool _anchored;
+    bool _anchored, _endWasPinned;
 
     public VerletStrand3(int nodeCount)
     {
@@ -76,6 +76,7 @@ public sealed class VerletStrand3
         _startFrom = _startTo = _endFrom = _endTo = at;
         _lastH = SubstepSeconds;
         _anchored = false;
+        _endWasPinned = false;
     }
 
     /// Puts every node on the pose, at rest.
@@ -92,7 +93,8 @@ public sealed class VerletStrand3
     public void SetEnds(Vector3 start, Vector3 end)
     {
         if (!_anchored) { _startFrom = start; _endFrom = end; _anchored = true; }
-        else { _startFrom = _startTo; _endFrom = _endTo; }
+        // A tip that was free last step is pinned from wherever it actually is, not from a target it may never have reached.
+        else { _startFrom = _startTo; _endFrom = _endWasPinned ? _endTo : Pos[Count - 1]; }
         _startTo = start; _endTo = end;
     }
 
@@ -135,6 +137,7 @@ public sealed class VerletStrand3
             float k = (s + 1f) / steps;
             Substep(h, Vector3.Lerp(_startFrom, _startTo, k), Vector3.Lerp(_endFrom, _endTo, k));
         }
+        _endWasPinned = PinEnd;
     }
 
     void Substep(float h, Vector3 start, Vector3 end)

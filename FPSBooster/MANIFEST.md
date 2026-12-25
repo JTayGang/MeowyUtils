@@ -1,3 +1,87 @@
+# FPSBooster 0.3.0.156 — Tentacle Grab: ground-pin adjustments
+
+## Changed
+
+- Knee bone share of the knee bend defaults to 0.45.
+- Ankles and knees have a minimum spacing on the ground, whatever the splay.
+- Ground pins sit 4.5 cm above the bare floor ("Height above the floor").
+- Legs raised is a low hang: hips and legs up, shoulders and head down.
+- Torso raised: a laid-back sit on the back (knees sometimes drawn up); a higher push-up face down.
+- Hips raised rolls face down as well, and holds the chest as well as the hips.
+- Hands and knees has five ways: tabletop, stride, sat back, reared up, one arm hauled.
+
+## Added
+
+- Ground struggle: bursts that heave and wrench the hip and chest supports ("Hip and chest struggle on the ground"; none when Struggle is 0).
+
+## Validation
+
+- Headless: 307 passed, 0 failed.
+- The plugin was not built (no Dalamud SDK). A per-file compile without the game libraries showed no new kind of error; ImGui calls are not type-checked by that.
+- Not seen in game. Poses were judged from stick figures on a synthetic skeleton.
+- Known: rare resting elbow jitter in legs raised (1 of 60 seeds).
+
+# FPSBooster 0.3.0.155 — Tentacle Grab: knee bend shared between two bones
+
+## Changed
+
+- Where the calf bone (j_asi_c) is the knee hinge and j_asi_b sits beside it, j_asi_b now takes 33% of the bend ("Knee bone share of the knee bend" slider). The leg is trimmed and swung slightly at the hip so the ankle stays on its grip. The rig report names the bone as kneeBone=.
+
+## Validation
+
+- Headless: 297 passed, 0 failed, including the share at each bone and ankle position against a single hinge.
+- The plugin was not built (no Dalamud SDK), and the knees have not been seen in game.
+
+# FPSBooster 0.3.0.154 — Tentacle Grab: ground poses
+
+## Added
+
+- Ground-pin shapes: flat (as before), legs raised, torso raised on the arms, hips raised, kneeling, hands and knees. Rolled by pose variety (variety 0 stays flat) or forced with "Ground pose". The shape is chosen before the arms; arm style is then fitted to it.
+- Soft supports for those shapes at the hips, back or chest, and knees (`Holds` grew from 5 to 8 slots). An `IHeldBody` tether on a supported joint replaces the support.
+- Changing shape or facing while pinned (re-pose, or a tentacle arriving late) hauls the body back to standing and pins it again, about 5 s. A lost grip does not: the body keeps its shape if it can, else sags flat facing the same way.
+- Switching between lift and pin mid-hold rolls a new pose.
+
+## Fixes
+
+- Bones could flip in one frame while the body faded back to its animation, when near half a turn from it. Applies to lifts as well as pins.
+
+## Removed
+
+- The "Shove" button (`IHeldBody.Nudge` remains) and the "Shake" motion. A given pose seed may now roll a different motion.
+
+## Validation
+
+- Headless: 289 passed, 0 failed, including new ground-shape tests on a synthetic skeleton.
+- The full plugin was not built (no Dalamud SDK). A per-file compile of its sources without the game libraries, before and after, showed no new kind of error; ImGui calls are not type-checked by that.
+- Not checked in game: how any of the poses look on a real character, the tentacles on them, or the new dropdown.
+- Known: a rare elbow or knee flicker at rest, and in stress runs 1 of 90 mid-hold switches from pin to lift did not reach its anchors.
+
+# FPSBooster 0.3.0.153 — Tentacle Grab: arms, orientations, jitter, input blocking, variety
+
+## Fixes
+
+- Arms behind the back no longer cross. With both wrists gripped the elbows and wrists are kept on their own sides of the chest (never tighter than the animation has them), tied elbows have a resting place out and back, and the forearms collide as capsules.
+- Behind the back now works in every pose shape, and while pinned to the ground. Hung head down it is unchanged; otherwise a soft support on the middle of the back (where the forearm coils are) carries or holds down the torso.
+- Tentacle snapping: state changes (reach, hold, release) ease from where the strand physically is; release no longer jumps straight to idle (the retract had never played); a tip being pinned starts from where it is.
+- Tentacle jitter near the body: the detour is now continuous in time and input, and no capsule pairs are dropped.
+- Jump key: the Jump keybind is polled through `InputData`, not `ActionManager`; those queries are now answered "no" while locked.
+- Right-mouse turning: the button is hidden from walk/flight input reads, `SetRotation` on the local player is ignored while it is held, facing is restored each tick, and the drawn body keeps its facing regardless. The camera still orbits.
+- Re-rolling a pose in the air turns the anchors together and changes arm styles by way of the sides, instead of wringing the body until it snapped through.
+- After Stop, the render hook goes idle once the body settles (it used to keep sampling the skeleton every frame).
+
+## Added
+
+- Leg styles (apart, together, tucked), motion while suspended (still, sway, twirl, bounce, shake), optional timed re-pose, overhead arms when pinned.
+- `IHeldBody` (`Tentacle/TentacleHeldBody.cs`): `Nudge` a joint or `SetPin`/`ClearPin` a trunk joint from other systems.
+
+## Validation
+
+- **[Passed]** Headless suite: 278 checks.
+- **[Passed]** Type-check of the plugin sources against the Dalamud 15.0.4.3 distribution assemblies. The D3D/Penumbra files were replaced by signature stubs (no NuGet access), so this is not a full Release build.
+- **[Not run]** In game. The new input hooks and the turn blocking in particular need confirmation there.
+
+---
+
 # FPSBooster 0.3.0.152 — consolidate Tentacle Grab source units
 
 ## Source organization

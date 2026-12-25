@@ -21,6 +21,8 @@ public sealed class TentacleSuspensionSettings
     public float Girdle = 1f;
     /// How much of the upper arm's change the shoulder skin helper (n_hkata) takes over the clavicle: 0.5 = half way, 1 = rigid with the arm.
     public float ShoulderHelper = 1f;
+    /// Share of the knee bend done at the knee bone (j_asi_b); the calf bone below it does the rest.
+    public float KneeBoneShare = 0.45f;
     /// How tightly a segment with influence below 1 follows the animation (natural frequency squared, 1/s²).
     public float Tracking = 1500f;
 }
@@ -107,15 +109,31 @@ public sealed class TentacleRagdoll
     struct Contact { public int Seg; public Vector3 Local; public float MinY; public bool Hit; }
     struct Pair { public int A, B; public Vector3 LocalA, LocalB; public float Min; }
     struct Pin { public int Seg; public Vector3 Local, Anchor; public float Compliance; public int Joint; public int TieSeg; public Vector3 TieLocal; }
+    /// What keeps the two arms on their own sides while both wrists are gripped; see PrepareArmGuard.
+    struct ArmGuard
+    {
+        public bool Active, Tied;
+        public float ElbowGap, WristGap, ForearmGap; // metres; the first two are signed, left minus right along the chest's left
+        public float Outward;                        // +1 or -1: which way the chest frame's X points relative to the character's left
+        public Vector3 PoleL, PoleR;                 // where tied elbows like to rest, in the chest segment's frame
+        public float PoleCompliance;
+    }
+    ArmGuard _arms;
+    float _tiedBlend; // eases the guard between "arms bound" and "arms free to the sides", so neither switches in one frame
 
     readonly Body[] _b = new Body[Segments];
     readonly JointState[] _j = new JointState[Segments];
     readonly Contact[] _contacts = new Contact[22];
     readonly Pair[] _pairs = new Pair[24];
-    readonly Pin[] _pins = new Pin[8];
+    readonly Pin[] _pins = new Pin[TentacleHoldController.HoldCount + HeldBodyInputs.MaxPins];
     readonly Vector3[] _tieCarrot = new Vector3[TentacleJoints.Count];   // where each tied wrist is being held on the lumbar segment, still on its way to the back
     readonly bool[] _tieHas = new bool[TentacleJoints.Count];
-    const float TieSpeed = 1.4f;   // metres per second at body scale 1
+    readonly bool[] _tieRoundabout = new bool[TentacleJoints.Count];   // this wrist is coming from too high or too far forward to go straight
+    const float TieSpeed = 1.0f;   // metres per second at body scale 1
+    // A pin on the torso rather than a limb end starts where the body is and travels to its anchor, like a tie.
+    readonly Vector3[] _bodyCarrot = new Vector3[TentacleJoints.Count];
+    readonly bool[] _bodyHas = new bool[TentacleJoints.Count];
+    const float SupportSpeed = 1.6f, SupportCompliance = 1f / 9000f; // m/N: a few centimetres of sag under a whole body
     readonly float[] _load = new float[TentacleJoints.Count];
     int _pairCount, _pinCount;
     // Shoulder girdle, per side: how far the clavicle has rotated from the animation (elevation, protraction), its pivot in
@@ -176,6 +194,18 @@ public sealed class TentacleRagdoll
     }
 
     /// Advances the body. holds anchors and floorY are world values.
+    /// Adds a velocity at a joint: most of it to the segment that joint begins (or ends), half as much to the one above it,
+    /// so a shove spreads through the body instead of spiking one bone. Ignored until the solver has a pose.
+    public void Nudge(BodyJoint joint, Vector3 velocity)
+    {
+        if (!Initialized) return;
+        int j = (int)joint;
+        int seg = j is 8 or 9 or 10 or 11 or 14 or 15 or >= 16 ? j - 2 : j;
+        if ((uint)seg >= (uint)Segments) return;
+        _b[seg].V += velocity;
+        if (ParentOf[seg] >= 0) _b[ParentOf[seg]].V += velocity * 0.5f;
+    }
+
     public void Step(float dt, RagdollAnimation anim, ReadOnlySpan<SuspensionHold> holds, float floorY, float limpScale,
         TentacleSuspensionSettings s)
     {
@@ -194,7 +224,7 @@ public sealed class TentacleRagdoll
         int substeps = Math.Clamp((int)Ceiling(dt * Math.Clamp(s.SubstepHz, 240, 2400)), 2, 48);
         float h = dt / substeps;
         float held = Prepare(anim, holds, floorY, limpScale, s, dt);
-        Span<float> force = stackalloc float[8];
+        Span<float> force = stackalloc float[_pins.Length];
         force.Clear();
 
         for (int step = 0; step < substeps; step++)
@@ -210,6 +240,7 @@ public sealed class TentacleRagdoll
             ArmTwist(h, anim);
             Track(h, s);
             Collide();
+            GuardArms(h);
             for (int pass = 0; pass < 2; pass++)
             {
                 Joints(h, pass == 1);
@@ -286,6 +317,7 @@ public sealed class TentacleRagdoll
     void Reset(RagdollAnimation a)
     {
         Array.Clear(_tieHas);
+        Array.Clear(_bodyHas);
         for (int i = 0; i < Segments; i++)
         {
             ref Body b = ref _b[i];
@@ -294,6 +326,7 @@ public sealed class TentacleRagdoll
             b.V = b.W = Vector3.Zero;
         }
         Array.Clear(_load);
+        _tiedBlend = 0f;
         Array.Clear(_girdle);
         PlaceSocket(0);
         PlaceSocket(1);
@@ -304,7 +337,7 @@ public sealed class TentacleRagdoll
     float Prepare(RagdollAnimation a, ReadOnlySpan<SuspensionHold> holds, float floorY, float limpScale, TentacleSuspensionSettings s, float dt)
     {
         _pinCount = 0;
-        Span<bool> tiedNow = stackalloc bool[TentacleJoints.Count];
+        Span<bool> tiedNow = stackalloc bool[TentacleJoints.Count], bodyNow = stackalloc bool[TentacleJoints.Count];
         float held = 0f;
         foreach (SuspensionHold hold in holds)
         {
@@ -320,6 +353,16 @@ public sealed class TentacleRagdoll
                 Seg = seg, Local = onTail ? _b[seg].Tail : _b[seg].Head, Anchor = hold.Anchor - a.Origin, Joint = j,
                 Compliance = (1f - grip) * (1f - grip) * 0.002f, TieSeg = -1,
             };
+            if (!onTail)
+            {
+                if (!_bodyHas[j]) { _bodyCarrot[j] = Point(seg, pin.Local); _bodyHas[j] = true; }
+                Vector3 toward = pin.Anchor - _bodyCarrot[j];
+                float length = toward.Length(), limit = SupportSpeed * _scale * dt;
+                _bodyCarrot[j] = length > limit && length > 1e-6f ? _bodyCarrot[j] + toward * (limit / length) : pin.Anchor;
+                pin.Anchor = _bodyCarrot[j];
+                pin.Compliance = Max(pin.Compliance, SupportCompliance); // it gives a little, like the coil it stands for
+                bodyNow[j] = true;
+            }
             if (hold.TiedToBack && TentaclePoseMath.IsFinite(hold.TieOffset))
             {
                 // The tie starts at the wrist's own place on the lumbar segment and draws it to the back at a limited speed, so
@@ -330,10 +373,20 @@ public sealed class TentacleRagdoll
                     Vector3 wrist = _b[seg].X + Vector3.Transform(pin.Local, _b[seg].Q);
                     _tieCarrot[j] = Vector3.Transform(wrist - _b[1].X, Quaternion.Conjugate(_b[1].Q));
                     _tieHas[j] = true;
+                    // A straight line from overhead (or from in front) to the small of the back runs through the shoulder
+                    // and ribs, and the arm flips over on the way. Such a wrist goes out to the side first, then round.
+                    _tieRoundabout[j] = _tieCarrot[j].Y > target.Y + 0.28f * _scale || _tieCarrot[j].Z > target.Z + 0.45f * _scale;
                 }
-                Vector3 toward = target - _tieCarrot[j];
+                Vector3 goal = target;
+                if (_tieRoundabout[j])
+                {
+                    float side = j == (int)BodyJoint.WristL ? 1f : -1f;
+                    goal = new Vector3(target.X + side * 0.45f * _scale, target.Y + 0.08f * _scale, target.Z * 0.4f);
+                    if (Vector3.Distance(goal, _tieCarrot[j]) < 0.08f * _scale) _tieRoundabout[j] = false;
+                }
+                Vector3 toward = goal - _tieCarrot[j];
                 float length = toward.Length(), limit = TieSpeed * _scale * dt;
-                _tieCarrot[j] = length > limit && length > 1e-6f ? _tieCarrot[j] + toward * (limit / length) : target;
+                _tieCarrot[j] = length > limit && length > 1e-6f ? _tieCarrot[j] + toward * (limit / length) : goal;
                 Vector3 carrot = _tieCarrot[j];
                 tiedNow[j] = true;
                 pin.TieSeg = 1;
@@ -342,7 +395,10 @@ public sealed class TentacleRagdoll
             _pins[_pinCount++] = pin;
         }
         for (int j = 0; j < tiedNow.Length; j++)
+        {
             if (!tiedNow[j]) _tieHas[j] = false;   // a tie that was let go starts afresh next time
+            if (!bodyNow[j]) _bodyHas[j] = false;
+        }
 
         // Joint ranges: anatomical, widened to whatever the animation itself is doing.
         const float rad = PI / 180f;
@@ -363,7 +419,101 @@ public sealed class TentacleRagdoll
 
         PrepareContacts(a, floorY);
         PreparePairs(a);
+        PrepareArmGuard(a, dt);
         return held;
+    }
+
+    /// With both wrists gripped the elbows are still free to swivel about the shoulder-to-wrist lines, and nothing in the
+    /// joint limits or the point-sphere pairs knows left from right: gravity can swing them past each other into an X, and
+    /// the pairs then push them further across. This records the side-to-side gaps to hold, never tighter than the
+    /// animation itself has them, and for arms tied behind the back a comfortable place for each elbow.
+    void PrepareArmGuard(RagdollAnimation a, float dt)
+    {
+        _arms = default;
+        float gripL = 0f, gripR = 0f;
+        bool tiedL = false, tiedR = false;
+        for (int p = 0; p < _pinCount; p++)
+        {
+            ref Pin pin = ref _pins[p];
+            float grip = 1f - Sqrt(pin.Compliance / 0.002f);
+            if (pin.Joint == (int)BodyJoint.WristL) { gripL = grip; tiedL = pin.TieSeg >= 0; }
+            else if (pin.Joint == (int)BodyJoint.WristR) { gripR = grip; tiedR = pin.TieSeg >= 0; }
+        }
+        bool tied = tiedL && tiedR;
+        float toward = tied ? 1f : 0f, most = dt / 0.6f;
+        _tiedBlend += Math.Clamp(toward - _tiedBlend, -most, most);
+        if (gripL <= 0f || gripR <= 0f) return; // one free arm may cross the body as it likes
+
+        Vector3 chestX = Vector3.Transform(Vector3.UnitX, a.Frame[3]);
+        float across = Vector3.Dot(a.Joint[(int)BodyJoint.ShoulderL] - a.Joint[(int)BodyJoint.ShoulderR], chestX);
+        float sign = across < 0f ? -1f : 1f;
+        Vector3 left = chestX * sign;
+        float Animated(BodyJoint l, BodyJoint r) => Vector3.Dot(a.Joint[(int)l] - a.Joint[(int)r], left);
+
+        float grip01 = Min(gripL, gripR);
+        _arms.Active = true;
+        _arms.Tied = _tiedBlend > 0.001f;
+        _arms.Outward = sign;
+        // Elbows of tied arms sit about as wide as the shoulders; pinned-out or overhead arms only must not pass each other.
+        _arms.ElbowGap = Min(Lerp(0.10f, 0.26f, _tiedBlend) * _scale, Animated(BodyJoint.ElbowL, BodyJoint.ElbowR) - 0.01f);
+        _arms.WristGap = Min(0.05f * _scale, Animated(BodyJoint.WristL, BodyJoint.WristR) - 0.01f);
+        float forearms = TentacleBodyShape.Closest(a.Joint[(int)BodyJoint.ElbowL], a.Joint[(int)BodyJoint.WristL],
+            a.Joint[(int)BodyJoint.ElbowR], a.Joint[(int)BodyJoint.WristR], out _, out _);
+        _arms.ForearmGap = Min(0.065f * _scale, forearms * 0.9f);
+
+        if (!_arms.Tied) return;
+        Vector3 chest = AnimatedCentre(a, 3);
+        Quaternion toChest = Quaternion.Conjugate(a.Frame[3]);
+        Vector3 Pole(BodyJoint shoulder, BodyJoint elbow, float side)
+        {
+            float upper = Vector3.Distance(a.Joint[(int)shoulder], a.Joint[(int)elbow]);
+            // Down the back, a little out to its own side and behind: where an elbow goes with the hand at the waist.
+            Vector3 rest = Vector3.Normalize(new Vector3(side * sign * 0.22f, -0.82f, -0.52f));
+            return Vector3.Transform(a.Joint[(int)shoulder] - chest, toChest) + rest * upper;
+        }
+        _arms.PoleL = Pole(BodyJoint.ShoulderL, BodyJoint.ElbowL, 1f);
+        _arms.PoleR = Pole(BodyJoint.ShoulderR, BodyJoint.ElbowR, -1f);
+        _arms.PoleCompliance = 1f / (260f * _scale * Max(0.05f, grip01 * _tiedBlend));
+    }
+
+    void GuardArms(float h)
+    {
+        if (!_arms.Active) return;
+        if (_arms.Tied)
+        {
+            float soft = _arms.PoleCompliance / (h * h);
+            Correct(8, _b[8].Head, 3, _arms.PoleL, default, soft, 0.1f * _scale);
+            Correct(9, _b[9].Head, 3, _arms.PoleR, default, soft, 0.1f * _scale);
+        }
+        Vector3 left = Vector3.Transform(Vector3.UnitX, _b[3].Q) * _arms.Outward;
+        KeepOrder(8, _b[8].Head, 9, _b[9].Head, left, _arms.ElbowGap);
+        KeepOrder(8, _b[8].Tail, 9, _b[9].Tail, left, _arms.WristGap);
+
+        // The forearms as capsules, so they cannot pass through one another between their ends.
+        Vector3 a0 = Point(8, _b[8].Head), a1 = Point(8, _b[8].Tail), b0 = Point(9, _b[9].Head), b1 = Point(9, _b[9].Tail);
+        float distance = TentacleBodyShape.Closest(a0, a1, b0, b1, out float t, out Vector3 q);
+        if (distance >= _arms.ForearmGap) return;
+        Vector3 along = b1 - b0;
+        float u = Saturate(Vector3.Dot(q - b0, along) / Max(1e-8f, along.LengthSquared()));
+        Vector3 pa = Vector3.Lerp(a0, a1, t), apart = distance > 1e-4f ? (pa - q) / distance : left;
+        // Never through: if the two have met side-on the wrong way round, part them toward their own sides.
+        if (Vector3.Dot(apart, left) < 0f) apart = TentaclePoseMath.NormalizeOr(apart - 2f * Vector3.Dot(apart, left) * left, left);
+        float push = MathF.Min(_arms.ForearmGap - distance, 0.004f) * 0.5f;
+        Vector3 localA = Vector3.Lerp(_b[8].Head, _b[8].Tail, t), localB = Vector3.Lerp(_b[9].Head, _b[9].Tail, u);
+        Correct(8, localA, -1, default, pa + apart * push, 0f, 1f);
+        Correct(9, localB, -1, default, q - apart * push, 0f, 1f);
+    }
+
+    /// Point a stays at least gap further along left than point b (gap may be negative). Unlike a distance pair this knows
+    /// which side each belongs on, so arms that have already crossed are walked back instead of pushed further through.
+    void KeepOrder(int a, Vector3 localA, int b, Vector3 localB, Vector3 left, float gap)
+    {
+        Vector3 pa = Point(a, localA), pb = Point(b, localB);
+        float missing = gap - Vector3.Dot(pa - pb, left);
+        if (missing <= 0f) return;
+        Vector3 push = left * (MathF.Min(missing, 0.0015f) * 0.5f); // at most ~1.4 m/s: walked apart, never flung
+        Correct(a, localA, -1, default, pa + push, 0f, 1f);
+        Correct(b, localB, -1, default, pb - push, 0f, 1f);
     }
 
     /// The small of the back as a point in the lumbar segment's own frame: pelvis up the spine, across the hips, and behind the spine (behind = away from where the feet point).
@@ -900,23 +1050,56 @@ public sealed class TentacleRagdollRig
         }
     }
 
-    /// Writes the solved body onto work (which must start equal to baseline). blend fades the whole result in and out. Returns the worst wrist/ankle miss in model units.
-    public float Apply(TentacleModelPose work, TentacleModelPose baseline, TentacleRagdoll body, RagdollAnimation animation,
-        Quaternion rootRotation, Vector3 rootScale, float blend, float shoulderHelper = 0.5f)
+    // Which way round each segment was last turned from its animation; see Fade.
+    readonly Quaternion[] _delta = new Quaternion[TentacleRagdoll.Segments];
+    readonly bool[] _hasDelta = new bool[TentacleRagdoll.Segments];
+
+    /// Part of the way (blend) from the animation to the simulated turn of one segment. A plain slerp takes the shorter way,
+    /// which flips from one frame to the next when a falling or recovering segment is near half a turn from its animation,
+    /// snapping the bone. This keeps unwinding the way it was wound.
+    Quaternion Fade(int segment, Quaternion delta, float blend)
     {
+        bool negate = _hasDelta[segment] ? Quaternion.Dot(delta, _delta[segment]) < 0f : delta.W < 0f;
+        if (negate) delta = Quaternion.Negate(delta);
+        // Fully simulated, the sign makes no visible difference: drop back to the short way before it can wind up a full turn.
+        if (delta.W < (blend < 0.9999f ? -0.9f : -0.5f)) delta = Quaternion.Negate(delta);
+        _delta[segment] = delta;
+        _hasDelta[segment] = blend > 0f;
+        if (blend >= 0.9999f) return delta;
+
+        var axis = new Vector3(delta.X, delta.Y, delta.Z);
+        float sin = axis.Length();
+        return sin < 1e-6f ? Quaternion.Identity : Quaternion.CreateFromAxisAngle(axis / sin, 2f * Atan2(sin, delta.W) * blend);
+    }
+
+    /// Writes the solved body onto work (which must start equal to baseline). blend fades the whole result in and out. Returns the worst wrist/ankle miss in model units.
+    static readonly BodyJoint[] s_heldEnds = { BodyJoint.WristL, BodyJoint.WristR, BodyJoint.AnkleL, BodyJoint.AnkleR };
+
+    public float Apply(TentacleModelPose work, TentacleModelPose baseline, TentacleRagdoll body, RagdollAnimation animation,
+        Quaternion rootRotation, Vector3 rootScale, float blend, float shoulderHelper = 0.5f, Quaternion? sampledRotation = null,
+        float kneeShare = 0.45f)
+    {
+        // The rotation the animation was sampled with. It differs from the current one while the facing is being held, and
+        // then the simulated body stays where it is in the world although the character has turned underneath it.
+        Quaternion sampled = sampledRotation ?? rootRotation;
         blend = Saturate(blend);
         Quaternion toModel = Quaternion.Conjugate(rootRotation);
         Vector3 ToModel(Vector3 local) => Vector3.Transform(local, toModel) / rootScale;
+        // Body and animation are blended in the frame they were simulated in, and the result is then carried round to the
+        // character's present facing as the blend runs out. Blending straight toward a turned animation can put the two
+        // nearly half a turn apart, where the direction of the blend flips from one frame to the next.
+        Quaternion fromSampled = Quaternion.Conjugate(sampled);
+        Quaternion carried = sampledRotation == null ? Quaternion.Identity
+            : Quaternion.Normalize(toModel * Quaternion.Slerp(rootRotation, sampled, blend));
         Quaternion Turn(int i)
         {
-            Quaternion delta = Quaternion.Normalize(toModel * body.Orientation(i) * Quaternion.Conjugate(animation.Frame[i]) * rootRotation);
-            if (delta.W < 0f) delta = Quaternion.Negate(delta);
-            return blend >= 0.9999f ? delta : Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, delta, blend));
+            Quaternion delta = Quaternion.Normalize(fromSampled * body.Orientation(i) * Quaternion.Conjugate(animation.Frame[i]) * sampled);
+            return Quaternion.Normalize(carried * Fade(i, delta, blend));
         }
 
         int pelvis = _rig[BodyJoint.Pelvis];
         Vector3 pelvisWas = baseline.Position[pelvis];
-        Vector3 pelvisNow = Vector3.Lerp(pelvisWas, ToModel(body.JointPosition(BodyJoint.Pelvis)), blend);
+        Vector3 pelvisNow = Vector3.Lerp(Vector3.Transform(pelvisWas, carried), ToModel(body.JointPosition(BodyJoint.Pelvis)), blend);
         work.RotateSubtree(_rig.Root, pelvisWas, Turn(0));
         work.TranslateSubtree(_rig.Root, pelvisNow - work.Position[pelvis]);
 
@@ -932,7 +1115,10 @@ public sealed class TentacleRagdollRig
                 Shrug(work, clavicle, bone, Vector3.Transform(body.Shrug(i), toModel) / rootScale * blend - girdle);
             }
             Quaternion wanted = Quaternion.Normalize(Turn(i) * baseline.Rotation[bone]);
-            work.RotateSubtree(bone, work.Position[bone], Quaternion.Normalize(wanted * Quaternion.Conjugate(work.Rotation[bone])));
+            Quaternion change = Quaternion.Normalize(wanted * Quaternion.Conjugate(work.Rotation[bone]));
+            int kneeBone = i == 14 ? _rig.KneeBoneL : i == 15 ? _rig.KneeBoneR : -1;
+            if (kneeBone >= 0 && kneeShare > 0f) BendKnee(work, i, kneeBone, change, Saturate(kneeShare));
+            else work.RotateSubtree(bone, work.Position[bone], change);
         }
 
         FollowShoulderHelper(work, baseline, _rig.HelperL, _rig.ClavicleL, BodyJoint.ShoulderL, Saturate(shoulderHelper));
@@ -940,9 +1126,56 @@ public sealed class TentacleRagdollRig
 
         if (blend < 0.9999f) return 0f;
         float worst = 0f;
-        foreach (BodyJoint j in new[] { BodyJoint.WristL, BodyJoint.WristR, BodyJoint.AnkleL, BodyJoint.AnkleR })
+        foreach (BodyJoint j in s_heldEnds)
             worst = Max(worst, Vector3.Distance(work.Position[_rig[j]], ToModel(body.JointPosition(j))));
         return worst;
+    }
+
+    /// Makes the knee's bend (bend: what the shin still has to turn once carried by the thigh) at two bones: the knee bone
+    /// takes its share and the calf bone the rest. The two do not pivot at the same point, which on its own would move the
+    /// ankle off the grip holding it, so the whole bend is trimmed and the leg swung a little at the hip to leave the ankle
+    /// where a single hinge would have put it.
+    void BendKnee(TentacleModelPose work, int segment, int kneeBone, Quaternion bend, float share)
+    {
+        int calf = _rig.Bone[segment], thigh = _rig.Bone[segment - 2], ankle = _rig.Bone[segment + 2];
+        Vector3 hip = work.Position[thigh], upper = work.Position[kneeBone], lower = work.Position[calf], end = work.Position[ankle];
+        bool chained = work.IsDescendant(kneeBone, calf); // otherwise turning the knee bone does not carry the calf
+        Vector3 target = lower + Vector3.Transform(end - lower, bend);
+
+        Vector3 Ankle(float amount)
+        {
+            Quaternion whole = Part(bend, amount);
+            Vector3 knee = chained ? upper + Vector3.Transform(lower - upper, Part(whole, share)) : lower;
+            return knee + Vector3.Transform(end - lower, whole);
+        }
+
+        // Trim the bend until the ankle is as far from the hip as it should be. Damped, so that a nearly straight leg, whose
+        // length hardly changes with the bend, is left alone rather than jumping.
+        float reach = Vector3.Distance(target, hip), amount = 1f;
+        float shin = 0.25f * Vector3.Distance(end, lower), damping = shin * shin;
+        for (int n = 0; n < 4; n++)
+        {
+            float error = Vector3.Distance(Ankle(amount), hip) - reach;
+            float slope = (Vector3.Distance(Ankle(amount + 0.02f), hip) - reach - error) / 0.02f;
+            amount = Math.Clamp(amount - error * slope / (slope * slope + damping), 0.75f, 1.25f);
+        }
+
+        Quaternion total = Part(bend, amount), first = Part(total, share);
+        Quaternion swing = TentaclePoseMath.Swing(Ankle(amount) - hip, target - hip);
+        Quaternion unswing = Quaternion.Conjugate(swing);
+        work.RotateSubtree(thigh, hip, swing);
+        work.RotateSubtree(kneeBone, work.Position[kneeBone], Quaternion.Normalize(swing * first * unswing));
+        Quaternion rest = chained ? total * Quaternion.Conjugate(first) : total;
+        work.RotateSubtree(calf, work.Position[calf], Quaternion.Normalize(swing * rest * unswing));
+    }
+
+    /// The same turn, a fraction (or small multiple) of the way, the short way round.
+    static Quaternion Part(Quaternion turn, float amount)
+    {
+        if (turn.W < 0f) turn = Quaternion.Negate(turn);
+        var axis = new Vector3(turn.X, turn.Y, turn.Z);
+        float sin = axis.Length();
+        return sin < 1e-6f ? Quaternion.Identity : Quaternion.CreateFromAxisAngle(axis / sin, 2f * Atan2(sin, turn.W) * amount);
     }
 
     /// Turns the clavicle as the solver did: up and forward/back about its inner end, plus the backward roll about its own length. The arm's orientation is set afterwards, so only the girdle's skin and the shoulder's place change.

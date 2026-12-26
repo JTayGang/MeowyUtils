@@ -244,8 +244,6 @@ public sealed class HoldConfig
     public ArmPose Arms = ArmPose.Auto;
     /// The shape of a ground pin; Auto rolls it (flat is the only outcome at zero variety). Everything but Flat needs all four limbs, except LegsRaised, which needs both ankles. A shape the held limbs or a forced arm style cannot make falls back to Flat.
     public GroundShape GroundShape = GroundShape.Auto;
-    /// Extra height for ground pins above the bare floor, in metres at scale 1 (skin contact does the real clearing).
-    public float GroundRaise = 0.015f;
     /// Size of the hip and chest heaves on the ground, as a multiple; the Struggle setting switches and scales it too.
     public float GroundStruggle = 1f;
     /// Auto picks per lift (needs both ankles for anything but Apart).
@@ -349,8 +347,6 @@ public sealed class TentacleHoldController
     public float LimpScale { get; private set; }
     /// How hard the body is struggling, 0..1 (the solver's setting); drives the heaving of a ground pin.
     public float Struggle { get; set; } = 0.3f;
-    /// How far the caller should raise the solver's floor, in metres: ground pins sit a little above the bare ground.
-    public float FloorLift { get; private set; }
     /// Changes whenever the shape being held does, so that a settled pose can be recognised as a new one.
     public int PoseSerial { get; private set; }
     /// In place and not on its way to another pose.
@@ -370,7 +366,7 @@ public sealed class TentacleHoldController
 
     public void Reset()
     {
-        FloorLift = 0f; _struggleTime = 0f;
+        _struggleTime = 0f;
         Array.Clear(_held, 0, Limbs);
         Array.Clear(_gripTime, 0, Limbs);
         Array.Clear(_holds);
@@ -901,8 +897,7 @@ public sealed class TentacleHoldController
         else { _armsVia = 0f; _armsShown = arms; }
         ArmsInEffect = arms;
 
-        if (cfg.Style != HoldStyle.PinToGround) FloorLift = 0f;
-        else
+        if (cfg.Style == HoldStyle.PinToGround)
         {
             ComputeGroundTemplates(cfg, m, pose, arms, splay, ease, yaw, templates);
             return false;
@@ -1202,18 +1197,14 @@ public sealed class TentacleHoldController
             if (back is { } b) back = b + new Vector3(-0.5f * wrench, 0.55f - 0.3f * buck, 0f) * effort;
         }
 
-        // Everything sits a little above the bare floor, which stands for the depth of the flesh under the bones.
-        float raise = Math.Clamp(cfg.GroundRaise, 0f, 0.15f) * k;
-        FloorLift = raise * ease;
-        var lift = new Vector3(0f, raise, 0f);
-        for (int i = 0; i < Limbs; i++) templates[i] = Vector3.Transform(local[i], yaw) + lift;
+        for (int i = 0; i < Limbs; i++) templates[i] = Vector3.Transform(local[i], yaw);
 
         // Supports go from the standing body down to their place as the hold takes over, like the limbs do.
         var standing = new Vector3(0f, m.LegLength * 0.985f + m.AnkleToSole, 0f);
         void Support(int index, Vector3? target, Vector3 from)
         {
             _hasSupportTarget[index] = target != null;
-            if (target is { } to) _supportTarget[index] = Vector3.Lerp(from, Vector3.Transform(to, yaw) + lift, ease);
+            if (target is { } to) _supportTarget[index] = Vector3.Lerp(from, Vector3.Transform(to, yaw), ease);
         }
         Support(0, back, standing + new Vector3(0f, _supportHigh ? chestUp : m.PelvisToMidBack, 0f));
         Support(1, hips, standing);

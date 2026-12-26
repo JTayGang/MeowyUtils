@@ -1,3 +1,20 @@
+# FPSBooster 0.3.0.158 — Tentacle Grab: no floating
+
+## Fixes
+
+- The floor was taken from the drawn model's origin, which SimpleHeels raises (GameObject.DrawOffset) for heeled shoes, so the whole pinned body floated by the heel offset. Anchors, solver floor, skin contact, hands and tail now use the character's own height. A difference over 0.75 m (mounts) still uses the model.
+- Ground pins now also close small gaps: a hovering body, hand or foot is brought down to touch.
+
+## Changed
+
+- The "Height above the floor" setting is removed.
+- The lab and report show how far the model is drawn from the ground and how far skin contact moved the body.
+
+## Validation
+
+- Headless: 345 passed, 0 failed, including poses drawn 12 cm high, level and 5 cm low.
+- Type-checked against the Dalamud assemblies with no new errors (Vortice and Penumbra.Api files excluded); not built or run in game. That SimpleHeels caused the reported float is inferred from its source and the screenshot.
+
 # FPSBooster 0.3.0.157 — Tentacle Grab: skin contact, hands, tail, pose sharing
 
 ## Added

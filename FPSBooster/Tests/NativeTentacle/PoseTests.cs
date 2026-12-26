@@ -471,18 +471,6 @@ static class PoseTests
                 $"{fighting * 100:F1} cm struggling, {calm * 100:F1} cm calm");
         }
 
-        // Height above the floor is what the setting says.
-        float LowestAt(float raise)
-        {
-            PipelineSim sim = Pinned(2, GroundShape.Flat);
-            sim.Controller.Config.GroundRaise = raise;
-            sim.Settings.Struggle = 0f;
-            sim.Run(10f);
-            return sim.PostedOf(BodyJoint.Pelvis).Y - sim.Player.Position.Y;
-        }
-        float bare = LowestAt(0f), raised = LowestAt(0.045f);
-        T.Check("ground pins sit above the bare floor by the height setting", raised - bare > 0.03f && raised - bare < 0.06f, $"pelvis {bare * 100:F1} → {raised * 100:F1} cm");
-
         // The distinct ways of being on hands and knees all come up and all differ.
         var ways = new Dictionary<int, Vector3>();
         for (int seed = 1; seed <= 60; seed++)

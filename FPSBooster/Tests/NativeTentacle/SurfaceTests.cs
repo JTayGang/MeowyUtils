@@ -15,6 +15,7 @@ static class SurfaceTests
     public static void Run()
     {
         Floor();
+        Heels();
         Measured();
         Hands();
         Tail();
@@ -81,6 +82,52 @@ static class SurfaceTests
         TentacleModelPose untouched = still.Work.Clone();
         none.Resolve(untouched, SkinShape.Rounded(Bind(still), still.Body.Find), 0f, 0f);
         T.Check("skin contact at weight 0 changes nothing", Enumerable.Range(0, untouched.Count).All(i => untouched.Position[i] == still.Work.Position[i]));
+    }
+
+    /// The model drawn above the game's position, as SimpleHeels draws it for heeled shoes: everything must still come down
+    /// to the real ground.
+    static void Heels()
+    {
+        T.Check("the ground is the character's height, not the model origin, unless they are implausibly far apart",
+            TentacleMath.GroundHeight(10.1f, 10f) == 10f && TentacleMath.GroundHeight(9.9f, 10f) == 10f && TentacleMath.GroundHeight(12f, 10f) == 12f);
+
+        foreach (GroundShape shape in Shapes)
+        {
+            float hover = 0f, sunk = 0f, ends = 0f;
+            foreach (float offset in new[] { -0.05f, 0f, 0.12f })
+            foreach (int seed in new[] { 1, 2, 3, 5, 8, 13 })
+            {
+                var sim = new PipelineSim(0.3f * seed, new Vector3(100f, 12f, -40f), extremities: true) { DrawOffset = offset };
+                var c = sim.Controller.Config;
+                c.Style = HoldStyle.PinToGround; c.PoseSeed = seed; c.GroundShape = shape; c.PoseVariety = 0.85f;
+                sim.Settings.Struggle = 0f;
+                sim.Run(0.4f);
+                foreach (int i in Four) sim.Holding[i] = true;
+                sim.Run(10f);
+                SkinShape skin = SkinShape.Rounded(Bind(sim), sim.Body.Find);
+                var contact = new SkinContact(Bind(sim), sim.Body.Find);
+                float floor = -offset; // the real ground in model space
+                TentacleModelPose pose = sim.Work.Clone();
+                new HandPose(Bind(sim), sim.Body.Find).Apply(pose, floor, 1f, true);
+                int tied = (sim.Controller.Holds[0].TiedToBack ? 1 : 0) | (sim.Controller.Holds[1].TiedToBack ? 2 : 0);
+                contact.Resolve(pose, skin, floor, 1f, settle: true, tied);
+
+                float lowest = contact.LowestPoint(pose, skin) - floor;
+                hover = MathF.Max(hover, lowest);
+                sunk = MathF.Max(sunk, -lowest);
+                // A hand that is on the floor touches it.
+                for (int i = 0; i < 2; i++)
+                {
+                    string s = i == 0 ? "_l" : "_r";
+                    int wrist = sim.Body.Find("j_te" + s);
+                    if ((tied & (1 << i)) != 0 || pose.Position[wrist].Y - floor > 0.12f) continue;
+                    float low = sim.Body.Names.Values.Where(b => pose.IsDescendant(wrist, b)).Min(b => skin.Lowest(pose, b, out _)) - floor;
+                    ends = MathF.Max(ends, low);
+                }
+            }
+            T.Check($"{shape} drawn with heels, sunk or level: rests on the real ground", hover < 0.008f && sunk < 0.006f && ends < 0.015f,
+                $"lowest point ≤{hover * 100:F1} cm above, ≤{sunk * 100:F1} cm below; hands on the floor ≤{ends * 100:F1} cm off");
+        }
     }
 
     static void Measured()

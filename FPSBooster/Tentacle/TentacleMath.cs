@@ -4,6 +4,12 @@ namespace FPSBooster;
 /// utilities formerly supplied by the retired RealDebuffs DrawHelpers dependency.
 internal static class TentacleMath
 {
+    /// The ground under the character. The model's origin is not it when something (SimpleHeels, for heeled shoes) draws the
+    /// model above or below where the game has the character. A large difference is something else (a mount), where the
+    /// model's own origin is the better guide.
+    public static float GroundHeight(float modelOriginY, float characterY)
+        => float.IsFinite(characterY) && Math.Abs(modelOriginY - characterY) <= 0.75f ? characterY : modelOriginY;
+
     /// A tentacle's centreline with a stem carried straight down from its root, so that the end of the tube is under the
     /// ground (hidden by the scene's depth) instead of resting on it. into needs two more places than the line.
     public static void Bury(ReadOnlySpan<Vector3> line, float depth, Span<Vector3> into)

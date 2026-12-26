@@ -1,10 +1,10 @@
-# FPSBooster 0.3.0.157
+# FPSBooster 0.3.0.158
 
 FPSBooster is a Dalamud plugin for FFXIV. Housing-furniture visibility culling is its production feature; the other tabs are opt-in research tools and prototypes, not production-ready systems.
 
 ## Current release
 
-0.3.0.157 adds skin-level floor contact, flat hands, tail physics, buried tentacle roots and pose sharing through SimpleHeels to Tentacle Grab. See `MANIFEST.md` for details and for what has and has not been verified.
+0.3.0.158 fixes Tentacle Grab poses floating above the ground. 0.3.0.157 added skin-level floor contact, flat hands, tail physics, buried tentacle roots and pose sharing through SimpleHeels to Tentacle Grab. See `MANIFEST.md` for details and for what has and has not been verified.
 
 ## Build
 

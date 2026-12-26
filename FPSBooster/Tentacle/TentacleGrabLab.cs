@@ -148,7 +148,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 string[] groundChoices = ["Roll one (see variety)", "Flat", "Legs raised", "Torso raised on the arms", "Hips raised", "Kneeling", "Hands and knees"];
                 int ground = (int)_holdConfig.GroundShape;
                 if (ImGui.Combo("Ground pose##susp", ref ground, groundChoices, groundChoices.Length)) _holdConfig.GroundShape = (GroundShape)ground;
-                ImGui.SliderFloat("Height above the floor (m)##susp", ref _holdConfig.GroundRaise, 0f, 0.12f, "%.3f");
                 ImGui.SliderFloat("Hip and chest struggle on the ground##susp", ref _holdConfig.GroundStruggle, 0f, 2f, "%.2f");
                 ImGui.TextDisabled("Legs raised needs both ankles held; the other raised and kneeling poses need all four limbs, and some need the arms spread. A pose that cannot be made shows as Flat. Pose variety 0 is always flat unless a pose is chosen here.");
             }
@@ -610,6 +609,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         {
             ImGui.Checkbox("Measure it from the models being worn##susp", ref _measureSkin);
             ImGui.TextDisabled("Skin: " + (_measureSkin ? _visualLimbPose.SkinStatus : "rounded shape"));
+            ImGui.TextDisabled("Ground: " + _visualLimbPose.GroundStatus);
         }
         ImGui.Checkbox("Lay hands flat, fingers spread, on the ground##susp", ref _flatHands);
         ImGui.SliderFloat("Tentacle roots below ground (m)##susp", ref _rootDepth, 0.02f, 0.6f, "%.2f");
@@ -836,8 +836,8 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={RingCount}+{DriverCount - RingCount} relief");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
         sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}, legConvention={_legConvention}");
-        sb.AppendLine($"surface: skin={_skinContact}/{_measureSkin} ({_visualLimbPose.SkinStatus}), flatHands={_flatHands}, rootDepth={_rootDepth:F2}, tail={_tailSettings.Enabled}/{_tailSettings.Always}, share={_sharePose} ({_share.Status}), fault={_visualLimbPose.ExtrasFault}");
-        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundRaise:F3}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
+        sb.AppendLine($"surface: skin={_skinContact}/{_measureSkin} ({_visualLimbPose.SkinStatus}), flatHands={_flatHands}, rootDepth={_rootDepth:F2}, tail={_tailSettings.Enabled}/{_tailSettings.Always}, share={_sharePose} ({_share.Status}), ground: {_visualLimbPose.GroundStatus}, fault={_visualLimbPose.ExtrasFault}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {

@@ -258,7 +258,9 @@ public sealed class SkinContact
     }
 
     /// floor: the ground's height in model space. weight: 0 leaves the pose alone, 1 clears the floor completely.
-    public void Resolve(TentacleModelPose pose, SkinShape shape, float floor, float weight)
+    /// settle: also bring down what hovers just above the floor, for a body that is meant to be resting on it. tied: bit per
+    /// hand (left, right) that is held on the back and must not be drawn to the ground.
+    public void Resolve(TentacleModelPose pose, SkinShape shape, float floor, float weight, bool settle = false, int tied = 0)
     {
         LastLift = 0f;
         weight = Saturate(weight);
@@ -298,6 +300,8 @@ public sealed class SkinContact
         for (int i = 0; i < 2; i++)
             Swivel(pose, _shoulder[i], _elbow[i], _wrist[i], Depth(Part.UpperArmL + i, floor) * weight);
 
+        if (settle) Settle(pose, shape, floor, weight, tied);
+
         // Whatever a limb could not reach round is cleared by raising everything.
         Survey(pose, shape);
         float left = 0f;
@@ -307,6 +311,62 @@ public sealed class SkinContact
             pose.TranslateSubtree(_root, new Vector3(0f, left * weight, 0f));
             LastLift += left * weight;
         }
+    }
+
+    /// How much of a gap under a part is closed: all of a small one, none of one too big to be anything but intended.
+    static float Closing(float gap) => gap > 0f ? gap * (1f - TentaclePoseMath.SmoothStep(0.08f, 0.16f, gap)) : 0f;
+
+    void Settle(TentacleModelPose pose, SkinShape shape, float floor, float weight, int tied)
+    {
+        // The body first: if nothing that bears weight is touching, all of it comes down, hands and feet staying put.
+        Survey(pose, shape);
+        float gap = float.PositiveInfinity;
+        foreach (Part part in new[] { Part.Trunk, Part.Head, Part.Thigh, Part.ShinL, Part.ShinR, Part.UpperArmL, Part.UpperArmR })
+            gap = Min(gap, _low[(int)part] - floor);
+        float drop = float.IsFinite(gap) ? Closing(gap) * weight : 0f;
+        if (drop > 0f)
+        {
+            Span<Vector3> wrist = stackalloc Vector3[2], ankle = stackalloc Vector3[2];
+            for (int i = 0; i < 2; i++)
+            {
+                if (_wrist[i] >= 0) wrist[i] = pose.Position[_wrist[i]];
+                if (_ankle[i] >= 0) ankle[i] = pose.Position[_ankle[i]];
+            }
+            pose.TranslateSubtree(_root, new Vector3(0f, -drop, 0f));
+            LastLift -= drop;
+            for (int i = 0; i < 2; i++)
+            {
+                // A hand bound to the back goes down with the body.
+                if ((tied & (1 << i)) == 0) Reach(pose, _shoulder[i], _elbow[i], _wrist[i], wrist[i]);
+                Reach(pose, _hip[i], _knee[i], _ankle[i], ankle[i]);
+            }
+        }
+
+        // Then each hand and foot that hovers is set down. Twice: setting one down can leave room the first pass did not have.
+        for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < 2; i++)
+        {
+            Survey(pose, shape);
+            float hand = (tied & (1 << i)) == 0 ? Closing(_low[(int)Part.HandL + i] - floor) * weight : 0f;
+            float foot = Closing(_low[(int)Part.FootL + i] - floor) * weight;
+            if (hand > 0f) SetDown(pose, shape, floor, _shoulder[i], _elbow[i], _wrist[i], Part.HandL + i, Part.UpperArmL + i, hand);
+            if (foot > 0f) SetDown(pose, shape, floor, _hip[i], _knee[i], _ankle[i], Part.FootL + i, Part.ShinL + i, foot);
+        }
+    }
+
+    /// Lowers one hand or foot. The forearm or calf comes down with it, so whatever of the limb that puts under the floor
+    /// is taken back here; left for the whole-body clearance it would raise everything, the other hand and foot included.
+    void SetDown(TentacleModelPose pose, SkinShape shape, float floor, int top, int middle, int end, Part endPart, Part limbPart, float drop)
+    {
+        if (top < 0 || middle < 0 || end < 0) return;
+        Survey(pose, shape);
+        float limbBefore = _low[(int)limbPart] - floor;
+        Reach(pose, top, middle, end, pose.Position[end] - new Vector3(0f, drop, 0f));
+        Survey(pose, shape);
+        // Only what this lowering caused: a limb part that was already under is not this step's to fix.
+        float under = Min(0f, limbBefore) - Min(0f, _low[(int)limbPart] - floor);
+        under = Max(under, floor - _low[(int)endPart]);
+        if (under > 0.0005f) Reach(pose, top, middle, end, pose.Position[end] + new Vector3(0f, under, 0f));
     }
 
     void BendNeck(TentacleModelPose pose, SkinShape shape, float rise)
@@ -335,6 +395,15 @@ public sealed class SkinContact
         float a = Vector3.Distance(root, mid), b = Vector3.Distance(mid, tip);
         if (a < 1e-4f || b < 1e-4f) return;
         Quaternion kept = pose.Rotation[end];
+
+        // Out of reach: keep the height, which is what matters on the ground, and come in toward the body instead.
+        float longest = a + b - 1e-4f, high = target.Y - root.Y;
+        if (Vector3.Distance(root, target) > longest && Math.Abs(high) < longest)
+        {
+            Vector3 flat = new(target.X - root.X, 0f, target.Z - root.Z);
+            float across = flat.Length();
+            if (across > 1e-4f) target = root + flat * (Sqrt(longest * longest - high * high) / across) + new Vector3(0f, high, 0f);
+        }
 
         Vector3 upper = (mid - root) / a, lower = (tip - mid) / b;
         Vector3 axis = Vector3.Cross(upper, lower);

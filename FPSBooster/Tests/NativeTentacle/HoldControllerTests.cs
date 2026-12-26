@@ -18,6 +18,9 @@ sealed class PipelineSim
     public readonly Vector3[] BaselineWorld = new Vector3[TentacleJoints.Count];
     public readonly BodyMetrics Metrics;
     public PlayerFrame Player;
+    /// <summary>How far above the game's position the model is drawn (a heel offset).</summary>
+    public float DrawOffset;
+    public Vector3 Origin => Player.Position + new Vector3(0f, DrawOffset, 0f);
     /// <summary>The animation the player is playing, as a function of time. Null means standing still.</summary>
     public Func<float, TentacleModelPose>? Animate;
     /// <summary>What the game's animation says this frame (before the solver touches it).</summary>
@@ -56,8 +59,8 @@ sealed class PipelineSim
         Array.Copy(BaselineWorld, PostedWorld, BaselineWorld.Length);
     }
 
-    public Vector3 ToWorld(Vector3 model) => Player.Position + Vector3.Transform(model, Player.Rotation);
-    public Vector3 ToModel(Vector3 world) => Vector3.Transform(world - Player.Position, Quaternion.Inverse(Player.Rotation));
+    public Vector3 ToWorld(Vector3 model) => Origin + Vector3.Transform(model, Player.Rotation);
+    public Vector3 ToModel(Vector3 world) => Vector3.Transform(world - Origin, Quaternion.Inverse(Player.Rotation));
     public Vector3 Forward => Vector3.Transform(Vector3.UnitZ, Player.Rotation);
     public Vector3 RootFor(int limb)
     {
@@ -74,7 +77,7 @@ sealed class PipelineSim
         Time += Dt;
         if (Animate != null) Anim = Animate(Time);
         Quaternion facing = _facing.Update(Dt, Player.Rotation, Player.Position, HoldFacing && (Controller.MovementLocked || Controller.Phase == HoldPhase.Releasing), Controller.Active);
-        Map.Sample(Anim, Player.Position, facing, Vector3.One, Animation);
+        Map.Sample(Anim, Origin, facing, Vector3.One, Animation);
         Span<LimbHoldInput> input = stackalloc LimbHoldInput[4];
         Span<Vector3> ends = stackalloc Vector3[4];
         for (int i = 0; i < 4; i++)
@@ -109,7 +112,7 @@ sealed class PipelineSim
         Controller.Influence.CopyTo(Ragdoll.Influence);
         if (FullBodyAlways) Array.Fill(Ragdoll.Influence, 1f);
         int holds = ExtraPins?.Compose(Controller.Holds, _composed) ?? 0;
-        Ragdoll.Step(Dt, Animation, ExtraPins == null ? Controller.Holds : _composed.AsSpan(0, holds), Player.Position.Y + Controller.FloorLift, Controller.LimpScale, Settings);
+        Ragdoll.Step(Dt, Animation, ExtraPins == null ? Controller.Holds : _composed.AsSpan(0, holds), TentacleMath.GroundHeight(Origin.Y, Player.Position.Y), Controller.LimpScale, Settings);
         MaxGap = MathF.Max(MaxGap, Ragdoll.MaxJointGap());
         Resets = Ragdoll.Resets;
         Work.CopyTransformsFrom(Anim);

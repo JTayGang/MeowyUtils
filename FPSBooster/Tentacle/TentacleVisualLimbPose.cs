@@ -130,6 +130,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     /// The settled pose in LivePose's form, or null when nothing should be shared.
     public string? SharePose => Volatile.Read(ref _shareJson);
     public string SkinStatus => _skinReader.Status;
+    float _drawOffset, _skinMoved;
+    /// How far the model is drawn from the ground, and how far skin contact last moved the body.
+    public string GroundStatus => $"model drawn {_drawOffset * 100f:+0.0;-0.0;0.0} cm from the ground, skin contact moved the body {_skinMoved * 100f:+0.0;-0.0;0.0} cm";
 
     public void ClearRequests() => Volatile.Write(ref _requests, Array.Empty<PoseRequest>());
 
@@ -267,8 +270,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         }
 
         Dictionary<string, int> boneMap = GetBodyBoneMap(pose);
+        float groundY = TentacleMath.GroundHeight(rootPosition.Y, player.Position.Y);
         ApplySuspension(player.Address, drawObjectAddress, skeleton, pose, boneMap,
-            rootPosition, rootRotation, rootScale, Volatile.Read(ref _requests), GetRenderDeltaTime());
+            rootPosition, rootRotation, rootScale, groundY, Volatile.Read(ref _requests), GetRenderDeltaTime());
     }
 
     static bool TryGetReferenceModelTransform(HavokPose* pose, int boneIndex,
@@ -687,7 +691,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
 
     /// Runs the suspension for this render frame. When it cannot, the animation pose is left alone and the status says why.
     void ApplySuspension(nint playerAddress, nint drawObjectAddress, Skeleton* skeleton, HavokPose* pose,
-        Dictionary<string, int> boneMap, Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale,
+        Dictionary<string, int> boneMap, Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale, float groundY,
         PoseRequest[] requests, float dt)
     {
         SuspensionOptions? options = Volatile.Read(ref _suspensionOptions);
@@ -698,7 +702,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             if (_sBaseline != null || _posedSnapshot != null) ResetSuspension();
             Volatile.Write(ref _status, finished ? "Installed; idle until the test is started again." : "Installed; body posing is off, so the animation pose is untouched.");
             Volatile.Write(ref _shareJson, null);
-            try { ApplyIdleTail(skeleton, pose, boneMap, rootPosition, rootRotation, rootScale, dt); }
+            try { ApplyIdleTail(skeleton, pose, boneMap, rootPosition, rootRotation, rootScale, groundY, dt); }
             catch (Exception ex) { FailExtras(ex); }
             return;
         }
@@ -801,7 +805,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         _controller.Struggle = options.Solver.Struggle;
         Span<Vector3> animated = stackalloc Vector3[TentacleHoldController.Limbs];
         for (int limb = 0; limb < TentacleHoldController.Limbs; limb++) animated[limb] = animation.World(TentacleHoldController.JointOf(limb));
-        _controller.Update(dt, new PlayerFrame { Position = rootPosition, Rotation = facing }, metrics, input, ends, animated);
+        _drawOffset = rootPosition.Y - groundY;
+        // Anchors and floor are measured from the ground itself, not from where the model happens to be drawn.
+        _controller.Update(dt, new PlayerFrame { Position = new Vector3(rootPosition.X, groundY, rootPosition.Z), Rotation = facing }, metrics, input, ends, animated);
 
         bool wrote = false;
         if (_controller.Active)
@@ -809,11 +815,11 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             _controller.Influence.CopyTo(_ragdoll.Influence);
             _inputs.Deliver(_ragdoll);
             int holds = _inputs.Compose(_controller.Holds, _sHolds);
-            _ragdoll.Step(dt, animation, _sHolds.AsSpan(0, holds), rootPosition.Y + _controller.FloorLift, _controller.LimpScale, options.Solver);
+            _ragdoll.Step(dt, animation, _sHolds.AsSpan(0, holds), groundY, _controller.LimpScale, options.Solver);
             work.CopyTransformsFrom(baseline);
             float miss = ragdollRig.Apply(work, baseline, _ragdoll, animation, rootRotation, rootScale, _controller.BlendWeight,
                 options.Solver.ShoulderHelper, facing, options.Solver.KneeBoneShare);
-            try { FinishPose((CharacterBase*)drawObjectAddress, boneMap, work, options, metrics, rootPosition, rootRotation, rootScale, dt); }
+            try { FinishPose((CharacterBase*)drawObjectAddress, boneMap, work, options, metrics, rootPosition, rootRotation, rootScale, groundY, dt); }
             catch (Exception ex) { FailExtras(ex); }
             wrote = WriteSuspensionPose(pose, work);
             if (wrote)
@@ -884,13 +890,14 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
 
     /// What is done to the solved pose before it is written: hands laid flat, the skin kept out of the floor, the tail swung.
     void FinishPose(CharacterBase* character, Dictionary<string, int> boneMap, TentacleModelPose work, SuspensionOptions options,
-        BodyMetrics metrics, Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale, float dt)
+        BodyMetrics metrics, Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale, float groundY, float dt)
     {
         if (_sBind == null || _sRounded == null || _sContact == null || _extrasFault.Length > 0) return;
         // Faded with the hold, so that a standing body is left exactly as it was animated.
         float gate = _controller.BlendWeight * TentaclePoseMath.SmoothStep(0f, 0.5f, _controller.Lift);
-        // The model's origin is where the character stands: the floor is zero in model space.
-        const float floor = 0f;
+        // The ground in model space: below zero when the model is drawn raised, as with heels.
+        float floor = (groundY - rootPosition.Y) / Math.Max(0.1f, rootScale.Y);
+        _skinMoved = 0f;
 
         if (options.FlatHands && _sHands != null && options.Hold.Style == HoldStyle.PinToGround)
         {
@@ -905,16 +912,19 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             SkinShape shape = options.MeasureSkin ? _skinReader.Shape ?? _sRounded : _sRounded;
             // A shape measured for an earlier skeleton does not fit this one.
             if (shape.Points.Length != work.Count) shape = _sRounded;
-            _sContact.Resolve(work, shape, floor, gate);
+            int tied = (_controller.Holds[0].Active && _controller.Holds[0].TiedToBack ? 1 : 0)
+                | (_controller.Holds[1].Active && _controller.Holds[1].TiedToBack ? 2 : 0);
+            _sContact.Resolve(work, shape, floor, gate, options.Hold.Style == HoldStyle.PinToGround, tied);
+            _skinMoved = _sContact.LastLift;
         }
 
         TailSettings tail = _tail;
-        if (tail.Enabled && _sTail != null) SwingTail(_sTail, work, boneMap, tail, rootPosition, rootRotation, rootScale, dt);
+        if (tail.Enabled && _sTail != null) SwingTail(_sTail, work, boneMap, tail, rootPosition, rootRotation, rootScale, groundY, dt);
         else _sTail?.Reset();
     }
 
     static void SwingTail(TailSim sim, TentacleModelPose pose, Dictionary<string, int> boneMap, TailSettings settings,
-        Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale, float dt)
+        Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale, float groundY, float dt)
     {
         Vector3 World(Vector3 model) => ModelToWorld(model, rootPosition, rootRotation, rootScale);
         Quaternion back = Quaternion.Inverse(rootRotation);
@@ -932,11 +942,11 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             capsules[n++] = (World(pose.Position[knee]), World(pose.Position[ankle]), 0.055f * rootScale.Y);
         }
 
-        sim.Step(pose, World, Model, rootPosition.Y, dt, settings, capsules[..n]);
+        sim.Step(pose, World, Model, groundY, dt, settings, capsules[..n]);
     }
 
     void ApplyIdleTail(Skeleton* skeleton, HavokPose* pose, Dictionary<string, int> boneMap, Vector3 rootPosition,
-        Quaternion rootRotation, Vector3 rootScale, float dt)
+        Quaternion rootRotation, Vector3 rootScale, float groundY, float dt)
     {
         TailSettings settings = _tail;
         int count = pose->Skeleton->Bones.Length;
@@ -965,7 +975,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         _idlePose.ClearDirty();
         _idleTail ??= TailSim.Find(_idlePose, n => boneMap.TryGetValue(n, out int index) && index < count ? index : -1);
         if (_idleTail == null) return;
-        SwingTail(_idleTail, _idlePose, boneMap, settings, rootPosition, rootRotation, rootScale, dt);
+        SwingTail(_idleTail, _idlePose, boneMap, settings, rootPosition, rootRotation, rootScale, groundY, dt);
         WriteSuspensionPose(pose, _idlePose);
     }
 

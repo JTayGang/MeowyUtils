@@ -126,6 +126,16 @@ public sealed class SilenceEffect : SceneEffect, IHasSwappableSlots, IReactsToBl
         float shake = denied ? Sin(sinceDenied * DenyShakeRate) * Exp(-sinceDenied / DenyShakeDecay) * DenyShake * f.Px : 0f;
 
         _view.Update(in f, extraTilt: DenyTilt * denyFlare, shift: new Vector2(shake, 0f));
+
+        if (scene.Gpu.Fx is { } fx)
+        {
+            // the hush lands as a pressure wave, and every swallowed word sends another: seen only in how they bend the world
+            Vector2 mid = f.Size * 0.5f;
+            if (f.Age < 1.3f)
+                fx.Full(FxScreen.Shock, 0x40FFD0E8, Saturate(1f - f.Age / 1.3f) * f.Alpha, 18f * f.Px, 0f, mid, f.Age * 1150f * f.Px, (34f + 60f * f.Age) * f.Px, over: true);
+            if (denied && sinceDenied < 0.6f)
+                fx.Full(FxScreen.Shock, 0x40FFD0E8, (1f - sinceDenied / 0.6f) * f.Alpha, 18f * f.Px, 0f, mid, sinceDenied * 1500f * f.Px, 40f * f.Px, over: true);
+        }
         _frontCount = BuildFronts(_fronts, f.Age, denied ? sinceDenied : -1f, f.Short);
 
         EmitAtmosphere(scene, f.Gate, denyFlare);

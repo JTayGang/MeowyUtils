@@ -51,6 +51,8 @@ public sealed class GpuBatch
 
     /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
     public bool Ready;
+    /// The screen-space GPU layer (Fx.hlsl). The host binds it even while unavailable; affected GPU-only materials then skip drawing.
+    public FxBatch? Fx;
 
     /// Set by the host each frame: draws the GPU picture into the draw list at the point the first GPU stroke is drawn.
     public Action<ImDrawListPtr>? Place;
@@ -58,9 +60,11 @@ public sealed class GpuBatch
 
     public void Clear()
     {
-        RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = FogCount = FogPaletteCount = 0;
-        _placed = false; _shared.Clear(); _open = -1;
+        RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = FogCount = FogPaletteCount = EyeMeshCount = FogSlabCount = 0;
+        EyeDepth = 0f;
+        _placed = false; _shared.Clear(); _open = -1; Array.Clear(_slabPlaced);
         _under?.Clear();
+        Fx?.Clear();
     }
 
     /// Where the next thing packed sits in depth: nearer than everything packed so far, as the painter's order had it.
@@ -74,10 +78,10 @@ public sealed class GpuBatch
     GpuBatch? _under;
 
     /// True if the main picture has something to draw (a coat's bands count; a region's water is in the under picture).
-    public bool HasMain => TubeCount > 0 || SolidCount > 0 || DropCount > 0 || RibbonCount > 0;
+    public bool HasMain => TubeCount > 0 || SolidCount > 0 || DropCount > 0 || RibbonCount > 0 || EyeMeshCount > 0;
 
     /// True if there is anything for the GPU to draw this frame.
-    public bool HasContent => HasMain || HasUnder || FogCount > 0;
+    public bool HasContent => HasMain || HasUnder || FogCount > 0 || FogSlabCount > 0;
 
     /// True if the under picture has something to draw.
     public bool HasUnder => _under != null && _under.HasStrips;
@@ -123,14 +127,14 @@ public sealed class GpuBatch
 
     /// Plans per-particle grids before drawing: reserve one base tile per visible fog billow, honor the existing
     /// large-billow tiers, then spend remaining complete 2x2 upgrades on the largest eligible billows first.
-    /// The grids stay aligned with quadSizes; counts above atlas capacity stay 1x1 for safe draw-time fallback.
+    /// The grids stay aligned with quadSizes; if the atlas cannot fit the candidates, draw-time reservation safely skips affected billows.
     internal static int PlanFogSubdivisions(ReadOnlySpan<float> quadSizes, Span<byte> grids)
     {
         int count = quadSizes.Length;
         if (grids.Length < count) throw new ArgumentException("Grid output is shorter than the fog candidate list.", nameof(grids));
         grids[..count].Fill(1);
         if (count == 0) return 0;
-        if (count > MaxFogTiles) return count; // Drawing will retain painter order and CPU-fallback after the atlas fills.
+        if (count > MaxFogTiles) return count; // Drawing retains painter order; billows without atlas space are skipped.
 
         Span<int> order = stackalloc int[count];
         for (int i = 0; i < count; i++) order[i] = i;
@@ -391,6 +395,63 @@ public sealed class GpuBatch
         Solids[s + 6] = new(light, 0f);
         Solids[s + 7] = new(size, px, toward.X, toward.Y);
     }
+
+    // ---- eye meshes: real 3D eyes (VSEyeMesh), packed as 8 float4 each (see the layout at the top of the eye mesh in Gpu3D.hlsl) ----
+
+    public const int MaxEyeMeshes = 128, EyeMeshFloats = 8;
+    public readonly Vector4[] EyeMeshes = new Vector4[MaxEyeMeshes * EyeMeshFloats];
+    public int EyeMeshCount;
+    /// How far toward the viewer the eyes packed so far reach (px). A mesh eye has real depth, so each takes its own slab of it: later eyes stand wholly in front, never intersecting.
+    public float EyeDepth;
+    /// Set by the host: the renderer can draw eye meshes (else an effect packs the impostor, AddEye).
+    public bool EyeMeshReady;
+
+    /// A 3D eye at pixel position `c` (z toward the viewer), globe radius `radius` px, turned in the screen plane by `roll` (as AddEye's), `mirror` flipping it.
+    /// `yaw`/`pitch` turn the globe in its head (radians, +yaw toward +x of the eye's own frame, +pitch up); `light` and `key` are unit directions toward the lights and `view` toward the viewer, all in the eye frame (x along the opening, y down, z toward the viewer).
+    /// To seat an eye in the world instead, pass its object-to-world rows through `AddEyeMeshWorld` (see PLAN section 12).
+    public void AddEyeMesh(Vector3 c, float radius, float roll, bool mirror, int style, float open, float alpha, float haze, float yaw, float pitch, bool orb, Vector3 light, Vector3 key, int seed)
+    {
+        if (EyeMeshCount >= MaxEyeMeshes) return;
+        float cs = Cos(roll), sn = Sin(roll), mx = mirror ? -1f : 1f;
+        int s = EyeMeshCount++ * EyeMeshFloats;
+        EyeMeshes[s] = new(radius * cs * mx, radius * sn, 0f, c.X);           // object (x right, y up) -> eye frame (y down, x mirrored) -> turned by roll
+        EyeMeshes[s + 1] = new(radius * sn * mx, -radius * cs, 0f, c.Y);
+        EyeMeshes[s + 2] = new(0f, 0f, radius, c.Z + EyeDepth);
+        EyeDepth += radius * 1.6f;   // the skin starts at about 0.25 radius and the lashes end near 1.4
+        EyeMeshes[s + 3] = new(style, open, haze, seed & 0xFFFF);
+        EyeMeshes[s + 4] = new(yaw, pitch, orb ? 1f : 0f, 1f);
+        EyeMeshes[s + 5] = new(mx * light.X, -light.Y, light.Z, alpha);
+        EyeMeshes[s + 6] = new(mx * key.X, -key.Y, key.Z, radius);
+        EyeMeshes[s + 7] = new(0f, 0f, 1f, 0f);
+    }
+
+    // ---- volumetric fog: slabs the GPU ray-marches in world space against the game's depth (PSFogVol); one image per slab, placed where its first user draws ----
+
+    public const int MaxFogSlabs = 4;
+    public readonly FogVolumeParams?[] FogSlabs = new FogVolumeParams?[MaxFogSlabs];
+    public int FogSlabCount;
+    /// Set by the host: the volume pass can run (shader, noise and targets are up) and the camera this frame.
+    public bool FogVolReady;
+    public FogCamera FogCam;
+    /// Set by the host: puts slab `slot`'s image in the draw list over the whole screen.
+    public Action<ImDrawListPtr, int>? PlaceFogSlab;
+
+    readonly bool[] _slabPlaced = new bool[MaxFogSlabs];
+
+    /// The slot of a slab already registered this frame, or -1.
+    public int FogSlabSlot(FogVolumeParams p) { for (int i = 0; i < FogSlabCount; i++) if (ReferenceEquals(FogSlabs[i], p)) return i; return -1; }
+
+    /// True once per slab per frame: the first billow to ask puts the slab's image in the draw list, the rest draw nothing.
+    public bool TakeFogSlabPlace(int slot) { if (_slabPlaced[slot]) return false; _slabPlaced[slot] = true; return true; }
+
+    /// Registers a slab and returns its slot, or -1 if there is no room (the caller then draws its billows the old way).
+    public int AddFogSlab(FogVolumeParams p)
+    {
+        if (!FogVolReady || FogSlabCount >= MaxFogSlabs) return -1;
+        FogSlabs[FogSlabCount] = p;
+        return FogSlabCount++;
+    }
+
     public const int DropTeardrop = 0, DropPendant = 1, DropStub = 2;
 
     /// One drop of liquid: a surface of revolution about an axis, its radius at each distance along it given by closed forms in the shader (VSDrop; see DropRadius).

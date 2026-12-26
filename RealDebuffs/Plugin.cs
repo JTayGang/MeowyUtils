@@ -20,6 +20,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ChatBlocker _chatBlocker;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly GpuRenderer _gpu;
+    private readonly FxRenderer _fx;
     private readonly EffectManager _effects;
     private readonly WindowSystem _windowSystem = new("RealDebuffs");
     private readonly ConfigWindow _configWindow;
@@ -62,7 +63,8 @@ public sealed class Plugin : IDalamudPlugin
         _chatBlocker = new ChatBlocker(hooks, log);
         _customStatuses = new CustomStatusWatcher(_pi, framework, objectTable, log, _config);
         _gpu = new GpuRenderer(_pi);
-        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu);
+        _fx = new FxRenderer(_pi);
+        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx);
 
         _configWindow = new ConfigWindow(_config, OnConfigEdited, _customStatuses, effects);
         _windowSystem.AddWindow(_configWindow);
@@ -91,6 +93,7 @@ public sealed class Plugin : IDalamudPlugin
         _customStatuses.Dispose();
         _chatBlocker.Dispose();
         _gpu.Dispose();
+        _fx.Dispose();
     }
 
     private void OnCommand(string command, string args)

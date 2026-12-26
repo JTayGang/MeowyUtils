@@ -45,6 +45,8 @@ public sealed class CharmEffect : SceneEffect, IHasSwappableSlots
     static readonly uint Haze = Pack(0.95f, 0.42f, 0.66f);
 
     CastFrame _f;
+    // the fog as a volume, a slab per tier, marched in world space against the game's depth where the GPU can (FogVolumeParams); the billows below carry the slab and draw as sprites only when it cannot
+    readonly FogVolumeParams[] _vol = { new() { Near = 14f, Far = 40f }, new() { Near = 6f, Far = 14f }, new() { Near = 0.6f, Far = 6f } };
     readonly MoteField _motes = new(40, 650f, -420f, (8f, 26f), (10f, 40f), (1.6f, 4.2f));
 
     readonly WhisperField _whispers = new(CharmWhispers.Phrases);
@@ -70,6 +72,9 @@ public sealed class CharmEffect : SceneEffect, IHasSwappableSlots
         float beat = f.Age < FirstBeat ? 0f : Pulse((f.Age - FirstBeat) % _beatEvery);
 
         EmitAtmosphere(scene, intro, beat);
+        // the dazed eye: highlights bleed rose and swell with the charm's beat
+        if (scene.Gpu.Fx is { } fx)
+            fx.Full(FxScreen.Lens, 0xFFB49CFF, Saturate(f.Alpha) * intro, 0.75f + 0.55f * beat, 2f, f.Size * 0.5f, f.Size.Y * 0.62f);
         _whispers.Update(in f);
 
         // Particles draw in the order they are submitted: far to near.
@@ -139,6 +144,10 @@ public sealed class CharmEffect : SceneEffect, IHasSwappableSlots
         float arrive = Smooth(f.Age / (IntroSecs * T.Arrive + 0.2f));
         float level = f.Alpha * T.Alpha * _density * (1f - 0.6f * f.Leave) * (0.91f + 0.18f * beat);
         float edgeExp = 1f - 0.62f * T.EdgeBias;
+        FogVolumeParams vol = _vol[tier];
+        vol.Style = 1; vol.Steps = 16; vol.Sigma = 0.48f; vol.Cover = 0.62f; vol.EnvIn = 0.45f; vol.EnvOut = 1.40f;
+        vol.Intensity = Min(1f, level * 1.15f * (0.7f + 0.3f * arrive)); vol.Beat = beat; vol.Rise = 0.45f; vol.Wind = new(0.25f, 0f, 0.10f);
+        vol.Seed = (_seed & 1023) * 0.0137f + tier * 0.31f;
 
         for (int i = 0; i < T.Count; i++)
         {
@@ -169,7 +178,7 @@ public sealed class CharmEffect : SceneEffect, IHasSwappableSlots
             scene.AddParticle(new ParticlePrimitive
             {
                 Position = at, Size = HashRange(cs + 5, T.SizeMin, T.SizeMax) * px * (0.55f + 0.45f * arrive) * (1f + 0.04f * beat),
-                AgeRatio = life, Brightness = level * (0.7f + 0.3f * arrive), Seed = cs, Rotation = bearing, Variant = T.Squash, Role = PrimitiveRole.Mist, ColorOverride = f.Color,
+                AgeRatio = life, Brightness = level * (0.7f + 0.3f * arrive), Seed = cs, Rotation = bearing, Variant = T.Squash, Role = PrimitiveRole.Mist, ColorOverride = f.Color, Volume = vol,
             });
         }
     }

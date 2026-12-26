@@ -296,19 +296,6 @@ internal static class DrawHelpers
     public static float PixelScale(Vector2 size) =>
         size.X > 0f ? Min(size.X, size.Y) / 1080f : 1f;
 
-    public static void DrawVignette(ImDrawListPtr dl, Vector2 size, uint color, float thicknessFrac, float alpha)
-    {
-        if (alpha <= 0f) return;
-        float t = Min(size.X, size.Y) * thicknessFrac;
-        if (t <= 0f) return;
-        uint edge = WithAlpha(color, alpha);
-        const uint clear = 0u;
-
-        dl.AddRectFilledMultiColor(new(0, 0), new(size.X, t), edge, edge, clear, clear);
-        dl.AddRectFilledMultiColor(new(0, size.Y - t), new(size.X, size.Y), clear, clear, edge, edge);
-        dl.AddRectFilledMultiColor(new(0, 0), new(t, size.Y), edge, clear, clear, edge);
-        dl.AddRectFilledMultiColor(new(size.X - t, 0), new(size.X, size.Y), clear, edge, edge, clear);
-    }
 }
 
 /// Cheap stateless 2D noise, ~[-1, 1]: Value for per-vertex hot paths, Perlin for slow, low-count uses.

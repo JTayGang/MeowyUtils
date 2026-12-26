@@ -139,16 +139,17 @@ public sealed class StrokeBlood : IStrokeMaterial
 /// A candle: a wax pillar lit by the key light and its own flame, with molten wax glowing on top.
 public sealed class ParticleCandle : IParticleMaterial
 {
+    static FxBatch? FxNow;   // set for the duration of a Draw, for the flame
+
     public string Name => "particle.candle";
     public string[] NaturalLanguageWords { get; } = { "candle", "candles", "taper", "tapers", "wax" };
-
-    const int FlameCols = 4, FlameRows = 8;
 
     const float Lean = 0.347f;  // radians the pillar leans toward the viewer, so the melt on top shows as the 0.34-aspect ellipse it is seen as
 
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
+        FxNow = gpu?.Fx;
         float k = p.Brightness * ctx.Alpha;
         float R = p.Size;
         if (gpu is not { Ready: true } || k <= 0.004f || R <= 1.5f) return;
@@ -227,57 +228,18 @@ public sealed class ParticleCandle : IParticleMaterial
     static void DrawFlame(ImDrawListPtr dl, Vector2 uv, Vector2 foot, Vector2 up, Vector2 right, float R,
                                   float burn, float lit, float flick, float slow, float sway, float k)
     {
-        // Catching: it flares past its steady size and settles.
+        if (FxNow is not { } fx) return;
         float pop = 1f + 1.1f * lit * (1f - lit) * (1f - lit) * 2.6f;
         float size = burn * pop;
         float Hf = R * (4.6f + 0.8f * flick) * size;
         float Wf = R * 1.05f * (0.92f + 0.10f * flick) * Sqrt(size);
-        float push = (sway + slow * R * 0.30f) * burn;  // how far the tip is blown sideways
-
-        int i = 0;
-        for (int row = 0; row <= FlameRows; row++)
-        {
-            float v = row / (float)FlameRows;
-            Vector2 centre = foot + up * (Hf * v) + right * (push * v * v);
-            // A teardrop: full a quarter of the way up, closing to a point. The tip flickers in width.
-            float prof = Pow(Sin(PI * Pow(v, 0.58f)), 0.85f);
-            float half = Wf * prof * (v > 0.6f ? 0.94f + 0.12f * Sin(v * 11f + flick * 6f) : 1f);
-
-            for (int c = 0; c <= FlameCols; c++)
-            {
-                float u = (c / (float)FlameCols) * 2f - 1f;
-                float rho = Abs(u);
-
-                // Hot in the middle and low down; cool at the skirt and the tip.
-                float temp = Pow(1f - rho, 1.15f) * (1f - 0.50f * v) * (0.80f + 0.20f * flick);
-                uint col = HellColor.Flame.Sample(0.30f + 0.95f * temp);
-                float a = k * (1f - Pow(rho, 2.2f)) * (1f - 0.35f * v * v * v) * Smooth(0f, 0.12f, v + 0.02f) * (v >= 1f ? 0f : 1f);
-
-                // The blue cone at the foot, where it is burning cleanest.
-                if (v < 0.30f && rho < 0.85f)
-                {
-                    float bl = (1f - v / 0.30f) * (1f - rho / 0.85f);
-                    col = LerpColor(col, Pack(0.30f, 0.42f, 1.00f), bl * 0.75f);
-                }
-
-                MeshDraw.P[i] = centre + right * (u * half);
-                MeshDraw.C[i] = WithAlpha(col, a);
-                i++;
-            }
-        }
-        MeshDraw.Grid(dl, FlameCols, FlameRows, uv);
-
-        // The heart: a smaller, hotter teardrop of pale gold set low in the flame.
-        {
-            Vector2 heart = foot + up * (Hf * 0.27f);
-            Span<float> hr = stackalloc float[2] { Wf * 0.34f, Wf * 0.80f };
-            Span<uint> hc = stackalloc uint[2]
-            {
-                WithAlpha(HellColor.Flame.Sample(1f), 0.80f * k * burn),
-                WithAlpha(HellColor.Flame.Sample(0.82f), 0f),
-            };
-            MeshDraw.Radial(dl, heart, uv, WithAlpha(HellColor.Flame.Sample(1f), 0.95f * k * burn), 10, hr, hc, 0f, 1.7f, 0, 0f);
-        }
+        float push = (sway + slow * R * 0.30f) * burn;
+        float lean = Math.Clamp(Atan2(up.X, -up.Y) + Atan2(push, Hf), -0.7f, 0.7f);
+        Vector2 way = new(Sin(lean), -Cos(lean));
+        float tall = Hf * 1.18f;
+        fx.Sprite(FxSprite.Flame, foot + way * (tall * 0.45f), new(Wf * 1.45f, tall * 0.55f), WithAlpha(HellColor.Flame.Sample(0.62f), k),
+                  (int)(foot.X * 7f + foot.Y * 13f), rotation: lean, p0: 1.12f + 0.06f * flick, p1: ColorOverrideActive ? 1f : 0f);
+        fx.Sprite(FxSprite.Orb, foot + way * (Hf * 0.45f), new(R * 11f * size, R * 11f * size), WithAlpha(HellColor.Glow.Sample(0.74f), 0.42f * k * burn), (int)foot.X, p0: 0.01f);
     }
 
     // as a stroke emitter: candles that light as they drift up
@@ -355,12 +317,12 @@ public sealed class StrokeHorn : IStrokeMaterial
 
             // Growth ridges: close-set bands crowding toward the tip; the shader reads their phase for the crests and the tilt along the horn.
             float phase = a / (0.62f * r0) * (1f + 0.9f * f);
-            float ridgeAmp = Smooth(0.03f, 0.18f, f) * (1f - 0.55f * f);
+            float ridgeAmp = Smooth(0.03f, 0.18f, f) * (1f - 0.55f * f) * (0.62f + 0.38f * (1f + Sin(f * 23f + s.Seed * 0.37f) * Sin(f * 9.1f + 1.7f)));  // uneven: some rings deep, some worn flat
             float emerge = Smooth(0.0f, 0.22f, f);  // the base fades into the dark it rises from; the tip stays crisp
 
             gpu.AddRow(pts[i], r, a, tan, 0f, 1f, phase * Tau, emerge, ridgeAmp, 0f, f, 0f, 0f, 0f);
         }
-        gpu.EndTube(Max(4f * px, 0.4f * r0), Max(2.5f * px, 0.25f * r0), r0 * 1.05f);
+        gpu.EndTube(Max(1.6f * px, 0.07f * r0), Max(1.5f * px, 0.12f * r0), r0 * 1.05f);  // fine along the horn: the growth rings are geometry, a few segments per ring
     }
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;

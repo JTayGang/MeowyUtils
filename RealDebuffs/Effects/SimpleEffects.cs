@@ -18,8 +18,21 @@ public sealed class BlindEffect : SceneEffect, IHasSwappableSlots
 
         // The lights cut out: a hard black beat on the cast that settles into tunnel vision.
         float cut = Exp(-f.Age / 0.30f);
-        scene.Wash(f.Size, Black, Min(1f, a * 0.55f + 0.40f * cut * f.Gate), f.Color);
-        scene.RequestVignette(Black, 0.22f + 0.16f * Exp(-f.Age / 0.45f), a, priority: 100, f.Color);
+        if (scene.Gpu.Fx is { } fx && scene.Materials.Region(scene.CurrentOwner, RegionKind.FlatFill)?.Name == "region.flat-fill")
+        {
+            // Sight failing as an eye would: a reflex blink as the lights cut, then a restless tunnel that strains to open and
+            // cannot, with the odd slow blink to clear it.
+            float since = f.Age;
+            float blink = since < 0.34f ? Sin(Saturate(since / 0.34f) * PI) : 0f;
+            float every = 5.3f, into = (f.Time + 1.7f) % every;
+            if (since > 2f && into < 0.30f) blink = Max(blink, Sin(into / 0.30f * PI));
+            float closed = Smooth(Saturate(since / 0.45f));
+            float strain = 0.07f * Sin(f.Time * 1.35f) + 0.035f * Sin(f.Time * 3.1f + 1f);
+            float tunnel = Saturate((0.68f + 0.22f * Exp(-since / 0.9f) + strain) * closed);
+            fx.Full(FxScreen.Vision, f.Color is { } c ? Pack(c.X, c.Y, c.Z) : Black, Saturate(f.Alpha), tunnel, blink * f.Gate);
+        }
+        else scene.Wash(f.Size, Black, Min(1f, a * 0.55f + 0.40f * cut * f.Gate), f.Color);
+        scene.RequestVignette(Black, 0.22f + 0.16f * Exp(-f.Age / 0.45f), scene.Gpu.Fx != null ? a * 0.7f : a, priority: 100, f.Color);
     }
 }
 
@@ -152,12 +165,64 @@ public sealed class BurnsEffect : SceneEffect, IHasSwappableSlots
         _drift.EmitSmoke(scene, f.Time, f.Dt, f.Short, f.Alpha, Saturate((f.Age - 0.7f) / 1.4f), f.Color);
 
         float level = f.Alpha * (0.88f + 0.24f * flicker) * (1f + 0.25f * Exp(-f.Age / 0.60f));
-        EmitFlames(scene, in f, BottomLayers, true, level);
-        EmitFlames(scene, in f, SideLayers, false, level);
+        if (scene.Gpu.Fx is { } fx && DefaultFlames(scene)) FireField(fx, in f, level);
+        else
+        {
+            EmitFlames(scene, in f, BottomLayers, true, level);
+            EmitFlames(scene, in f, SideLayers, false, level);
+        }
 
         if (!_burst && f.Age > 0.25f) { _burst = true; _drift.BurstCinders(40, f.Time); }
         float cinders = f.Age > 0.18f ? 0.35f + 0.65f * EaseOutCubic(Saturate((f.Age - 0.18f) / BuildSeconds)) : 0f;
         _drift.EmitCinders(scene, f.Time, f.Dt, f.Alpha, cinders, f.Color);
+    }
+
+    // The continuous fire stands in only for the default flames: a swapped-in material still arrives as tongues.
+    static bool DefaultFlames(EffectScene scene)
+    {
+        var probe = new ParticlePrimitive { Owner = scene.CurrentOwner, Role = PrimitiveRole.Ember };
+        return scene.Materials.Particle(in probe)?.Name == "particle.ember";
+    }
+
+    // The sites' behaviour as a height and heat profile along the edges; Fx.hlsl turns it into turbulent flame.
+    void FireField(FxBatch fx, in CastFrame f, float level)
+    {
+        float life = Sqrt(Saturate(f.Alpha));
+        float tallest = 0f;
+        for (int edge = 0; edge < 3; edge++)
+        {
+            int count = edge == 0 ? FxBatch.FireBottom : FxBatch.FireSide;
+            int first = edge == 0 ? 0 : FxBatch.FireBottom + (edge - 1) * FxBatch.FireSide;
+            for (int i = 0; i < count; i++)
+            {
+                float s = (i + 0.5f) / count, sum = 0f, heat = 0f;
+                foreach (ref readonly Site st in _sites.AsSpan())
+                {
+                    if (st.Edge != edge) continue;
+                    float since = f.Age - st.Ignition;
+                    if (since <= 0f) continue;
+                    float d = (s - st.Along) / (st.Spread * (edge == 0 ? 1.15f : 1f));
+                    if (Abs(d) > 2.6f) continue;
+                    float w = Exp(-d * d);
+                    float build = Lerp(BuildFloor, 1f, EaseOutCubic(Saturate(since / BuildSeconds))) * Saturate(since / 0.12f);
+                    // a fire of this size sheds a vortex ring two or three times a second: the whole column swells and pinches with it
+                    float puff = 1f + 0.13f * Sin(Tau * (2.1f + 1.3f * Hash01(st.Seed + 4)) * f.Time + st.OscPhase);
+                    float breath = 0.82f + 0.32f * Pulse(f.Time, st.OscPeriod, st.OscPhase);
+                    float flare = 1f + 0.45f * Exp(-since / 0.40f);
+                    float tall = (edge == 0 ? 138f : 76f) * f.Px * st.Boost * build * puff * breath * flare * w;
+                    sum += tall * tall * tall;
+                    heat = Max(heat, Saturate(build * 1.3f) * (0.72f + 0.28f * w) * (1f + 0.22f * Exp(-since / 0.5f)));
+                }
+                float h = sum > 0f ? Pow(sum, 1f / 3f) : 0f;
+                h *= life * (0.86f + 0.28f * Saturate(0.5f + 0.5f * Noise.Value(s * (edge == 0 ? 31f : 9f), f.Time * 0.9f + edge * 7.3f)));
+                if (edge != 0) h *= Smooth(Saturate((0.78f - s) / 0.35f));
+                fx.Fire[first + i] = new(h, heat, 0f, 0f);
+                tallest = Max(tallest, h);
+            }
+        }
+        if (tallest <= 2f) return;
+        fx.Full(FxScreen.Haze, 0xFFFFFFFF, Saturate(f.Alpha * f.Age), tallest * 2.3f);
+        fx.FireField(Min(1f, f.Alpha * 1.1f) * (0.92f + 0.08f * level), tallest, f.Color ?? Vector4.One, f.Color.HasValue ? 1f : 0f);
     }
 
     // Layers outer, sites inner, so every back flame is drawn before any front one.
@@ -300,7 +365,7 @@ public sealed class DropsyEffect : SceneEffect, IHasSwappableSlots
         _field.PoolDepthRef = f.Size.Y * PoolDepth * _fill;
         _field.PoolFluxRef = FluxRef * f.Px * f.Px;
         _field.Leaving = f.Leave;
-        _field.Chop = 0.35f + 1.2f * Exp(-t / 1.8f);
+        _field.Chop = 1.55f;  // keep the pool's opening-level agitation throughout the cast
     }
 
     /// Where a leak can start: along the top (favouring corners) or the top fifth of a side edge; down is +1 if the water heads right.

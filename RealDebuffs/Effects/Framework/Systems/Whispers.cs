@@ -209,9 +209,6 @@ internal static class ScriptFont
     {
         public float Advance;
         public Vector2[][] Points = [];
-        public Vector2[][] Normals = [];
-        public float[][] Width = [];
-        public float[][] Room = [];
     }
 
     // The bowl shared by a, d, g and q.
@@ -292,7 +289,7 @@ internal static class ScriptFont
     static Glyph Make(float advance, float[][] strokes)
     {
         var g = new Glyph { Advance = advance };
-        g.Points = new Vector2[strokes.Length][]; g.Normals = new Vector2[strokes.Length][]; g.Width = new float[strokes.Length][]; g.Room = new float[strokes.Length][];
+        g.Points = new Vector2[strokes.Length][];
         for (int s = 0; s < strokes.Length; s++)
         {
             var c = strokes[s];
@@ -315,33 +312,7 @@ internal static class ScriptFont
             }
             pts[^1] = ctl[n - 1];
 
-            int m = pts.Length;
-            var nrm = new Vector2[m]; var wid = new float[m]; var arc = new float[m]; var room = new float[m];
-            for (int i = 1; i < m; i++) arc[i] = arc[i - 1] + Vector2.Distance(pts[i - 1], pts[i]);
-            for (int i = 0; i < m; i++)
-            {
-                Vector2 d = pts[Math.Min(m - 1, i + 1)] - pts[Math.Max(0, i - 1)];
-                float l = d.Length();
-                Vector2 tan = l > 1e-5f ? d / l : Vector2.UnitX;
-                nrm[i] = new(-tan.Y, tan.X);
-
-                // A broad nib held up and to the right: down-strokes are full, rising hairlines thin.
-                float cross = Abs(tan.X * -0.643f - tan.Y * 0.766f);
-                float u = arc[m - 1] > 1e-4f ? arc[i] / arc[m - 1] : 0.5f;
-                wid[i] = (0.42f + 0.58f * cross) * (0.55f + 0.45f * Smooth(Min(u, 1f - u) / 0.22f));
-            }
-            // How far either side of the stroke can be offset before the offset folds over itself.
-            for (int i = 0; i < m; i++)
-            {
-                room[i] = 99f;
-                if (i == 0 || i == m - 1) continue;
-                Vector2 a = pts[i] - pts[i - 1], b = pts[i + 1] - pts[i];
-                float la = a.Length(), lb = b.Length();
-                if (la < 1e-5f || lb < 1e-5f) continue;
-                float turn = Acos(Math.Clamp(Vector2.Dot(a, b) / (la * lb), -1f, 1f));
-                if (turn > 1e-3f) room[i] = 0.5f * (la + lb) / turn;
-            }
-            g.Points[s] = pts; g.Normals[s] = nrm; g.Width[s] = wid; g.Room[s] = room;
+            g.Points[s] = pts;
         }
         return g;
     }
@@ -393,18 +364,6 @@ public sealed class ParticleWhisper : IParticleMaterial
     struct Letter { public float Focus, Soft, Pop, Glimmer, Spread, Rise; public Vector2 Shift; }
 
     const float Slant = 0.20f, Weight = 0.072f;
-    static readonly MeshBuilder Mb = new();
-
-    // Offsets across a stroke, in sigmas: a soft glowing line that falls off like a gaussian.
-    static readonly float[] LineAt = { -2.6f, -1.45f, -0.7f, 0f, 0.7f, 1.45f, 2.6f };
-    static readonly (float C, float S)[] Ring = BuildRing();
-
-    static (float, float)[] BuildRing()
-    {
-        var r = new (float, float)[24];
-        for (int i = 0; i < r.Length; i++) r[i] = (Cos(Tau * i / r.Length), Sin(Tau * i / r.Length));
-        return r;
-    }
 
     /// Where and how a phrase sits: its centre, size, turn about its vertical axis and rotation on screen.
     readonly struct Pose
@@ -427,7 +386,6 @@ public sealed class ParticleWhisper : IParticleMaterial
             return At + away + new Vector2(gx * CosR - gy * SinR, gx * SinR + gy * CosR) * Unit;
         }
 
-        public Vector2 Turn(Vector2 v) => new(v.X * CosR - v.Y * SinR, v.X * SinR + v.Y * CosR);
     }
 
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
@@ -499,13 +457,15 @@ public sealed class ParticleWhisper : IParticleMaterial
         var pose = new Pose(p.DrawPos, unit, HashRange(p.Seed + 5, -0.70f, 0.70f) + 0.14f * Sin(ctx.Time * 0.35f + seedPhase), width, p.Rotation);
         // Shallow depth of field: the middle distance is in focus, the near and far are soft.
         float blur = depth == 0 ? 1.9f : depth == 1 ? 1.0f : 1.6f;
-        uint plumC = _ink, haloC = _glow.Sample(0.34f), roseC = _glow.Sample(0.54f), blushC = _glow.Sample(0.80f), pearlC = _glow.Sample(0.99f);
+        uint plumC = _ink, haloC = _glow.Sample(0.34f), blushC = _glow.Sample(0.80f);
 
         // Two passes over every letter (halos, then bodies), so one letter's glow never sits over another's core.
-        Span<uint> line = stackalloc uint[7];
-        Mb.Clear();
-        for (int pass = 0; pass < 2; pass++)
-        {
+        if (ctx.Gpu?.Fx is not { } fx) return;
+
+            // breath made visible: each stroke a fine luminous filament with a soft shade behind it
+            Span<Vector2> path = stackalloc Vector2[48];
+            Span<float> w = stackalloc float[48];
+            Span<uint> c = stackalloc uint[48];
             float x = -width * 0.5f;
             for (int i = 0; i < n; i++)
             {
@@ -515,33 +475,30 @@ public sealed class ParticleWhisper : IParticleMaterial
                 var L = letters[i];
                 float f = L.Focus;
                 if (f <= 0.02f || g.Points.Length == 0) continue;
-
-                // A little handwriting in each letter, on top of however it is arriving or leaving.
                 float lift = 0.5f + L.Rise + HashRange(p.Seed * 131 + i * 17 + 1, -0.05f, 0.05f);
-                float spread = L.Spread;
-                Vector2 away = L.Shift;
-                float soft = L.Soft;
-                float aCore = k * Pow(f, 1.5f), aBody = k * 0.92f * f * (1.1f - 0.12f * blur);
-                float haloReach = unit * Min(1.1f, (0.34f + 0.55f * soft + 0.5f * L.Pop) * blur);
-
-                if (pass == 0)
+                float aBody = k * f * (1.1f - 0.12f * blur);
+                float sigma = unit * Weight * (1f + 0.9f * L.Soft + 0.7f * L.Pop) * (0.88f + 0.16f * blur) + 0.35f * px;
+                Vector2 centre = pose.Map(x0 + g.Advance * 0.5f, lift - 0.35f, L.Spread, L.Shift);
+                if (depth < 2)
+                    fx.Sprite(FxSprite.Orb, centre, new(unit * 1.1f * blur, unit * 1.1f * blur), Tint(haloC, Saturate(aBody * L.Glimmer * (0.16f + 0.5f * L.Pop)), overridden), p.Seed + i, p0: 0.02f);
+                for (int s = 0; s < g.Points.Length; s++)
                 {
-                    if (depth < 2) Glow(g, in pose, x0, lift, spread, away, haloReach * 0.55f, Tint(plumC, aBody * 0.36f, overridden), Tint(plumC, aBody * 0.16f, overridden));
-                    Glow(g, in pose, x0, lift, spread, away, haloReach, Tint(haloC, aBody * L.Glimmer * (0.20f + 0.5f * L.Pop), overridden), Tint(haloC, aBody * L.Glimmer * (0.09f + 0.25f * L.Pop), overridden));
-                }
-                else
-                {
-                    // Rose out at the edges, pearl at the heart; defocus fattens the line and thins its light.
-                    uint clear = Tint(roseC, 0f, overridden);
-                    uint o1 = Tint(roseC, aBody * 0.22f, overridden), o2 = Tint(blushC, aBody * 0.65f, overridden), mid = Tint(pearlC, aCore, overridden);
-                    line[0] = line[6] = clear; line[1] = line[5] = o1; line[2] = line[4] = o2; line[3] = mid;
-                    float sigma = unit * Weight * (1f + 0.9f * soft + 0.7f * L.Pop) * (0.88f + 0.16f * blur) + 0.35f * px;
-                    Ribbons(g, in pose, x0, lift, spread, away, line, sigma);
+                    var src = g.Points[s];
+                    int m = Math.Min(src.Length, path.Length);
+                    if (m < 2) continue;
+                    for (int j = 0; j < m; j++) path[j] = pose.Map(x0 + src[j].X - Slant * src[j].Y, src[j].Y + lift, L.Spread, L.Shift);
+                    float half = sigma * (0.55f + 0.5f * L.Soft);
+                    if (depth < 2)
+                    {
+                        w[..m].Fill(half); c[..m].Fill(Tint(plumC, Saturate(aBody * 0.55f), overridden));
+                        fx.Strand(FxStrip.Shade, path[..m], w[..m], c[..m], half * 3.4f, 1f, p.Seed + i, minStepPx: 3f);
+                    }
+                    w[..m].Fill(half * 0.85f); c[..m].Fill(Tint(blushC, Saturate(aBody * (1f - 0.35f * L.Soft)), overridden));
+                    fx.Strand(FxStrip.Glow, path[..m], w[..m], c[..m], half * (2.6f + 4f * L.Soft), 1.2f, p.Seed + i + s, minStepPx: 2.5f);
                 }
             }
-        }
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-    }
+            return;
+}
 
     // Where a letter sits in the order its phrase goes in, 0 to 1.
     static float OrderOf(Order order, int i, int n, int seed)
@@ -558,72 +515,4 @@ public sealed class ParticleWhisper : IParticleMaterial
         };
     }
 
-    // Soft round glows strung along a letter's strokes: a ribbon as wide as a glow would fold over itself at every tight curve.
-    static void Glow(ScriptFont.Glyph g, in Pose pose, float x0, float lift, float spread, Vector2 away, float radius, uint centre, uint shoulder)
-    {
-        int rings = radius > 36f ? 2 : 1, segs = rings == 2 ? 12 : 8, step = Ring.Length / segs;
-        uint clear = centre & 0x00FFFFFFu;
-        float gap = radius * 0.8f;
-
-        for (int s = 0; s < g.Points.Length; s++)
-        {
-            var pts = g.Points[s];
-            float walked = gap;
-            for (int i = 0; i < pts.Length; i++)
-            {
-                if (i > 0) walked += Vector2.Distance(pts[i], pts[i - 1]) * pose.Unit;
-                if (walked < gap) continue;
-                walked = 0f;
-
-                Vector2 c = pose.Map(x0 + pts[i].X - Slant * pts[i].Y, pts[i].Y + lift, spread, away);
-                Mb.Reserve(1 + rings * segs, segs * 3 + (rings - 1) * segs * 6);
-                int hub = Mb.VertexReserved(c, centre);
-                for (int r = 0; r < rings; r++)
-                {
-                    float reach = radius * (r + 1) / rings;
-                    uint col = r == rings - 1 ? clear : shoulder;
-                    for (int j = 0; j < segs; j++) Mb.VertexReserved(c + new Vector2(Ring[j * step].C, Ring[j * step].S) * reach, col);
-                }
-                for (int j = 0; j < segs; j++) Mb.TriReserved(hub, hub + 1 + j, hub + 1 + (j + 1) % segs);
-                for (int r = 0; r < rings - 1; r++)
-                {
-                    int a = hub + 1 + r * segs, b = a + segs;
-                    for (int j = 0; j < segs; j++) Mb.QuadReserved(a + j, a + (j + 1) % segs, b + j, b + (j + 1) % segs);
-                }
-            }
-        }
-    }
-
-    // One letter's strokes as a soft line, narrowed wherever the stroke curves too tightly for its full width.
-    static void Ribbons(ScriptFont.Glyph g, in Pose pose, float x0, float lift, float spread, Vector2 away, ReadOnlySpan<uint> col, float sigma)
-    {
-        int per = LineAt.Length;
-
-        for (int s = 0; s < g.Points.Length; s++)
-        {
-            var pts = g.Points[s]; var nrm = g.Normals[s]; var wid = g.Width[s]; var room = g.Room[s];
-            int m = pts.Length, first = -1;
-            Mb.Reserve(m * per, (m - 1) * (per - 1) * 6);
-
-            for (int i = 0; i < m; i++)
-            {
-                Vector2 c = pose.Map(x0 + pts[i].X - Slant * pts[i].Y, pts[i].Y + lift, spread, away);
-                Vector2 nv = pose.Turn(nrm[i]);
-                float sc = sigma * wid[i];
-                sc *= Math.Clamp(room[i] * pose.Unit / (LineAt[per - 1] * sc), 0.35f, 1f);
-
-                for (int q = 0; q < per; q++)
-                {
-                    int v = Mb.VertexReserved(c + nv * (LineAt[q] * sc), col[q]);
-                    if (first < 0) first = v;
-                }
-            }
-
-            for (int i = 0; i + 1 < m; i++)
-            {
-                int a = first + i * per, b = a + per;
-                for (int q = 0; q < per - 1; q++) Mb.QuadReserved(a + q, a + q + 1, b + q, b + q + 1);
-            }
-        }
-    }
 }

@@ -108,6 +108,9 @@ public struct ParticlePrimitive
     /// Render-time SpriteFog subdivision selected by SceneRenderer; 0 means use the material's standalone default.
     internal byte FogSubdivision;
 
+    /// Set by an effect whose fog is a volume (Amnesia, Charm): the slab this billow belongs to. When the GPU can march it, the slab draws once, in place of every billow carrying it; otherwise each billow draws as a sprite.
+    internal FogVolumeParams? Volume;
+
     /// Position with the horizontal sway applied: where the particle is actually drawn.
     public readonly Vector2 DrawPos => new(Position.X + Sway, Position.Y);
 

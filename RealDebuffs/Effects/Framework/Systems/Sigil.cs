@@ -463,8 +463,6 @@ public sealed class StrokeSigil : IStrokeMaterial
     public string[] NaturalLanguageWords { get; }
 
     static readonly LightStrand Strand = new();
-    static readonly MeshBuilder Mb = new();
-
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
@@ -493,81 +491,31 @@ public sealed class StrokeSigil : IStrokeMaterial
         float heat = 0.18f * depth;
 
         var pts = st.Pts.AsSpan(0, n);
-        var nrm = st.Nrm.AsSpan(0, n);
         var half = st.Half.AsSpan(0, n);
         var col = st.Col.AsSpan(0, n);
         var lum = st.Lum.AsSpan(0, n);
         bool overridden = ColorOverrideActive;
 
-        Mb.Clear();
+        if (ctx.Gpu?.Fx is not { } fx) return;
 
-        // 1. Bloom: a wide, faint tent, strongest where the light is (stronger on a thin line, which has no glow ribbon).
-        bool fat = width >= 13f * px;
-        float reach = Max(8f * px, width * 0.9f * soften);
-        float bloom = fat ? 0.17f : 0.27f;
-        for (int i = 0; i < n; i++)
-        {
-            half[i] = reach;
-            col[i] = Tint(_palette.Sample(0.20f), alpha * bloom * near * Min(lum[i], 1.6f), overridden);
-        }
-        Mb.Tent(pts, nrm, half, col);
-
-        // 2. Glow.
-        if (fat)
-        {
-            float glowHalf = Max(0.8f * px, width * 0.10f);
-            float glowFeather = Max(3f * px, width * 0.34f * soften);
+            // the line itself burns: a white-hot filament in a coloured corona, over a faint wide spill
             for (int i = 0; i < n; i++)
             {
-                half[i] = glowHalf;
-                col[i] = Tint(_palette.Sample(0.36f + 0.12f * lum[i] - heat), alpha * 0.46f * near * Min(lum[i], 1.5f), overridden);
+                half[i] = Max(0.8f * px, width * 0.055f);
+                col[i] = Tint(_palette.Sample(0.52f + 0.30f * (lum[i] - 0.55f) - heat), alpha * near * Min(lum[i], 1.2f), overridden);
             }
-            Mb.Ribbon(pts, nrm, half, col, glowFeather);
-        }
-
-        // 3. Body.
-        float bodyHalf = Max(0.8f * px, width * 0.060f);
-        for (int i = 0; i < n; i++)
-        {
-            half[i] = bodyHalf;
-            col[i] = Tint(_palette.Sample(0.50f + 0.34f * (lum[i] - 0.55f) - heat), alpha * 0.92f * near * Min(lum[i], 1.25f), overridden);
-        }
-        Mb.Ribbon(pts, nrm, half, col, 1.0f * px);
-
-        // 4. Core: the hot line down the middle, only where the light is up (not on a line too faint to show one).
-        if (alpha * near > 0.35f)
-        {
-            float coreHalf = Max(0.5f * px, width * 0.024f);
-            for (int i = 0; i < n; i++)
+            fx.Strand(FxStrip.Glow, pts, half, col, Max(10f * px, width * 0.62f * soften), 1.3f, s.Seed, minStepPx: 5f * px);
+            if (depth < 0.3f)
             {
-                half[i] = coreHalf;
-                float k = Saturate((lum[i] - 0.35f) / 0.9f);
-                col[i] = Tint(_palette.Sample(0.88f), alpha * near * (0.30f + 0.70f * k), overridden);
+                for (int i = 0; i < n; i++) { half[i] = 0f; col[i] = Tint(_palette.Sample(0.22f), alpha * 0.55f * near * Min(lum[i], 1.5f), overridden); }
+                fx.Strand(FxStrip.Glow, pts, half, col, Max(26f * px, width * 2.0f), 0.55f, s.Seed + 1, minStepPx: 24f * px);
             }
-            Mb.Ribbon(pts, nrm, half, col, 0.8f * px);
-        }
-
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-
-        // The pen: a bright pip where the line is still drawing itself.
-        if (reveal < 0.999f && s.TipFlare > 0.001f)
-            DrawTip(dl, pts[n - 1], width, Saturate(s.TipFlare) * alpha, ctx);
-    }
+            if (reveal < 0.999f && s.TipFlare > 0.001f)
+                fx.Sprite(FxSprite.Star, pts[n - 1], new(width * 2.2f, width * 2.2f), WithAlpha(_palette.Sample(0.7f), Saturate(s.TipFlare) * alpha), s.Seed, rotation: ctx.Time * 4f, p0: 6f);
+            return;
+}
 
     static uint Tint(uint rgb, float a, bool overridden) => DrawHelpers.Tint(rgb, a, overridden);
-
-    void DrawTip(ImDrawListPtr dl, Vector2 tip, float width, float k, in MaterialContext ctx)
-    {
-        if (k <= 0.004f) return;
-        Span<float> rr = stackalloc float[2] { width * 0.35f, width * 1.1f };
-        Span<uint> cc = stackalloc uint[2]
-        {
-            WithAlpha(_palette.Sample(0.62f), 0.40f * k),
-            WithAlpha(_palette.Sample(0.35f), 0f),
-        };
-        MeshDraw.Radial(dl, tip, MeshDraw.WhiteUv(ctx.Time), WithAlpha(_palette.Sample(1f), 0.95f * k),
-                        10, rr, cc, 0f, 1f, 0, 0f);
-    }
 
     public ReadOnlySpan<StrokeEmission> Emissions => _shed;
 
@@ -594,8 +542,6 @@ public sealed class StrokeGlow : IStrokeMaterial
     public string[] NaturalLanguageWords { get; }
 
     static readonly LightStrand Strand = new();
-    static readonly MeshBuilder Mb = new();
-
     public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
@@ -627,8 +573,11 @@ public sealed class StrokeGlow : IStrokeMaterial
             col[i] = DrawHelpers.Tint(_palette.Sample(0.26f + 0.22f * l), alpha * 0.30f * near * l, overridden);
         }
 
-        Mb.Clear();
-        Mb.Tent(st.Pts.AsSpan(0, n), st.Nrm.AsSpan(0, n), half, col);
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-    }
+        if (ctx.Gpu?.Fx is not { } fx) return;
+
+            var glowHalf = st.Half.AsSpan(0, n);
+            glowHalf.Clear();
+            fx.Strand(FxStrip.Glow, st.Pts.AsSpan(0, n), glowHalf, col, width * 0.62f, 1.05f, s.Seed, minStepPx: Max(8f * px, width * 0.3f));
+            return;
+}
 }

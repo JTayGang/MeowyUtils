@@ -24,47 +24,30 @@ public sealed class ParticleFlake : IParticleMaterial
     static readonly uint Scale = Pack(0.16f, 0.15f, 0.16f);
     static readonly uint Metal = Pack(0.78f, 0.74f, 0.68f);
 
-    const int Corners = 5;
-
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
-        if (k <= 0.004f || p.Size <= 0.3f) return;
+        if (k <= 0.004f || p.Size <= 0.3f || ctx.Gpu?.Fx is not { } fx) return;
 
         int seed = p.Seed;
         var tumble = new Tumble(seed, ctx.Time, spinRate: 9f, flipLo: 3f, flipHi: 11f, squashMin: 0.12f, glintShift: 0.7f, glintPower: 6f);
-
         float pick = Hash01(seed + 5);
         uint baseCol = pick < 0.62f ? Rust : (pick < 0.88f ? Scale : Metal);
-        float tone = 0.55f + 0.45f * Hash01(seed + 6);
         uint lit = LerpColor(baseCol, Metal, tumble.Glint * 0.65f);
-
-        float size = p.Size * (1f - 0.25f * p.AgeRatio);
-        float cs = Cos(tumble.Spin), sn = Sin(tumble.Spin);
-        Vector2 pos = p.DrawPos;
-
-        // Irregular pentagon, squashed along the tilt axis, then rotated.
-        Span<Vector2> pts = stackalloc Vector2[Corners];
-        for (int i = 0; i < Corners; i++)
-        {
-            float a = i * (Tau / Corners) + HashRange(seed + 20 + i, -0.35f, 0.35f);
-            float r = size * HashRange(seed + 30 + i, 0.55f, 1.15f);
-            float lx = Cos(a) * r;
-            float ly = Sin(a) * r * tumble.Squash;
-            pts[i] = pos + new Vector2(lx * cs - ly * sn, lx * sn + ly * cs);
-        }
-
+        float size = p.Size * (1f - 0.25f * p.AgeRatio) * 2.0f;
+        float rx = ctx.Time * HashRange(seed + 1, 1.8f, 5.5f) * Sign(seed + 2) + Hash01(seed + 3) * Tau;
+        float ry = ctx.Time * HashRange(seed + 4, 1.2f, 4.5f) * Sign(seed + 5) + Hash01(seed + 6) * Tau;
         float speed = p.Velocity.Length();
         if (speed > 160f)
         {
             float len = Min(speed * 0.028f, 26f);
-            dl.AddLine(pos, pos - p.Velocity / speed * len, WithAlpha(lit, k * 0.22f), Max(1f, size * 0.7f));
+            Vector2 tail = p.DrawPos - p.Velocity / speed * len;
+            fx.Segment(FxStrip.Shade, tail, p.DrawPos, Max(0.5f, size * 0.35f), Max(0.5f, size * 0.55f),
+                       WithAlpha(lit, k * 0.12f), WithAlpha(lit, k * 0.42f), size * 0.45f, 0.65f, seed);
         }
-
-        dl.AddConvexPolyFilled(ref pts[0], Corners, WithAlpha(lit, k * (0.55f + 0.45f * tone)));
-
+        fx.Shard(p.DrawPos, size, 0.34f, new(rx, ry, tumble.Spin), Saturate(k * (0.55f + 0.45f * (0.55f + 0.45f * Hash01(seed + 6)))), WithAlpha(lit, 1f), seed);
         if (tumble.Glint > 0.55f)
-            dl.AddCircleFilled(pos, Max(0.6f, size * 0.38f), WithAlpha(0xFFFFFFFFu, k * 0.60f * tumble.Glint));
+            fx.Sprite(FxSprite.Orb, p.DrawPos, new(size * 0.45f, size * 0.45f), WithAlpha(0xFFFFFFFFu, k * 0.60f * tumble.Glint), seed, p0: 0.05f);
     }
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
@@ -98,30 +81,31 @@ public sealed class ParticleFibre : IParticleMaterial
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
-        if (k <= 0.004f || p.Size <= 0.5f) return;
+        if (k <= 0.004f || p.Size <= 0.5f || ctx.Gpu?.Fx is not { } fx) return;
 
         int seed = p.Seed;
         var tumble = new Tumble(seed, ctx.Time, spinRate: 2.2f, flipLo: 1.5f, flipHi: 5f, squashMin: 0.30f, glintShift: 0.9f, glintPower: 8f);
-
         uint col = LerpColor(Hash01(seed + 5) < 0.6f ? Lit : Dull, Glint, tumble.Glint * 0.7f);
-
-        // A chromatic override keeps each colour's saturation, so it matches the rope's dye instead of muted hemp.
         float dye = ColorOverrideChroma;
         if (dye > 0f) col = Dyed(col, dye);
 
+        const int points = Segments + 1;
+        Span<Vector2> path = stackalloc Vector2[points];
+        Span<float> half = stackalloc float[points];
+        Span<uint> colors = stackalloc uint[points];
         float step = p.Size * (1f - 0.20f * p.AgeRatio) / Segments;
         float bend = HashRange(seed + 6, -1.1f, 1.1f);
-        float width = Max(0.9f, ctx.ScreenScale * 1.05f);
-
+        float width = Max(0.45f, ctx.ScreenScale * 0.52f);
         float heading = tumble.Spin;
-        Vector2 prev = p.DrawPos;
+        path[0] = p.DrawPos;
         for (int i = 0; i < Segments; i++)
         {
             heading += bend / Segments;
-            Vector2 next = prev + new Vector2(Cos(heading), Sin(heading) * tumble.Squash) * step;
-            dl.AddLine(prev, next, WithAlpha(col, k * 0.80f * (1f - 0.28f * i)), width);
-            prev = next;
+            path[i + 1] = path[i] + new Vector2(Cos(heading), Sin(heading) * tumble.Squash) * step;
         }
+        half.Fill(width);
+        for (int i = 0; i < points; i++) colors[i] = WithAlpha(col, k * 0.80f * (1f - 0.20f * i));
+        fx.Strand(FxStrip.Glow, path, half, colors, Max(1.2f, width * 2.4f), 0.72f, seed, minStepPx: 1.5f);
     }
 
     static uint Dyed(uint packed, float saturation)
@@ -203,13 +187,10 @@ public sealed class ParticleWater : ParticleGoop
         { "water", "watery", "aqua", "brine", "seawater" };
 }
 
-/// One flame tongue as a CPU-shaded mesh: noise-eroded density drives alpha and temperature.
+/// One flame tongue rendered by the GPU flame sprite; the shader shapes its density and temperature.
 public sealed class ParticleEmber : IParticleMaterial, ICoatMatter
 {
     FlameMatter? _matter;
-    // Straight alpha: a dim dark fringe would ink an outline round every tongue
-    const float RimLo = 0.12f, RimHi = 0.52f, TempFloor = 0.20f;
-
     readonly string _name;
     readonly Palette _ramp;
 
@@ -232,114 +213,24 @@ public sealed class ParticleEmber : IParticleMaterial, ICoatMatter
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.5f) return;
 
-        float t = ctx.Time;
-        int seed = p.Seed;
-        float sf = (seed & 0x3FFF) * 0.0173f;  // this tongue's private offset into the noise field
-        float age = p.AgeRatio;
+        if (ctx.Gpu?.Fx is not { } fx) return;
+        FxTongue(fx, in p, in ctx, k);
+    }
 
-        // Layer tuning: heat scales temperature, alphaK opacity, tall the aspect, rough the noise erosion.
-        float heat, alphaK, tall, rough;
-        switch (p.Variant)
-        {
-            case 1:  heat = 0.78f; alphaK = 0.44f; tall = 1.02f; rough = 1.95f; break;  // back
-            case 2:  heat = 1.22f; alphaK = 0.92f; tall = 0.86f; rough = 0.90f; break;  // front
-            case 3:  heat = 1.08f; alphaK = 0.90f; tall = 0.42f; rough = 0.80f; break;  // bed: wide, low, continuous
-            default: heat = 1.00f; alphaK = 0.82f; tall = 1.00f; rough = 1.00f; break;  // body
-        }
-
-        // Life envelope: catch fast, hold, then shrink and cool.
-        float grow   = Smooth(age / 0.20f);
-        float decay  = Smooth((age - 0.50f) / 0.50f);
-        float widthK  = (0.70f + 0.30f * grow) * (1f - 0.35f * decay);
-        float heightK = (0.30f + 0.70f * grow) * (1f - 0.45f * decay);
-        heat *= 1f - 0.22f * decay;
-
-        float w = p.Size * 2f * widthK;  // Size is radius-like (half-width)
-        float aspect = (2.3f + 1.4f * Hash01(seed + 3)) * tall;
-        float h = w * aspect * heightK;
+    // The same tongue as a GPU flame: its base, size and life; the shader gives it its shape and temperature.
+    void FxTongue(FxBatch fx, in ParticlePrimitive p, in MaterialContext ctx, float k)
+    {
+        float grow = Smooth(p.AgeRatio / 0.20f), decay = Smooth((p.AgeRatio - 0.50f) / 0.50f);
+        float layer = p.Variant switch { 1 => 0.55f, 2 => 1f, 3 => 0.9f, _ => 0.85f };
+        float tall = p.Variant switch { 2 => 0.86f, 3 => 0.55f, _ => 1f };
+        float w = p.Size * 1.25f * (0.70f + 0.30f * grow) * (1f - 0.35f * decay);
+        float h = p.Size * 2f * (2.3f + 1.4f * Hash01(p.Seed + 3)) * tall * (0.30f + 0.70f * grow) * (1f - 0.45f * decay);
         if (h < 1.5f) return;
-
-        // LOD: vertex count is the cost, so soft back/bed layers and narrow tongues get fewer rows/columns.
-        float px = ctx.ScreenScale;
-        int rows = Math.Clamp((int)(h / 17f) + 3, 5, 11);
-        if (p.Variant == 1 || p.Variant == 3) rows = Math.Max(5, rows - 3);
-        int cols = w > 42f * px ? 4 : (w > 12f * px ? 3 : 2);
-
-        // Lean: per-tongue (squared hash, usually mild), a breeze varying with screen X and time, plus its own motion.
-        float lr = Hash01(seed + 5) * 2f - 1f;
-        float hk = Hash01(seed + 6);
-        float own = lr * (0.22f + 0.42f * hk * hk);
-        float breeze = Noise.Value(t * 0.42f + p.Position.X * 0.0035f, 3.7f) * 0.34f;
-        float lean = Math.Clamp(own + breeze - p.Velocity.X * 0.0016f, -0.46f, 0.46f);
-
-        Vector2 b = p.DrawPos;
-        float flickerPhase = sf * 2.3f;
-
-        // Vertices 0..cols are the skirt row (filled after the loop); the flame proper starts at 'stride'.
-        int stride = cols + 1;
-        int i = stride;
-        for (int r = 0; r <= rows; r++)
-        {
-            float v = r / (float)rows;
-            float vPow = v * Sqrt(v);  // v^1.5: bends grow toward the tip
-
-            float sway = Noise.Value(sf * 3.1f + v * 1.25f, flickerPhase - t * 1.55f) * 0.60f
-                       + Noise.Value(sf * 1.7f + v * 3.20f, flickerPhase * 1.7f - t * 3.60f) * 0.22f;
-            float cx = b.X + lean * h * 0.50f * vPow + sway * w * 1.05f * v;
-            float cy = b.Y - v * h;
-
-            float taper = Pow(1f - v, 0.85f);
-            float belly = 0.50f + 0.50f * Smooth(v / 0.16f);
-            float wobble = 1f + 0.18f * Sin(v * 5.1f + t * 1.9f + flickerPhase);
-            float half = 0.5f * w * taper * belly * wobble;
-
-            float longi = Pow(1f - v, 0.55f);
-            float erodeGain = (0.14f + 0.86f * Smooth(v / 0.75f)) * rough;
-            float tipFade = Smooth((1f - v) / 0.10f);  // exactly 0 at the tip vertex
-            bool fine = v > 0.22f;  // no fine octave near the base
-
-            for (int c = 0; c <= cols; c++)
-            {
-                float u = -1f + 2f * c / cols;
-                float au = Abs(u);
-
-                float cross = 1f - u * u;
-                cross *= Sqrt(cross);  // (1-u^2)^1.5
-
-                float n1 = 0.5f + 0.5f * Noise.Value(u * 1.5f + sf * 5.3f, v * 2.7f - t * 2.6f + flickerPhase);
-                float n = n1;
-                if (fine)
-                {
-                    float n2 = 0.5f + 0.5f * Noise.Value(u * 3.4f + sf * 2.1f, v * 5.6f - t * 4.4f);
-                    n = n1 * 0.62f + n2 * 0.38f;
-                }
-                float erode = (n - 0.5f) * erodeGain * 1.05f;
-
-                float d = cross * longi + erode;
-                d *= 1f - Smooth((au - 0.62f) / 0.38f);  // silhouette edge is exactly 0
-                d *= tipFade;
-                d = Saturate(d);
-
-                float temp = d * (1.30f - 0.62f * v) * heat;
-                temp = Lerp(TempFloor, 1f, temp);
-
-                float a = Smooth((d - RimLo) / (RimHi - RimLo));
-
-                MeshDraw.P[i] = new(cx + u * half, cy);
-                MeshDraw.C[i] = WithAlpha(_ramp.Sample(temp), a * k * alphaK);
-                i++;
-            }
-        }
-
-        // Skirt: the base row copied lower at zero alpha, so a lifted flame dissolves instead of showing a flat cut.
-        float skirt = h * 0.18f;
-        for (int c = 0; c <= cols; c++)
-        {
-            MeshDraw.P[c] = MeshDraw.P[stride + c] + new Vector2(0f, skirt);
-            MeshDraw.C[c] = MeshDraw.C[stride + c] & 0x00FFFFFFu;
-        }
-
-        MeshDraw.Grid(dl, cols, rows + 1, MeshDraw.WhiteUv(t));
+        float own = ColorOverrideActive ? 1f : _name != "particle.ember" ? 0.45f : 0f;   // a theme's flame leans to its hue
+        float lean = Math.Clamp((Hash01(p.Seed + 5) - 0.5f) * 0.3f - p.Velocity.X * 0.0016f, -0.4f, 0.4f);
+        Vector2 up = new(Sin(lean), -Cos(lean));
+        fx.Sprite(FxSprite.Flame, p.DrawPos + up * (h * 0.46f), new(w, h * 0.55f), WithAlpha(_ramp.Sample(0.66f), Saturate(k * layer)),
+                  p.Seed, rotation: lean, p0: 0.90f - 0.2f * decay, p1: own);
     }
 
     public ReadOnlySpan<StrokeEmission> Emissions => Coat;
@@ -355,8 +246,6 @@ public sealed class ParticleCinder : IParticleMaterial
     public string Name => "particle.cinder";
     public string[] NaturalLanguageWords { get; } = { "cinder", "cinders", "ash", "ashes" };
 
-    static readonly uint White = Pack(1.00f, 0.97f, 0.85f);
-
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
@@ -370,31 +259,18 @@ public sealed class ParticleCinder : IParticleMaterial
 
         float r = p.Size * (1f - 0.35f * age);
         Vector2 pos = p.DrawPos;
-        Vector2 uv = MeshDraw.WhiteUv(t);
         float a = k * flick;
-
         float speed = p.Velocity.Length();
+        if (ctx.Gpu?.Fx is not { } fx) return;
+
+        // An ember in the air: a hot grain that the eye smears along its path.
         if (speed > 30f)
         {
-            float len = Min(speed * 0.045f, 42f * ctx.ScreenScale);
-            Vector2 dir = p.Velocity / speed;
-            Vector2 nrm = new Vector2(-dir.Y, dir.X) * (r * 0.9f);
-            Vector2 tail = pos - dir * len;
-
-            uint head = WithAlpha(hot, a * 0.80f);
-            uint none = WithAlpha(hot, 0f);
-            MeshDraw.Quad(dl, uv,
-                          pos + nrm, head, pos - nrm, head,
-                          tail - nrm * 0.15f, none, tail + nrm * 0.15f, none);
+            float half = Min(speed * 0.030f, 30f * ctx.ScreenScale) + r;
+            Vector2 way = p.Velocity / speed;
+            fx.Sprite(FxSprite.Streak, pos - way * (half - r), new(half + r * 2f, r * 3.2f), WithAlpha(hot, a), p.Seed, rotation: Atan2(way.Y, way.X));
         }
-
-        Span<float> rr = stackalloc float[1] { r * 4.2f };
-        Span<uint>  cc = stackalloc uint[1] { WithAlpha(hot, 0f) };
-        MeshDraw.Radial(dl, pos, uv, WithAlpha(hot, a * 0.32f),
-                        8, rr, cc, rotation: 0f, squashY: 1f, seed: p.Seed, irregular: 0f);
-
-        uint core = LerpColor(hot, White, Max(0f, 1f - age * 2.2f) * 0.75f);
-        dl.AddCircleFilled(pos, r, WithAlpha(core, a * 0.95f));
+        else fx.Sprite(FxSprite.Orb, pos, new(r * 4f, r * 4f), WithAlpha(hot, a), p.Seed, p0: 0.22f);
     }
 }
 
@@ -404,7 +280,6 @@ public sealed class ParticleSpark : IParticleMaterial
     public string Name => "particle.spark";
     public string[] NaturalLanguageWords { get; } = { "spark", "sparks" };
 
-    static readonly uint White = Pack(1.00f, 1.00f, 0.96f);
     static readonly uint Gold  = Pack(1.00f, 0.78f, 0.32f);
 
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
@@ -418,37 +293,24 @@ public sealed class ParticleSpark : IParticleMaterial
         if (size <= 0.3f) return;
 
         float heat = Hash01(p.Seed);
-        uint core = LerpColor(Gold, White, heat);
-        uint halo = LerpColor(Gold, White, heat * 0.5f);
+        uint core = LerpColor(Gold, IceColor.White, heat);
+        uint halo = LerpColor(Gold, IceColor.White, heat * 0.5f);
 
         Vector2 pos = p.DrawPos;
 
         // Stateless trail: where the spark was 60ms ago, from its current velocity.
         float speed = p.Velocity.Length();
-        if (speed > 40f)
-        {
-            Vector2 tail = pos - p.Velocity / speed * Min(speed * 0.06f, 60f);
-            float trailAlpha = alpha * 0.55f;
+        if (ctx.Gpu?.Fx is not { } fx) return;
 
-            dl.AddLine(tail, pos, WithAlpha(halo, trailAlpha * 0.45f), size * 2.2f);
-
-            // Four segments of rising alpha and width: AddLine is single-colour, so this stands in for a gradient.
-            const int segments = 4;
-            for (int i = 0; i < segments; i++)
+            if (speed > 40f)
             {
-                float t0 = (float)i / segments;
-                Vector2 a = Vector2.Lerp(tail, pos, t0);
-                Vector2 b = Vector2.Lerp(tail, pos, (i + 1f) / segments);
-                dl.AddLine(a, b, WithAlpha(core, trailAlpha * (0.15f + 0.85f * t0)), size * (0.55f + 1.25f * t0));
+                float half = Min(speed * 0.035f, 36f) + size;
+                Vector2 way = p.Velocity / speed;
+                fx.Sprite(FxSprite.Streak, pos - way * (half - size), new(half + size * 2f, size * 3f), WithAlpha(core, alpha), p.Seed, rotation: Atan2(way.Y, way.X));
             }
-
-            dl.AddCircleFilled(tail, size * 0.45f, WithAlpha(core, trailAlpha * 0.35f));
-        }
-
-        dl.AddCircleFilled(pos, size * 2.4f,  WithAlpha(halo, alpha * 0.16f));
-        dl.AddCircleFilled(pos, size,         WithAlpha(core, alpha * 0.88f));
-        dl.AddCircleFilled(pos, size * 0.45f, WithAlpha(White, alpha * 0.95f));
-    }
+            else fx.Sprite(FxSprite.Orb, pos, new(size * 4f, size * 4f), WithAlpha(halo, alpha), p.Seed, p0: 0.24f);
+            return;
+}
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
 
@@ -529,8 +391,6 @@ public sealed class ParticlePuff : IParticleMaterial
 
     public static readonly ParticlePuff[] All = { Smoke, Mist, Dust, Miasma };
 
-    const int Segs = 12;
-
     readonly Look _look;
     readonly StrokeEmission[] _emissions;
 
@@ -549,6 +409,7 @@ public sealed class ParticlePuff : IParticleMaterial
         quadPx = 0f;
         ref readonly Look L = ref _look;
         if (!L.GpuTile || L.Ramp is null || p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)) return false;
+        if (p.Volume != null && ctx.Gpu is { FogVolReady: true }) return false;   // a volume's billows are not sprites
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.003f || p.Size <= L.MinSize || !float.IsFinite(k) || !float.IsFinite(p.Size)) return false;
         float age = p.AgeRatio;
@@ -572,35 +433,46 @@ public sealed class ParticlePuff : IParticleMaterial
         float radius = p.Size * (L.GrowFrom + L.GrowBy * Smooth(age));
         float fade = (L.FadeIn > 0f ? Min(age / L.FadeIn, 1f) : 1f)
                    * (L.FadeOutAt < 1f ? 1f - Smooth((age - L.FadeOutAt) / (1f - L.FadeOutAt)) : 1f);
-        float a = k * fade * L.Alpha * (1f - L.Thin * Smooth(age));
-        if (a <= 0.002f || radius <= L.MinSize) return;
+        float alpha = k * fade * L.Alpha * (1f - L.Thin * Smooth(age));
+        if (alpha <= 0.002f || radius <= L.MinSize) return;
 
         if (L.Ramp is { } ramp)
         {
+            if (p.Volume != null && ctx.Gpu is { FogVolReady: true } gv && DrawFogVolume(dl, gv, p.Volume, ramp)) return;
             float squash = p.Variant > 0 ? p.Variant * 0.01f : L.Squash;
-            if (!L.GpuTile || !TryDrawFogTile(dl, in p, in ctx, ramp, radius, a, squash, L.Irregular, ctx.Time, L.FogStyle))
-                Billow(dl, in p, in ctx, ramp, radius, a, squash, L.Irregular, ctx.Time);
+            // The volume and atlas are both GPU paths. Atlas exhaustion or device loss skips this billow rather than drawing it on CPU.
+            TryDrawFogTile(dl, in p, in ctx, ramp, radius, alpha, squash, L.Irregular, ctx.Time, L.FogStyle);
             return;
         }
 
+        if (ctx.Gpu?.Fx is not { } fx) return;
         uint body = L.CoolSpan > 0f ? LerpColor(L.Warm, L.Cool, Smooth(age / L.CoolSpan)) : L.Warm;
-        Vector2 pos = p.DrawPos;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-        float rot = Hash01(p.Seed + 9) * Tau;
+        float under = L.CoolSpan > 0f && Name == "particle.smoke" ? 1f - Smooth(age / L.CoolSpan) : 0f;
+        fx.Sprite(FxSprite.Smoke, p.DrawPos, new(radius * 1.35f, radius * 1.35f * L.Squash), WithAlpha(body, Saturate(alpha * (Name == "particle.mist" ? 0.8f : 1.5f))), p.Seed,
+                  rotation: (Hash01(p.Seed + 9) - 0.5f) * 1.2f, p0: under);
+    }
 
-        Blob(dl, pos, uv, body, a, 1f, radius, rot, L.Squash, p.Seed, L.Irregular);
-
-        if (L.Highlight != 0)
+    /// Registers the billow's slab with the batch (the ramp's four stops become its colours) and, for the first billow of the frame, puts the slab's image in the draw list. If the volume path cannot be used, Draw tries the GPU fog atlas.
+    static bool DrawFogVolume(ImDrawListPtr dl, GpuBatch gpu, FogVolumeParams vol, Palette ramp)
+    {
+        int slot = gpu.FogSlabSlot(vol);
+        if (slot < 0)
         {
-            Vector2 toLight = L.LitFromBelow ? new Vector2(0f, 0.85f) : new Vector2(StudioLighting.Key.X, StudioLighting.Key.Y);
-            Blob(dl, pos + toLight * (radius * 0.30f), uv, L.Highlight, a, 0.85f, radius * 0.70f, rot + 1.3f, L.Squash, p.Seed + 77, L.Irregular - 0.1f);
+            int n = Math.Max(1, Math.Min(4, ramp.StopCount));
+            Vector3 Stop(int i) { Vector4 s = ramp.StopAt(Math.Min(i, n - 1)); return new(s.X, s.Y, s.Z); }
+            vol.Shadow = Stop(0); vol.Mid = Stop(1); vol.Lit = Stop(2); vol.Peak = Stop(3);
+            vol.Recolour = ColorOverrideParams;
+            slot = gpu.AddFogSlab(vol);
+            if (slot < 0) return false;
         }
+        if (gpu.TakeFogSlabPlace(slot)) gpu.PlaceFogSlab?.Invoke(dl, slot);
+        return true;
     }
 
     static bool TryDrawFogTile(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx, Palette ramp,
                                float radius, float alpha, float squash, float irregular, float time, int fogStyle)
     {
-        // Owner-scoped to Amnesia and Charm; custom material overrides on other effects stay on CPU Billow.
+        // The detailed atlas is scoped to the built-in Amnesia and Charm fog materials.
         if (p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)) return false;
         var gpu = ctx.Gpu;
         if (gpu is not { Ready: true, FogReady: true } || gpu.PlaceFogTile is not { } place) return false;
@@ -652,7 +524,7 @@ public sealed class ParticlePuff : IParticleMaterial
         Vector2 rx = new Vector2(cosR, sinR) * (radius * ext);
         Vector2 ry = new Vector2(-sinR, cosR) * (radius * ext * squash);
 
-        // Reserve-all-before-write means atlas exhaustion always falls back to the complete CPU billow, never half a puff.
+        // Reserve-all-before-write prevents partial billows; insufficient atlas space skips this puff.
         for (int y = 0; y < grid; y++)
         for (int x = 0; x < grid; x++)
         {
@@ -671,94 +543,7 @@ public sealed class ParticlePuff : IParticleMaterial
         return true;
     }
 
-    // The billow: a polar mesh whose warped-noise folds are lit by the shared environment key.
-    const int BillowRings = 7, BillowSegs = 28;
-    static readonly MeshBuilder Mb = new();
-    static readonly (float C, float S)[] Dir = BuildDirs();
-
-    static (float, float)[] BuildDirs()
-    {
-        var d = new (float, float)[BillowSegs];
-        for (int j = 0; j < BillowSegs; j++) d[j] = (Cos(Tau * j / BillowSegs), Sin(Tau * j / BillowSegs));
-        return d;
-    }
-
-    static void Billow(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx, Palette ramp,
-                               float radius, float a, float squash, float irregular, float time)
-    {
-        Vector2 c = p.DrawPos;
-        float cosR = Cos(p.Rotation), sinR = Sin(p.Rotation);
-
-        // The turn of the pattern: it slowly swirls about the billow's heart, one way or the other.
-        float swirl = Hash01(p.Seed + 12) * Tau + time * HashRange(p.Seed + 13, -0.07f, 0.07f);
-        float cosP = Cos(swirl), sinP = Sin(swirl);
-        float ox = HashRange(p.Seed + 14, 0f, 200f) + time * 0.035f, oy = HashRange(p.Seed + 15, 0f, 200f);
-        float freq = HashRange(p.Seed + 16, 0.95f, 1.45f);
-
-        // The world key is already in view space like the other screen-space materials; a near-camera light has little screen-plane direction, so folds light more evenly.
-        Vector2 toLight = new(StudioLighting.Key.X, StudioLighting.Key.Y);
-        float projected = toLight.Length();
-        float side = Saturate(projected * 1.35f);
-        toLight = projected > 1e-3f ? toLight / projected : new Vector2(0f, -1f);
-        float lux = (toLight.X * cosR + toLight.Y * sinR), luy = (-toLight.X * sinR + toLight.Y * cosR) / squash;
-        float ll = Sqrt(lux * lux + luy * luy);
-        lux /= ll; luy /= ll;
-        float lnx = (cosP * lux - sinP * luy) * 0.70f * side, lny = (sinP * lux + cosP * luy) * 0.70f * side;
-
-        Mb.Clear();
-        Mb.Reserve(1 + BillowRings * BillowSegs, BillowSegs * 3 + (BillowRings - 1) * BillowSegs * 6);
-        for (int r = -1; r < BillowRings; r++)
-        {
-            float rr = r < 0 ? 0f : (r + 1f) / BillowRings;
-            for (int j = 0; j < (r < 0 ? 1 : BillowSegs); j++)
-            {
-                float ux = r < 0 ? 0f : Dir[j].C * rr, uy = r < 0 ? 0f : Dir[j].S * rr;
-                float nx = (cosP * ux - sinP * uy) * freq + ox, ny = (sinP * ux + cosP * uy) * freq + oy;
-
-                // Domain warp, so the folds curl rather than blob.
-                float qx = nx + 0.6f * Noise.Value(nx * 0.55f + 3.1f, ny * 0.55f), qy = ny + 0.6f * Noise.Value(nx * 0.55f, ny * 0.55f + 7.7f);
-                float d0 = 0.70f + 0.80f * Noise.Fbm(qx, qy, 2);
-                float d1 = 0.70f + 0.80f * Noise.Fbm(qx + lnx, qy + lny, 2);
-
-                float edge = 1f - Smooth(0.28f, 1f, rr);
-                float dens = Saturate(d0);
-                float core = Smooth(0.75f, 0.05f, rr);
-                float lit = Saturate(0.46f + 0.95f * (d0 - d1) + 0.20f * side * (ux * lux + uy * luy) - 0.26f * core * dens);
-
-                float wob = 1f + irregular * 0.5f * (d0 - 0.5f);
-                float sx = ux * wob, sy = uy * wob * squash;
-                Vector2 pos = c + new Vector2(sx * cosR - sy * sinR, sx * sinR + sy * cosR) * radius;
-                // Thin fog at a rim stays rosy instead of washing out to white.
-                float thick = edge * Pow(dens, 1.3f);
-                Mb.VertexReserved(pos, WithAlpha(ramp.Sample(lit * (0.72f + 0.28f * Saturate(thick * 1.8f))), a * thick));
-            }
-        }
-
-        for (int j = 0; j < BillowSegs; j++) Mb.TriReserved(0, 1 + j, 1 + (j + 1) % BillowSegs);
-        for (int r = 0; r < BillowRings - 1; r++)
-        {
-            int a0 = 1 + r * BillowSegs, a1 = a0 + BillowSegs;
-            for (int j = 0; j < BillowSegs; j++)
-            {
-                int jn = (j + 1) % BillowSegs;
-                Mb.QuadReserved(a0 + j, a0 + jn, a1 + j, a1 + jn);
-            }
-        }
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
-    }
-
     // Centre at alpha * centre, mid ring at 0.65 of that, outer ring transparent.
-    static void Blob(ImDrawListPtr dl, Vector2 pos, Vector2 uv, uint color, float a, float centre,
-                             float radius, float rot, float squash, int seed, float irregular)
-    {
-        Span<float> rr = stackalloc float[2] { radius * 0.5f, radius };
-        Span<uint> cc = stackalloc uint[2]
-        {
-            WithAlpha(color, a * centre * 0.65f),
-            WithAlpha(color, 0f),
-        };
-        MeshDraw.Radial(dl, pos, uv, WithAlpha(color, a * centre), Segs, rr, cc, rot, squash, seed, irregular);
-    }
 }
 
 /// The generic puffs; themed puffs register with their theme.
@@ -790,10 +575,7 @@ public sealed class ParticleRune : IParticleMaterial
     public string[] NaturalLanguageWords { get; }
 
     const int MaxPts = 24;
-    static readonly MeshBuilder Mb = new();
     static readonly Vector2[] Pts = new Vector2[MaxPts];
-    static readonly Vector2[] Nrm = new Vector2[MaxPts];
-    static readonly float[] Reach = new float[MaxPts];
 
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
@@ -814,61 +596,33 @@ public sealed class ParticleRune : IParticleMaterial
         k *= flicker;
 
         float px = ctx.ScreenScale;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
         Vector2 pos = p.DrawPos;
         bool overridden = ColorOverrideActive;
 
         // The pool of light the rune sits in.
-        Span<float> rr = stackalloc float[2] { size * 0.75f, size * (inscribed ? 1.5f : 1.9f) };
-        Span<uint> rc = stackalloc uint[2]
-        {
-            WithAlpha(_palette.Sample(0.30f), k * (inscribed ? 0.10f : 0.17f)),
-            WithAlpha(_palette.Sample(0.20f), 0f),
-        };
-        MeshDraw.Radial(dl, pos, uv, WithAlpha(_palette.Sample(0.34f), k * (inscribed ? 0.15f : 0.26f)),
-                        12, rr, rc, 0f, 1f, 0, 0f);
+        if (ctx.Gpu?.Fx is not { } fx) return;
 
-        float cos = Cos(p.Rotation), sin = Sin(p.Rotation);
-        var strokes = RuneGlyphs.Strokes(glyph);
-
-        float bloom = Max(2.2f * px, size * (inscribed ? 0.16f : 0.26f));
-        float bodyHalf = Max(0.65f * px, size * 0.050f);
-        float coreHalf = Max(0.40f * px, size * 0.020f);
-
-        uint bloomCol = Tint(_palette.Sample(0.30f), k * 0.30f, overridden);
-        uint bodyCol  = Tint(_palette.Sample(0.70f), k * 0.95f, overridden);
-        uint coreCol  = Tint(_palette.Sample(0.95f), k * 0.90f, overridden);
-
-        // Three passes across every stroke (bloom, body, core), so one stroke's glow never sits over another's core.
-        Mb.Clear();
-        for (int pass = 0; pass < 3; pass++)
-        {
-            foreach (var line in strokes)
+            fx.Sprite(FxSprite.Orb, pos, new(size * 2.0f, size * 2.0f), WithAlpha(_palette.Sample(0.30f), k * (inscribed ? 0.14f : 0.26f)), p.Seed, p0: 0.02f);
+            float c2 = Cos(p.Rotation), s2 = Sin(p.Rotation);
+            var lines = RuneGlyphs.Strokes(glyph);
+            Span<float> w = stackalloc float[MaxPts];
+            Span<uint> ink = stackalloc uint[MaxPts];
+            w.Fill(Max(0.55f * px, size * 0.042f));
+            ink.Fill(Tint(_palette.Sample(0.70f), Saturate(k), overridden));
+            int stroke = 0;
+            foreach (var line in lines)
             {
                 int n = Math.Min(line.Length, MaxPts);
                 if (n < 2) continue;
-
                 for (int i = 0; i < n; i++)
                 {
                     Vector2 g = line[i] * size;
-                    Pts[i] = pos + new Vector2(g.X * cos - g.Y * sin, g.X * sin + g.Y * cos);
+                    Pts[i] = pos + new Vector2(g.X * c2 - g.Y * s2, g.X * s2 + g.Y * c2);
                 }
-                MeshBuilder.MiterNormals(Pts.AsSpan(0, n), Nrm.AsSpan(0, n));
-
-                if (pass == 0)
-                {
-                    Array.Fill(Reach, bloom, 0, n);
-                    Mb.Tent(Pts.AsSpan(0, n), Nrm.AsSpan(0, n), Reach.AsSpan(0, n), bloomCol);
-                }
-                else
-                {
-                    Array.Fill(Reach, pass == 1 ? bodyHalf : coreHalf, 0, n);
-                    Mb.Ribbon(Pts.AsSpan(0, n), Nrm.AsSpan(0, n), Reach.AsSpan(0, n), pass == 1 ? bodyCol : coreCol, 0.8f * px);
-                }
+                fx.Strand(FxStrip.Glow, Pts.AsSpan(0, n), w[..n], ink[..n], Max(3f * px, size * (inscribed ? 0.20f : 0.32f)), 1.25f, p.Seed + stroke++, minStepPx: 2f);
             }
-        }
-        Mb.Flush(dl, uv);
-    }
+            return;
+}
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
 
@@ -922,42 +676,21 @@ public sealed class ParticleMote : IParticleMaterial
         k *= twinkle;
 
         Vector2 pos = p.DrawPos;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
         float px = ctx.ScreenScale;
 
-        if (size > BokehFrom * px)
-        {
-            // Out of focus: a dim disc with a slightly brighter rim.
-            Span<float> rr = stackalloc float[3] { size * 0.80f, size * 0.93f, size };
-            Span<uint> rc = stackalloc uint[3]
+        if (ctx.Gpu?.Fx is not { } fx) return;
+
+            // near the lens a mote is a soft disc; in focus it is a pinpoint of light with its own glare
+            if (size > BokehFrom * px)
+                fx.Sprite(FxSprite.Bokeh, pos, new(size, size), WithAlpha(_palette.Sample(0.48f), Saturate(k * 0.55f)), p.Seed);
+            else
             {
-                WithAlpha(_palette.Sample(0.34f), k * 0.17f),
-                WithAlpha(_palette.Sample(0.50f), k * 0.26f),
-                WithAlpha(_palette.Sample(0.40f), 0f),
-            };
-            MeshDraw.Radial(dl, pos, uv, WithAlpha(_palette.Sample(0.30f), k * 0.12f),
-                            18, rr, rc, 0f, 1f, 0, 0f);
+                fx.Sprite(FxSprite.Orb, pos, new(size * 4.2f, size * 4.2f), WithAlpha(_palette.Sample(0.62f), Saturate(k)), p.Seed, p0: 0.13f);
+                if (_flares && (p.Seed & 7) == 0)
+                    fx.Sprite(FxSprite.Star, pos, new(size * 6f, size * 6f), WithAlpha(_palette.Sample(0.85f), Saturate(k * 0.7f)), p.Seed, p0: 4f);
+            }
             return;
-        }
-
-        Span<float> hr = stackalloc float[2] { size * 1.4f, size * 3.2f };
-        Span<uint> hc = stackalloc uint[2]
-        {
-            WithAlpha(_palette.Sample(0.45f), k * 0.30f),
-            WithAlpha(_palette.Sample(0.25f), 0f),
-        };
-        MeshDraw.Radial(dl, pos, uv, WithAlpha(_palette.Sample(0.60f), k * 0.55f), 10, hr, hc, 0f, 1f, 0, 0f);
-        dl.AddCircleFilled(pos, Max(0.7f, size * 0.55f), WithAlpha(_palette.Sample(0.97f), k * 0.95f));
-
-        // A flare on about one in eight.
-        if (_flares && (p.Seed & 7) == 0)
-        {
-            float r = size * 4.2f;
-            uint ray = WithAlpha(_palette.Sample(0.85f), k * 0.55f);
-            dl.AddLine(pos + new Vector2(-r, 0f), pos + new Vector2(r, 0f), ray, 0.8f);
-            dl.AddLine(pos + new Vector2(0f, -r), pos + new Vector2(0f, r), ray, 0.8f);
-        }
-    }
+}
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
 

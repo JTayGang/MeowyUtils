@@ -30,6 +30,47 @@ internal sealed unsafe class GpuRenderer : IDisposable
     ID3D11DeviceContext? _immediate, _deferred;
     ID3D11VertexShader? _vsTube, _vsCup, _vsSolid, _vsDrop, _vsFull, _vsRibbon, _vsQuad, _vsStrip, _vsFog;
     ID3D11PixelShader? _ps, _psResolve, _psLiquid, _psFog;
+    // volumetric fog: PSFogVol marches a slab in world space into its own half-resolution target; noise baked on a worker, camera and depth from GameDepth
+    ID3D11PixelShader? _psFogVol;
+    ID3D11Texture3D? _fogNoise;
+    ID3D11ShaderResourceView? _fogNoiseSrv;
+    ID3D11SamplerState? _fogSamp;
+    ID3D11Buffer? _fogVolCb;
+    readonly ID3D11Texture2D?[] _fogSlabTex = new ID3D11Texture2D?[GpuBatch.MaxFogSlabs];
+    readonly ID3D11ShaderResourceView?[] _fogSlabSrv = new ID3D11ShaderResourceView?[GpuBatch.MaxFogSlabs];
+    readonly ID3D11RenderTargetView?[] _fogSlabRtv = new ID3D11RenderTargetView?[GpuBatch.MaxFogSlabs];
+    int _fogSlabW, _fogSlabH;
+    float _time;
+    Task<byte[]>? _noiseBake;
+    readonly GameDepth _gameDepth = new();
+    bool _fogVolFailed;
+    const float FogVolScale = 0.5f;               // the volume is smooth: it is marched at half resolution and the draw list stretches it
+    const uint FogVolBytes = 20 * 16;
+    readonly Vector4[] _fogVolBlock = new Vector4[20];
+    public string? FogVolError { get; private set; }
+    /// What the camera and depth reads found last (for '/realdebuffs gpu').
+    public string FogVolStatus => _fogVolFailed ? "stopped: " + FogVolError : _fogNoiseSrv == null ? "baking noise" : _gameDepth.Status;
+    /// True if slabs can be marched now (shader and noise are up).
+    public bool FogVolAvailable => !_fogVolFailed && _psFogVol != null && _fogNoiseSrv != null && _fogVolCb != null && _fogSamp != null;
+    public ImTextureID FogSlabTexture(int slot)
+    {
+        nint p = _fogSlabSrv[slot]?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p);
+    }
+    /// The camera this frame, from the game's matrix (or a screen-locked stand-in when it is unavailable), for the batch.
+    public FogCamera CaptureFogCamera(float aspect)
+    {
+        if (_gameDepth.TryViewProjection(out Matrix4x4 vp) && FogCamera.TryFromViewProjection(vp, out FogCamera cam)) return cam;
+        return FogCamera.Screen(aspect);
+    }
+
+    ID3D11VertexShader? _vsEyeMesh;                                          // real 3D eyes (VSEyeMesh / PSEyeMesh), their instances in _eyeInst (t10)
+    ID3D11PixelShader? _psEyeMesh;
+    ID3D11Texture2D? _eyeInst;
+    ID3D11ShaderResourceView? _eyeInstSrv;
+    const uint EyeMeshVerts = 64 * 48 * 6 + 96 * 30 * 6 + 52 * 5 * 6;          // globe, skin, lashes (see Gpu3D.hlsl)
+    public string? EyeMeshError { get; private set; }
+    /// True if eye meshes can be drawn (else Hysteria packs its impostors).
+    public bool EyeMeshReady => _vsEyeMesh != null && _psEyeMesh != null && _eyeInstSrv != null;
     ID3D11Texture2D? _fogData, _fogAtlas;
     ID3D11ShaderResourceView? _fogDataSrv, _fogAtlasSrv;
     ID3D11ShaderResourceView[]? _fogDataSrvArr;
@@ -87,6 +128,10 @@ internal sealed unsafe class GpuRenderer : IDisposable
         get { nint p = _outUnderSrv?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p); }
     }
 
+    /// The two pictures as native views, so the Fx layer's glass and light can see what already lies beneath it.
+    public nint UnderView => _outUnderSrv?.NativePointer ?? 0;
+    public nint MainView => _outSrv?.NativePointer ?? 0;
+
     public bool FogAvailable => !_fogFailed && _vsFog != null && _psFog != null;
     public string? FogError { get; private set; }
     public ImTextureID FogTexture
@@ -113,6 +158,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
     public void Render(GpuBatch b, StudioLightRig rig, float time)
     {
         if (_device == null || _out == null) return;
+        _time = time;
         var imm = _immediate!;
         Poll(imm);
         if (b.HasUnder || b.HasMain)
@@ -129,6 +175,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         if (b.HasMain) RenderPicture(b, _outRtv!, false);
         if (b.FogCount > 0 && _fogAtlasRtv != null && _fogData != null && _fogDataSrvArr != null && _vsFog != null && _psFog != null)
             RenderFogAtlas(b);
+        if (b.FogSlabCount > 0 && FogVolAvailableNow()) RenderFogSlabs(b);
         if (slot is int s1) { imm.End(_timers[s1].end); imm.End(_timers[s1].disjoint); _timers[s1].pending = true; }
     }
 
@@ -143,6 +190,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         UploadRows(imm, _data[3]!, b.Solids, GpuBatch.DropBase, b.DropCount * GpuBatch.DropFloats);
         UploadRows(imm, _data[4]!, b.Film, 0, b.RowCount * 3);
         UploadRows(imm, _data[4]!, b.Film, GpuBatch.MaxRows * 3, b.LinkFilmCount * 16);
+        if (!under && b.EyeMeshCount > 0 && EyeMeshReady) UploadRows(imm, _eyeInst!, b.EyeMeshes, 0, b.EyeMeshCount * GpuBatch.EyeMeshFloats);
         UploadStrips(imm, _strips!, b);
         fixed (Vector4* l = b.Liquids) imm.UpdateSubresource(_liquids!, 0u, null, (IntPtr)l, 0u, 0u);
 
@@ -177,6 +225,13 @@ internal sealed unsafe class GpuRenderer : IDisposable
             if (b.CupCount > 0) { ctx.VSSetShader(_vsCup); ctx.DrawInstanced(CupVerts, (uint)b.CupCount, 0, 0); }
             if (b.SolidCount > 0) { ctx.VSSetShader(_vsSolid); ctx.DrawInstanced(SolidVerts, (uint)b.SolidCount, 0, 0); }
             if (b.DropCount > 0) { ctx.VSSetShader(_vsDrop); ctx.DrawInstanced(GpuBatch.DropVerts, (uint)b.DropCount, 0, 0); }   // drops have a small grid of their own, and no shadow
+            if (b.EyeMeshCount > 0 && EyeMeshReady)   // 3D eyes: their own pixel shader and instance table, depth-tested with everything else
+            {
+                ctx.VSSetShaderResources(10, new[] { _eyeInstSrv! }); ctx.PSSetShaderResources(10, new[] { _eyeInstSrv! });
+                ctx.VSSetShader(_vsEyeMesh); ctx.PSSetShader(_psEyeMesh);
+                ctx.DrawInstanced(EyeMeshVerts, (uint)b.EyeMeshCount, 0, 0);
+                ctx.PSSetShader(_ps);
+            }
             if (b.RibbonRowCount > 0) { ctx.PSSetShader(_psLiquid); ctx.VSSetShader(_vsRibbon); ctx.Draw((uint)b.RibbonRowCount * GpuBatch.RibbonVertsPerRow, 0); }   // a coat's bands, sharing the depth
         }
         else
@@ -239,7 +294,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
 
     // ---- setup ----
 
-    /// Lazily allocates the non-MSAA atlas and float metadata texture; failure leaves the CPU billow fallback available.
+    /// Lazily allocates the non-MSAA atlas and float metadata texture; failure disables the atlas path; affected GPU billows are skipped.
     public bool EnsureFogAtlas()
     {
         if (_fogFailed || _device == null || _vsFog == null || _psFog == null) return false;
@@ -286,6 +341,95 @@ internal sealed unsafe class GpuRenderer : IDisposable
         imm.ExecuteCommandList(list, true);
     }
 
+    /// Uploads the noise once its bake has finished; true when slabs can be marched.
+    bool FogVolAvailableNow()
+    {
+        if (_fogVolFailed || _psFogVol == null) return false;
+        if (_fogNoiseSrv == null)
+        {
+            if (_noiseBake is not { IsCompletedSuccessfully: true }) return false;
+            try
+            {
+                byte[] noise = _noiseBake.Result; int n = FogNoise.Size;
+                _fogNoise = _device!.CreateTexture3D(new Texture3DDescription(Format.R8G8B8A8_UNorm, (uint)n, (uint)n, (uint)n, 1, BindFlags.ShaderResource, ResourceUsage.Default));
+                fixed (byte* p = noise) _immediate!.UpdateSubresource(_fogNoise, 0u, null, (IntPtr)p, (uint)(n * 4), (uint)(n * n * 4));
+                _fogNoiseSrv = _device.CreateShaderResourceView(_fogNoise, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture3D, Format.R8G8B8A8_UNorm, 0, 1));
+            }
+            catch (Exception ex) { FogVolError = ex.GetBaseException().Message; _fogVolFailed = true; Drop(ref _fogNoiseSrv); Drop(ref _fogNoise); return false; }
+        }
+        return true;
+    }
+
+    void EnsureFogSlabTargets()
+    {
+        int w = Math.Max(64, (int)(_lw * FogVolScale)), h = Math.Max(64, (int)(_lh * FogVolScale));
+        if (w == _fogSlabW && h == _fogSlabH && _fogSlabRtv[0] != null) return;
+        for (int i = 0; i < _fogSlabTex.Length; i++)
+        {
+            Drop(ref _fogSlabRtv[i]); Drop(ref _fogSlabSrv[i]); Drop(ref _fogSlabTex[i]);
+            _fogSlabTex[i] = _device!.CreateTexture2D(Format.R8G8B8A8_UNorm, (uint)w, (uint)h, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget, usage: ResourceUsage.Default);
+            _fogSlabSrv[i] = _device.CreateShaderResourceView(_fogSlabTex[i]!, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R8G8B8A8_UNorm, 0, 1));
+            _fogSlabRtv[i] = _device.CreateRenderTargetView(_fogSlabTex[i]!, new RenderTargetViewDescription(RenderTargetViewDimension.Texture2D, Format.R8G8B8A8_UNorm));
+        }
+        _fogSlabW = w; _fogSlabH = h;
+    }
+
+    /// One pass per slab: marches the volume against the game's depth into the slab's own target; each pass is executed before the next slab's constants are written.
+    void RenderFogSlabs(GpuBatch b)
+    {
+        try
+        {
+            EnsureFogSlabTargets();
+            var imm = _immediate!; var ctx = _deferred!;
+            ID3D11ShaderResourceView? depth = null; uint dw = 0, dh = 0;
+            bool hasDepth = b.FogCam.HasDepth && _gameDepth.TryDepth(_device!, out depth, out dw, out dh);
+            FogCamera cam = b.FogCam;
+            for (int i = 0; i < b.FogSlabCount; i++)
+            {
+                FogVolumeParams p = b.FogSlabs[i]!;
+                var v = _fogVolBlock;
+                v[0] = new(_fogSlabW, _fogSlabH, 1f / _fogSlabW, 1f / _fogSlabH);
+                v[1] = new(cam.Eye, _time);
+                v[2] = new(cam.Right, hasDepth ? 1f : 0f); v[3] = new(cam.Up, dw); v[4] = new(cam.Forward, dh);
+                Matrix4x4 m = cam.InverseViewProjection;
+                v[5] = new(m.M11, m.M12, m.M13, m.M14); v[6] = new(m.M21, m.M22, m.M23, m.M24); v[7] = new(m.M31, m.M32, m.M33, m.M34); v[8] = new(m.M41, m.M42, m.M43, m.M44);
+                v[9] = new(p.Near, p.Far, p.Steps, p.Style);
+                v[10] = new(p.Intensity, p.Sigma, p.Cover, p.Travel);
+                v[11] = new(p.Wind, p.Seed);
+                v[12] = new(p.EnvIn, p.EnvOut, p.Beat, p.Rise);
+                v[13] = new(p.Shadow, 0f); v[14] = new(p.Mid, 0f); v[15] = new(p.Lit, 0f); v[16] = new(p.Peak, 0f);
+                v[17] = p.Recolour;
+                v[18] = new(KeyWorld(cam), 0f);
+                v[19] = new(_lw, _lh, 1f / _lw, 1f / _lh);
+                fixed (Vector4* f = v) imm.UpdateSubresource(_fogVolCb!, 0u, null, (IntPtr)f, 0u, 0u);
+
+                ctx.ClearRenderTargetView(_fogSlabRtv[i]!, new Color4(0f, 0f, 0f, 0f));
+                ctx.OMSetRenderTargets(_fogSlabRtv[i]!, null);
+                ctx.RSSetViewport(0f, 0f, _fogSlabW, _fogSlabH);
+                ctx.RSSetState(_raster);
+                ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+                ctx.OMSetBlendState(_opaque); ctx.OMSetDepthStencilState(_depthOff);
+                ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psFogVol);
+                ctx.PSSetConstantBuffer(3, _fogVolCb);
+                ctx.PSSetShaderResources(8, new[] { _fogNoiseSrv! });
+                if (hasDepth) ctx.PSSetShaderResources(9, new[] { depth! });   // left unbound (and unread) when there is no depth
+                ctx.PSSetSamplers(0, new[] { _fogSamp! });
+                ctx.Draw(3, 0);
+                ctx.PSUnsetShaderResources(8, 2); ctx.UnsetRenderTargets();
+                using ID3D11CommandList list = ctx.FinishCommandList(false);
+                imm.ExecuteCommandList(list, true);
+            }
+        }
+        catch (Exception ex) { FogVolError = ex.GetBaseException().Message; _fogVolFailed = true; }
+    }
+
+    /// The key light in the world: the studio key is a view-space direction, the fog's lighting needs it along the camera's axes.
+    static Vector3 KeyWorld(in FogCamera c)
+    {
+        Vector3 k = Vector3.Normalize(new(-0.30f, -0.55f, -0.78f));   // toward the light, view space (x right, y down, z toward the viewer): up and left, at the tunnel's far end
+        return Vector3.Normalize(c.Right * k.X - c.Up * k.Y - c.Forward * k.Z);
+    }
+
     bool CreateDevice()
     {
         nint borrowed = _pi.UiBuilder.DeviceHandle;
@@ -319,6 +463,33 @@ internal sealed unsafe class GpuRenderer : IDisposable
         {
             FogError = ex.GetBaseException().Message;
             Drop(ref _vsFog); Drop(ref _psFog); _fogFailed = true;
+        }
+
+        try
+        {
+            _vsEyeMesh = _device.CreateVertexShader(Compile(source, "VSEyeMesh", "vs_5_0"));
+            _psEyeMesh = _device.CreatePixelShader(Compile(source, "PSEyeMesh", "ps_5_0"));
+            _eyeInst = _device.CreateTexture2D(Format.R32G32B32A32_Float, (uint)Wide, (uint)((GpuBatch.MaxEyeMeshes * GpuBatch.EyeMeshFloats + Wide - 1) / Wide), arraySize: 1, mipLevels: 1,
+                initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+            _eyeInstSrv = _device.CreateShaderResourceView(_eyeInst, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32G32B32A32_Float, 0, 1));
+        }
+        catch (Exception ex)
+        {
+            EyeMeshError = ex.GetBaseException().Message;
+            Drop(ref _vsEyeMesh); Drop(ref _psEyeMesh); Drop(ref _eyeInstSrv); Drop(ref _eyeInst);
+        }
+
+        try
+        {
+            _psFogVol = _device.CreatePixelShader(Compile(source, "PSFogVol", "ps_5_0"));
+            _fogSamp = _device.CreateSamplerState(SamplerDescription.LinearWrap);
+            _fogVolCb = _device.CreateBuffer(new BufferDescription(FogVolBytes, BindFlags.ConstantBuffer));
+            _noiseBake = Task.Run(FogNoise.Bake);   // 0.2 s on a worker; the volume switches on when it is done
+        }
+        catch (Exception ex)
+        {
+            FogVolError = ex.GetBaseException().Message; _fogVolFailed = true;
+            Drop(ref _psFogVol); Drop(ref _fogSamp); Drop(ref _fogVolCb);
         }
 
         for (int i = 0; i < 5; i++)
@@ -442,7 +613,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         return r.ReadToEnd();
     }
 
-    static byte[] Compile(string source, string entry, string target)
+    internal static byte[] Compile(string source, string entry, string target)
     {
         string? cached = null;
         if (_cacheDir != null)
@@ -498,7 +669,7 @@ internal sealed unsafe class GpuRenderer : IDisposable
         Drop(ref _fogAtlasRtv); Drop(ref _fogAtlasSrv); Drop(ref _fogAtlas);
         Drop(ref _fogDataSrv); Drop(ref _fogData); _fogDataSrvArr = null;
         Drop(ref _vsFog); Drop(ref _psFog); _fogFailed = false; FogError = null;
-        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve); Drop(ref _vsRibbon); Drop(ref _vsQuad); Drop(ref _vsStrip); Drop(ref _psLiquid); Drop(ref _stripsSrv); Drop(ref _strips);
+        Drop(ref _vsTube); Drop(ref _vsCup); Drop(ref _vsSolid); Drop(ref _vsDrop); Drop(ref _vsFull); Drop(ref _ps); Drop(ref _psResolve); Drop(ref _vsRibbon); Drop(ref _vsQuad); Drop(ref _vsStrip); Drop(ref _psLiquid); Drop(ref _stripsSrv); Drop(ref _strips); Drop(ref _vsEyeMesh); Drop(ref _psEyeMesh); Drop(ref _eyeInstSrv); Drop(ref _eyeInst); Drop(ref _psFogVol); Drop(ref _fogSamp); Drop(ref _fogVolCb); Drop(ref _fogNoiseSrv); Drop(ref _fogNoise); for (int i = 0; i < _fogSlabTex.Length; i++) { Drop(ref _fogSlabRtv[i]); Drop(ref _fogSlabSrv[i]); Drop(ref _fogSlabTex[i]); } _gameDepth.Dispose();
         for (int i = 0; i < 5; i++) { Drop(ref _dataSrv[i]); Drop(ref _data[i]); }
         Drop(ref _deferred); Drop(ref _device); _immediate = null; _w = _h = 0;
     }

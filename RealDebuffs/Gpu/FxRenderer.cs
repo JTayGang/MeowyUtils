@@ -1,0 +1,419 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Dalamud.Plugin;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+namespace RealDebuffs.Gpu;
+
+/// Draws the Fx layer (Fx.hlsl): the frame's instances into linear HDR targets, then composed against a copy of the game's picture so glass and
+/// ice can refract it and fire can add light to it. Two pictures (under the CPU strokes, over everything) that ImGui places with AddImage.
+/// Fails soft: any error turns the layer off for the session; GPU-only materials are skipped and the manager reports the fault.
+public sealed unsafe class FxRenderer : IDisposable
+{
+    const int Wide = 1024, FrameBytes = 64;
+    const int FireRow = (FxBatch.Buckets * FxBatch.MaxPerBucket * FxBatch.Floats + Wide - 1) / Wide, InstRows = FireRow + 1;
+
+    public readonly FxBatch Batch = new();
+
+    readonly IDalamudPluginInterface _pi;
+    ID3D11Device? _device;
+    ID3D11DeviceContext? _immediate, _deferred;
+    readonly ID3D11VertexShader?[] _vs = new ID3D11VertexShader?[(int)FxPipe.Count];
+    readonly ID3D11PixelShader?[] _ps = new ID3D11PixelShader?[(int)FxPipe.Count];
+    static readonly int[] Verts = { 6, 6, 6, 24, 36, 6, 6, 6 };
+    ID3D11VertexShader? _vsFull;
+    ID3D11PixelShader? _psSoftUp, _psBlit, _psCompose;
+    ID3D11Buffer? _cb;
+    ID3D11SamplerState? _wrap, _clamp;
+    ID3D11BlendState? _over, _straight, _opaque;
+    ID3D11RasterizerState? _raster;
+    ID3D11Texture2D? _inst, _noise, _frostTex;
+    ID3D11ShaderResourceView? _instSrv, _noiseSrv, _frostSrv;
+    FrostBake? _frostBaked;
+    readonly int[] _baseOf = new int[FxBatch.Buckets];
+
+    int _w, _h;
+    ID3D11Texture2D? _soft, _sharp, _outUnder, _outOver;
+    ID3D11RenderTargetView? _softRtv, _sharpRtv, _outUnderRtv, _outOverRtv;
+    ID3D11ShaderResourceView? _softSrv, _sharpSrv, _outUnderSrv, _outOverSrv;
+
+    // the captured game picture (with mips), and a second copy with the creature/prop pictures laid into it for the over layer
+    ID3D11Texture2D? _scene, _sceneOver;
+    ID3D11ShaderResourceView? _sceneSrv, _sceneOverSrv;
+    ID3D11RenderTargetView? _sceneOverRtv;
+    Format _sceneFormat;
+    int _sceneW, _sceneH;
+
+    public string? Error { get; private set; }
+    public double GpuMs { get; private set; }
+    readonly (ID3D11Query disjoint, ID3D11Query start, ID3D11Query end, bool pending)[] _timers = new (ID3D11Query, ID3D11Query, ID3D11Query, bool)[3];
+    int _timer;
+    public string CaptureStatus { get; private set; } = "not yet captured";
+
+    public FxRenderer(IDalamudPluginInterface pi) => _pi = pi;
+
+    public ImTextureID Texture(bool over)
+    {
+        nint p = (over ? _outOverSrv : _outUnderSrv)?.NativePointer ?? 0;
+        return Unsafe.As<nint, ImTextureID>(ref p);
+    }
+
+    /// Creates or resizes everything for this screen size. False = GPU drawing is unavailable (reason in Error).
+    public bool Prepare(int w, int h)
+    {
+        if (Error != null || w < 64 || h < 64) return false;
+        try
+        {
+            if (_device == null && !CreateDevice()) return false;
+            if (_w != w || _h != h) CreateTargets(w, h);
+            return true;
+        }
+        catch (Exception ex) { Fail(ex); return false; }
+    }
+
+    void Fail(Exception ex) { Error = ex.GetBaseException().Message; Release(); }
+
+    bool CreateDevice()
+    {
+        nint borrowed = _pi.UiBuilder.DeviceHandle;
+        if (borrowed == 0) return false;
+        Guid iid = typeof(ID3D11Device).GUID;
+        int hr = Marshal.QueryInterface(borrowed, in iid, out nint owned);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+        _device = new ID3D11Device(owned);
+        _immediate = _device.ImmediateContext;
+        _deferred = _device.CreateDeferredContext();
+
+        string source;
+        using (var stream = typeof(FxRenderer).Assembly.GetManifestResourceStream("Fx.hlsl") ?? throw new InvalidOperationException("Fx.hlsl is not embedded."))
+        using (var reader = new StreamReader(stream, Encoding.UTF8)) source = reader.ReadToEnd();
+
+        ID3D11VertexShader Vs(string e) => _device.CreateVertexShader(GpuRenderer.Compile(source, e, "vs_5_0"));
+        ID3D11PixelShader Ps(string e) => _device.CreatePixelShader(GpuRenderer.Compile(source, e, "ps_5_0"));
+        var pipes = new (FxPipe pipe, string vs, string ps)[]
+        {
+            (FxPipe.Strip, "VSStripFx", "PSStripFx"), (FxPipe.Sprite, "VSSpriteFx", "PSSpriteFx"), (FxPipe.Soft, "VSSpriteFx", "PSSoftFx"),
+            (FxPipe.Facet, "VSFacet", "PSFacet"), (FxPipe.Shard, "VSShard", "PSShard"), (FxPipe.Screen, "VSFxScreen", "PSScreenFx"),
+            (FxPipe.Fire, "VSFxScreen", "PSFire"), (FxPipe.Frost, "VSFxScreen", "PSFrost"),
+        };
+        foreach (var (pipe, vs, ps) in pipes) { _vs[(int)pipe] = Vs(vs); _ps[(int)pipe] = Ps(ps); }
+        _vsFull = Vs("VSFxFull");
+        _psSoftUp = Ps("PSSoftUp"); _psBlit = Ps("PSBlit"); _psCompose = Ps("PSCompose");
+
+        _cb = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
+        _wrap = _device.CreateSamplerState(SamplerDescription.LinearWrap);
+        _clamp = _device.CreateSamplerState(SamplerDescription.LinearClamp);
+        _over = _device.CreateBlendState(BlendDescription.AlphaBlend);            // premultiplied over
+        _straight = _device.CreateBlendState(BlendDescription.NonPremultiplied);
+        _opaque = _device.CreateBlendState(BlendDescription.Opaque);
+        _raster = _device.CreateRasterizerState(RasterizerDescription.CullNone);
+
+        _inst = _device.CreateTexture2D(Format.R32G32B32A32_Float, Wide, InstRows, arraySize: 1, mipLevels: 1,
+            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+        _instSrv = _device.CreateShaderResourceView(_inst);
+        (_noise, _noiseSrv) = Upload(FxNoise.Bake(), FxNoise.Size, FxNoise.Size);
+        for (int i = 0; i < _timers.Length; i++)
+            _timers[i] = (_device.CreateQuery(QueryType.TimestampDisjoint), _device.CreateQuery(QueryType.Timestamp), _device.CreateQuery(QueryType.Timestamp), false);
+        return true;
+    }
+
+    (ID3D11Texture2D, ID3D11ShaderResourceView) Upload(byte[] pixels, int w, int h)
+    {
+        var tex = _device!.CreateTexture2D(Format.R8G8B8A8_UNorm, (uint)w, (uint)h, arraySize: 1, mipLevels: 1,
+            initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+        fixed (byte* p = pixels) _immediate!.UpdateSubresource(tex, 0u, null, (IntPtr)p, (uint)(w * 4), 0u);
+        return (tex, _device.CreateShaderResourceView(tex));
+    }
+
+    void CreateTargets(int w, int h)
+    {
+        ReleaseTargets();
+        (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView) Target(int tw, int th, Format f)
+        {
+            var t = _device!.CreateTexture2D(f, (uint)tw, (uint)th, arraySize: 1, mipLevels: 1,
+                initialData: null, bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource, usage: ResourceUsage.Default);
+            return (t, _device.CreateRenderTargetView(t), _device.CreateShaderResourceView(t));
+        }
+        (_soft, _softRtv, _softSrv) = Target(w / 2, h / 2, Format.R16G16B16A16_Float);
+        (_sharp, _sharpRtv, _sharpSrv) = Target(w, h, Format.R16G16B16A16_Float);
+        (_outUnder, _outUnderRtv, _outUnderSrv) = Target(w, h, Format.R8G8B8A8_UNorm);
+        (_outOver, _outOverRtv, _outOverSrv) = Target(w, h, Format.R8G8B8A8_UNorm);
+        _w = w; _h = h;
+    }
+
+    // ---- the game's picture ----
+
+    // Copies the swapchain's back buffer (the finished game frame and native UI, before Dalamud draws) into a mipmapped texture.
+    bool CaptureScene()
+    {
+        try
+        {
+            var dev = Device.Instance();
+            var back = dev != null && dev->SwapChain != null ? dev->SwapChain->BackBuffer : null;
+            if (back == null || back->D3D11Texture2D == null) { CaptureStatus = "no back buffer"; return false; }
+            nint ptr = (nint)back->D3D11Texture2D;
+            Marshal.AddRef(ptr);
+            using ID3D11Texture2D source = new(ptr);   // a new COM reference; disposing releases only that
+            Texture2DDescription d = source.Description;
+            Format format = d.Format switch
+            {
+                Format.R8G8B8A8_UNorm or Format.R8G8B8A8_UNorm_SRgb or Format.R8G8B8A8_Typeless => Format.R8G8B8A8_UNorm,
+                Format.B8G8R8A8_UNorm or Format.B8G8R8A8_UNorm_SRgb or Format.B8G8R8A8_Typeless => Format.B8G8R8A8_UNorm,
+                Format.R10G10B10A2_UNorm or Format.R10G10B10A2_Typeless => Format.R10G10B10A2_UNorm,
+                _ => Format.Unknown,
+            };
+            if (format == Format.Unknown) { CaptureStatus = $"back buffer format {d.Format} not handled"; return false; }
+            if (_scene == null || _sceneFormat != format || _sceneW != (int)d.Width || _sceneH != (int)d.Height)
+                CreateScene(format, (int)d.Width, (int)d.Height);
+            if (d.SampleDescription.Count > 1) _immediate!.ResolveSubresource(_scene!, 0, source, 0, format);
+            else _immediate!.CopySubresourceRegion(_scene!, 0, 0, 0, 0, source, 0);
+            _immediate!.GenerateMips(_sceneSrv!);
+            CaptureStatus = $"{d.Width}x{d.Height} {d.Format}";
+            return true;
+        }
+        catch (Exception ex) { CaptureStatus = ex.GetBaseException().Message; return false; }
+    }
+
+    void CreateScene(Format format, int w, int h)
+    {
+        ReleaseScene();
+        (ID3D11Texture2D, ID3D11ShaderResourceView) Mipped()
+        {
+            var t = _device!.CreateTexture2D(format, (uint)w, (uint)h, arraySize: 1, mipLevels: 0, initialData: null,
+                bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource, usage: ResourceUsage.Default, miscFlags: ResourceOptionFlags.GenerateMips);
+            return (t, _device.CreateShaderResourceView(t));
+        }
+        (_scene, _sceneSrv) = Mipped();
+        (_sceneOver, _sceneOverSrv) = Mipped();
+        _sceneOverRtv = _device!.CreateRenderTargetView(_sceneOver);
+        _sceneFormat = format; _sceneW = w; _sceneH = h;
+    }
+
+    // ---- drawing ----
+
+    /// Draws the batch into the two pictures. 'beneath' are straight-alpha pictures already placed below the over layer (the creature and prop
+    /// renderer's), so that glass and light over them see them.
+    public void Render(float time, Vector3 keyLight, ReadOnlySpan<nint> beneath)
+    {
+        if (_device == null || _outUnder == null || Error != null) return;
+        try
+        {
+            Poll();
+            int slot = _timer;
+            bool timed = !_timers[slot].pending && _timers[slot].disjoint != null;
+            if (timed) { _immediate!.Begin(_timers[slot].disjoint); _immediate.End(_timers[slot].start); }
+            Draw(time, keyLight, beneath);
+            if (timed) { _immediate!.End(_timers[slot].end); _immediate.End(_timers[slot].disjoint); _timers[slot].pending = true; _timer = (slot + 1) % _timers.Length; }
+        }
+        catch (Exception ex) { Fail(ex); }
+    }
+
+    // Reads finished timestamp queries without ever waiting for one.
+    void Poll()
+    {
+        for (int i = 0; i < _timers.Length; i++)
+        {
+            if (!_timers[i].pending) continue;
+            if (!_immediate!.GetData(_timers[i].disjoint, AsyncGetDataFlags.DoNotFlush, out QueryDataTimestampDisjoint d)) continue;
+            if (!_immediate.GetData(_timers[i].start, AsyncGetDataFlags.DoNotFlush, out ulong a) || !_immediate.GetData(_timers[i].end, AsyncGetDataFlags.DoNotFlush, out ulong z)) continue;
+            _timers[i].pending = false;
+            if (!d.Disjoint && d.Frequency > 0) GpuMs = GpuMs * 0.9 + 0.1 * ((z - a) * 1000.0 / d.Frequency);
+        }
+    }
+
+    void Draw(float time, Vector3 keyLight, ReadOnlySpan<nint> beneath)
+    {
+        var b = Batch;
+        var imm = _immediate!; var ctx = _deferred!;
+        // a picture may already have been placed this frame: an empty layer must be cleared, not left showing the last one
+        if (!b.HasContent)
+        {
+            imm.ClearRenderTargetView(_outUnderRtv!, new Color4(0f, 0f, 0f, 0f));
+            imm.ClearRenderTargetView(_outOverRtv!, new Color4(0f, 0f, 0f, 0f));
+            return;
+        }
+        bool scene = CaptureScene();
+
+        // every bucket's instances go up once, one after the other
+        int[] baseOf = _baseOf;
+        int total = 0;
+        for (int i = 0; i < FxBatch.Buckets; i++) { baseOf[i] = total; total += b.B[i].Count; }
+        int texel = 0;
+        for (int i = 0; i < FxBatch.Buckets; i++) { Write(b.B[i].Data, texel, b.B[i].Count * FxBatch.Floats); texel += b.B[i].Count * FxBatch.Floats; }
+        Write(b.Fire, FireRow * Wide, FxBatch.TableTexels);
+
+        if (b.Frost is { } frost && !ReferenceEquals(frost, _frostBaked))
+        {
+            _frostSrv?.Dispose(); _frostTex?.Dispose();
+            (_frostTex, _frostSrv) = Upload(frost.Pixels, frost.Width, frost.Height);
+            _frostBaked = frost;
+        }
+
+        Layer(0, b.HasUnder, _outUnderRtv!, _sceneSrv);
+
+        // the over layer's view of the world includes what lies beneath it: the under picture, then the creatures and props
+        ID3D11ShaderResourceView? overScene = _sceneSrv;
+        if (scene && b.HasOver && (b.HasUnder || !beneath.IsEmpty))
+        {
+            imm.CopySubresourceRegion(_sceneOver!, 0, 0, 0, 0, _scene!, 0);
+            Begin(ctx);
+            ctx.OMSetRenderTargets(_sceneOverRtv!);
+            ctx.RSSetViewport(0f, 0f, _sceneW, _sceneH);
+            ctx.OMSetBlendState(_straight);
+            Frame(ctx, time, keyLight, scene, 0, (float)b.Screen.X / Math.Max(1, _sceneW));
+            if (b.HasUnder)
+            {
+                ctx.PSSetShaderResource(4, _outUnderSrv!);
+                ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psBlit);
+                ctx.Draw(3, 0);
+            }
+            foreach (nint p in beneath)
+            {
+                if (p == 0) continue;
+                Marshal.AddRef(p);
+                using ID3D11ShaderResourceView view = new(p);
+                ctx.PSSetShaderResource(4, view);
+                ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psBlit);
+                ctx.Draw(3, 0);
+            }
+            Execute(ctx, imm);
+            imm.GenerateMips(_sceneOverSrv!);
+            overScene = _sceneOverSrv;
+        }
+
+        Layer(1, b.HasOver, _outOverRtv!, overScene);
+
+        void Layer(int layer, bool used, ID3D11RenderTargetView output, ID3D11ShaderResourceView? world)
+        {
+            var clear = new Color4(0f, 0f, 0f, 0f);
+            if (!used) { imm.ClearRenderTargetView(output, clear); return; }
+            var back = b.B[layer * 3]; var soft = b.B[layer * 3 + 1]; var sharp = b.B[layer * 3 + 2];
+            Begin(ctx);
+            ctx.PSSetShaderResource(2, (scene ? world : null)!);
+            if (soft.Count > 0)
+            {
+                ctx.OMSetRenderTargets(_softRtv!);
+                ctx.RSSetViewport(0f, 0f, _w / 2, _h / 2);
+                ctx.ClearRenderTargetView(_softRtv!, clear);
+                ctx.OMSetBlendState(_over);
+                Bucket(soft, baseOf[layer * 3 + 1], b.Screen.X / (_w / 2));
+            }
+            ctx.OMSetRenderTargets(_sharpRtv!);
+            ctx.RSSetViewport(0f, 0f, _w, _h);
+            ctx.ClearRenderTargetView(_sharpRtv!, clear);
+            ctx.OMSetBlendState(_over);
+            float full = b.Screen.X / _w;
+            Bucket(back, baseOf[layer * 3], full);
+            if (soft.Count > 0)
+            {
+                Frame(ctx, time, keyLight, scene, 0, full);
+                ctx.PSSetShaderResource(4, _softSrv!);
+                ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psSoftUp);
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResource(4, null!);
+            }
+            Bucket(sharp, baseOf[layer * 3 + 2], full);
+
+            ctx.OMSetRenderTargets(output);
+            ctx.OMSetBlendState(_opaque);
+            Frame(ctx, time, keyLight, scene, 0, full);
+            ctx.PSSetShaderResource(4, _sharpSrv!);
+            ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psCompose);
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResource(4, null!);
+            Execute(ctx, imm);
+        }
+
+        void Bucket(FxBatch.Bucket bucket, int first, float layoutPerTarget)
+        {
+            foreach (var run in bucket.Runs)
+            {
+                int pipe = (int)run.Pipe;
+                Frame(ctx, time, keyLight, scene, first + run.First, layoutPerTarget);
+                ctx.VSSetShader(_vs[pipe]);
+                ctx.PSSetShader(_ps[pipe]);
+                ctx.DrawInstanced((uint)Verts[pipe], (uint)run.Count, 0, 0);
+            }
+        }
+    }
+
+    void Begin(ID3D11DeviceContext ctx)
+    {
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        ctx.RSSetState(_raster);
+        ctx.VSSetConstantBuffer(0, _cb);
+        ctx.PSSetConstantBuffer(0, _cb);
+        ctx.VSSetShaderResource(0, _instSrv!);
+        ctx.PSSetShaderResource(0, _instSrv!);
+        ctx.PSSetShaderResource(1, _noiseSrv!);
+        ctx.PSSetShaderResource(3, _frostSrv!);
+        ctx.PSSetSampler(0, _wrap);
+        ctx.PSSetSampler(1, _clamp);
+    }
+
+    static void Execute(ID3D11DeviceContext ctx, ID3D11DeviceContext imm)
+    {
+        using ID3D11CommandList list = ctx.FinishCommandList(false);
+        imm.ExecuteCommandList(list, true);
+    }
+
+    void Frame(ID3D11DeviceContext ctx, float time, Vector3 key, bool scene, int first, float layoutPerTarget)
+    {
+        var b = Batch;
+        float fw = b.Frost?.Width ?? 1, fh = b.Frost?.Height ?? 1;
+        Vector4* f = stackalloc Vector4[4];
+        f[0] = new(b.Screen.X, b.Screen.Y, 1f / b.Screen.X, 1f / b.Screen.Y);
+        f[1] = new(time, scene ? 1f : 0f, first, layoutPerTarget);
+        f[2] = new(key, 1f);
+        f[3] = new(FireRow, 1.5f / fw, 1.5f / fh, 0f);
+        ctx.UpdateSubresource(_cb!, 0u, null, (IntPtr)f, 0u, 0u);
+    }
+
+    // Writes 'count' texels of data at texel 'at' of the instance texture, a row piece at a time.
+    void Write(Vector4[] data, int at, int count)
+    {
+        int done = 0;
+        fixed (Vector4* p = data)
+            while (done < count)
+            {
+                int x = (at + done) % Wide, y = (at + done) / Wide, n = Math.Min(Wide - x, count - done);
+                var box = new Box(x, y, 0, x + n, y + 1, 1);
+                _immediate!.UpdateSubresource(_inst!, 0u, box, (IntPtr)(p + done), (uint)(n * 16), 0u);
+                done += n;
+            }
+    }
+
+    // ---- teardown ----
+
+    static void Drop<T>(ref T? o) where T : class, IDisposable { o?.Dispose(); o = null; }
+
+    void ReleaseScene()
+    {
+        Drop(ref _sceneOverRtv); Drop(ref _sceneOverSrv); Drop(ref _sceneOver); Drop(ref _sceneSrv); Drop(ref _scene);
+    }
+
+    void ReleaseTargets()
+    {
+        Drop(ref _softRtv); Drop(ref _softSrv); Drop(ref _soft); Drop(ref _sharpRtv); Drop(ref _sharpSrv); Drop(ref _sharp);
+        Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder); Drop(ref _outOverRtv); Drop(ref _outOverSrv); Drop(ref _outOver);
+        _w = _h = 0;
+    }
+
+    void Release()
+    {
+        ReleaseTargets(); ReleaseScene();
+        for (int i = 0; i < _vs.Length; i++) { Drop(ref _vs[i]); Drop(ref _ps[i]); }
+        Drop(ref _vsFull); Drop(ref _psSoftUp); Drop(ref _psBlit); Drop(ref _psCompose);
+        Drop(ref _cb); Drop(ref _wrap); Drop(ref _clamp); Drop(ref _over); Drop(ref _straight); Drop(ref _opaque); Drop(ref _raster);
+        Drop(ref _instSrv); Drop(ref _inst); Drop(ref _noiseSrv); Drop(ref _noise); Drop(ref _frostSrv); Drop(ref _frostTex); _frostBaked = null;
+        for (int i = 0; i < _timers.Length; i++) { _timers[i].disjoint?.Dispose(); _timers[i].start?.Dispose(); _timers[i].end?.Dispose(); _timers[i] = default; }
+        Drop(ref _deferred); _immediate = null; Drop(ref _device);
+    }
+
+    public void Dispose() => Release();
+}

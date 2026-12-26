@@ -70,7 +70,6 @@ public sealed class FrostEffect : SceneEffect, IHasSwappableSlots
 
         _field.Age = f.Age;
         _field.Progress = prog;
-        _field.Fog = prog * 1.35f + 0.08f;
         _field.Alpha = f.Alpha;
 
         // the cover and the intro flash
@@ -159,21 +158,6 @@ internal sealed class FrostField : IRegionState
     public readonly ScreenGrowth Growth = new();
     public readonly Dendrite Ferns = new();
 
-    /// Static per-vertex mottling (0..1): frost is never an even coat.
-    public float[] Mottle = [];
-
-    /// Static per-vertex cold rim (1 at the screen border, falling smoothly to 0 inward).
-    public float[] Rim = [];
-
-    /// Static per-vertex thinning toward the middle of the glass (1 near the borders, 0 deep inside).
-    public float[] Cap = [];
-
-    /// Haze vertex colors, laid out like Growth.Positions; rebuilt only when they would change.
-    public uint[] Haze = [];
-
-    /// Overall opacity and clock time the haze was last built at (see RegionFrost).
-    public float HazeAlpha, HazeTime = float.NegativeInfinity;
-
     // per-cast layout of the things that sit on the frost, all placed from the arrival field
 
     /// A static six-fold crystal on the glass.
@@ -191,8 +175,23 @@ internal sealed class FrostField : IRegionState
     // animated each frame by the effect
     public float Age;  // seconds since the cast began
     public float Progress;  // how far the ice front has come, in ScreenGrowth arrival units
-    public float Fog;  // how far the condensation has come (leads Progress)
     public float Alpha;  // overall opacity including fades
+
+    // The GPU film: a fern-frost picture grown once per freeze (off the render thread in game) and revealed by Progress.
+    FrostBake? _film;
+    System.Threading.Tasks.Task<FrostBake>? _growing;
+    int _seed;
+    Vector2 _size;
+
+    public FrostBake? Film(FxBatch fx)
+    {
+        int w = (int)_size.X, h = (int)_size.Y, seed = _seed;
+        if (_film != null) return _film;
+        if (fx.BakeNow) return _film = new FrostBake(w, h, seed);
+        _growing ??= System.Threading.Tasks.Task.Run(() => new FrostBake(w, h, seed));
+        if (!_growing.IsCompletedSuccessfully) return null;
+        return _film = _growing.Result;
+    }
 
     /// How far the ice front has come, in arrival units: a fast sweep, then a slow creep.
     public static float ProgressAt(float age)
@@ -211,33 +210,10 @@ internal sealed class FrostField : IRegionState
 
     public void Build(int seed, Vector2 size)
     {
+        _seed = seed; _size = size; _film = null; _growing = null;
         Growth.Build(seed, size, new ScreenGrowth.Settings(Depth: 0.30f, SpreadRate: 0.55f, DepthWeight: 0.75f, Warp: 0.85f, Sites: 8));
 
-        int nv = (Growth.Cols + 1) * (Growth.Rows + 1);
-        if (Mottle.Length != nv)
-        {
-            Mottle = new float[nv];
-            Rim = new float[nv];
-            Cap = new float[nv];
-            Haze = new uint[nv];
-        }
-        HazeTime = float.NegativeInfinity;  // a rebuilt field must rebuild its haze
-
         float ss = Max(1f, Min(size.X, size.Y));
-        float off = (seed & 255) * 2.3f;
-        for (int i = 0; i < nv; i++)
-        {
-            var p = Growth.Positions[i];
-            // Two octaves at wavelength >= ~5 cells: finer shows as blocks on a 20 px grid (the ferns carry fine detail).
-            float n = Noise.Fbm(p.X / ss * 7f + off, p.Y / ss * 7f - off, 2);
-            Mottle[i] = Saturate(0.5f + 0.5f * n * 1.1f);
-            Cap[i] = 1f - Smooth((Growth.Arrival[i] - 0.25f) / 0.80f);
-
-            float dEdge = Min(Min(p.X, size.X - p.X), Min(p.Y, size.Y - p.Y)) / ss;
-            float k = 1f - Saturate(dEdge / 0.20f);
-            Rim[i] = k * k;
-        }
-
         BuildFerns(seed, size, ss);
         BuildDecor(seed, size, ss);
     }
@@ -809,127 +785,22 @@ internal sealed class Dendrite
     }
 }
 
-/// The frost: a milky coating creeping in from the edges, one sparse vertex mesh over a FrostField.
+/// The frost: a GPU-baked milky coating revealed by the edge-growth field.
 internal sealed class RegionFrost : RegionMaterial<FrostField>
 {
     public override string Name => "region.frost-cover";
-
-    // look
-    const float FilmAlpha = 0.05f;  // the thin film that coats even the middle of the glass
-    const float IceAlpha  = 0.80f;  // extra opacity of thick ice
-    const float SettleAge = 8f;  // front has all but stopped; haze rebuilds only occasionally
-    const float HazeRefresh = 0.12f;  // seconds between rebuilds once settled (also the colour-override lag)
 
     protected override void Draw(ImDrawListPtr dl, FrostField f, in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha * f.Alpha;
         if (a <= 0.002f) return;
 
-        // Everything looks colder as the glass freezes: one very faint blue wash across the screen.
-        float wash = a * 0.07f * Saturate(f.Progress);
-        if (wash > 0.003f)
-            dl.AddRectFilled(Vector2.Zero, new(ctx.ScreenW, ctx.ScreenH), WithAlpha(DrawHelpers.Pack(0.45f, 0.65f, 0.95f), wash));
-
-        DrawHaze(dl, f, a, ctx);
-
-        var style = new Dendrite.DrawStyle(
-            IceColor.Crystal,
-            Shadow: DrawHelpers.Pack(0.07f, 0.17f, 0.36f),
-            ShadowOffset: StudioLighting.ShadowDirection * (1.3f * ctx.ScreenScale * StudioLighting.ShadowStrength),
-            ShadowAlpha: 0.22f * StudioLighting.ShadowStrength,
-            Body: IceColor.Pack(0.88f, 0.94f, 1.00f), BodyAlpha: 0.20f,
-            WidthScale: ctx.ScreenScale, Alpha: a, Time: ctx.Time);
-        f.Ferns.Draw(dl, ctx.Gpu, f.Age, style);
+        if (ctx.Gpu?.Fx is not { } fx) return;
+        if (f.Film(fx) is { } film)
+            fx.FrostFilm(film, f.Progress * 0.97f, a, f.Age, WithAlpha(IceColor.Cold, 1f));
     }
 
-    static void DrawHaze(ImDrawListPtr dl, FrostField f, float a, in MaterialContext ctx)
-    {
-        var g = f.Growth;
 
-        // Once settled the haze barely moves, so it rebuilds a few times a second (or at once on an opacity change).
-        bool fresh = f.Age <= SettleAge || a != f.HazeAlpha || Abs(ctx.Time - f.HazeTime) >= HazeRefresh;
-        if (fresh)
-        {
-            BuildHaze(f, a);
-            f.HazeAlpha = a;
-            f.HazeTime = ctx.Time;
-        }
-
-        MeshDraw.SparseGrid(dl, g.Cols, g.Rows, g.Positions, f.Haze, MeshDraw.WhiteUv(ctx.Time));
-    }
-
-    static void BuildHaze(FrostField f, float a)
-    {
-        var g = f.Growth;
-        int nv = (g.Cols + 1) * (g.Rows + 1);
-        float ice = f.Progress, fog = f.Fog;
-
-        float slam = Exp(-f.Age / 0.45f);  // the border darkens hard at first, then settles
-        float rimAlpha = a * (0.30f + 0.45f * slam);
-        bool overridden = ColorOverrideActive;  // no override: skip the per-vertex remap entirely
-
-        float[] arrivalArr = g.Arrival, mottle = f.Mottle, rimArr = f.Rim, cap = f.Cap;
-        uint[] haze = f.Haze;
-
-        for (int i = 0; i < nv; i++)
-        {
-            float arrival = arrivalArr[i];
-            float mott = mottle[i];
-            float rim = rimArr[i];
-
-            // Bottom layer: the cold rim, there from the first frame.
-            float cr = 0.09f, cg = 0.20f, cb = 0.42f, ca = rimAlpha * rim;
-
-            // Condensation: a thin cool film that is already on the glass before the ice arrives.
-            float fogLead = fog - arrival;
-            if (fogLead > 0f)
-                Over(ref cr, ref cg, ref cb, ref ca, 0.55f, 0.72f, 0.95f, a * 0.12f * Saturate(fogLead * 1.8f) * (0.7f + 0.3f * mott));
-
-            // Ice: a fairly crisp front, then thickening and whitening behind it.
-            float lead = ice - arrival;
-            if (lead > 0f)
-            {
-                // A front soft enough for the grid to show cleanly (a sharper one aliases into steps).
-                float edge = Smooth(lead / 0.26f);
-                float thick = Saturate(lead / 0.75f);
-                // Frost is thickest at the border and thins toward the clear middle: the ferns reach in, the coat doesn't.
-                float dens = Saturate(thick * cap[i] * (0.60f + 0.40f * mott) + 0.55f * rim * thick);
-                uint c = IceColor.Frost.Sample(0.15f + 0.85f * dens);
-                Over(ref cr, ref cg, ref cb, ref ca,
-                     (c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f,
-                     a * edge * (FilmAlpha + IceAlpha * dens));
-
-                // A faint bright band just behind the front, where the ice is still forming.
-                float d = (lead - 0.14f) / 0.12f;
-                if (d * d < 6f)
-                    Over(ref cr, ref cg, ref cb, ref ca, 0.96f, 0.99f, 1f, a * 0.14f * Exp(-d * d));
-            }
-
-            // Vertex colours aren't premultiplied: a transparent vertex must still carry frost-coloured RGB
-            if (ca <= 0.002f) { cr = 0.55f; cg = 0.72f; cb = 0.92f; ca = 0f; }
-            haze[i] = Pack(cr, cg, cb, ca, overridden);
-        }
-    }
-
-    /// Opaque colour plus alpha: WithAlpha(Pack(rgb), alpha) minus the override lookup
-    static uint Pack(float r, float g, float b, float alpha, bool overridden)
-    {
-        uint rgb = DrawHelpers.Pack(r, g, b);
-        if (overridden) return WithAlpha(IceColor.Tintable(rgb), alpha);
-        return (rgb & 0x00FFFFFFu) | AlphaBits(alpha);
-    }
-
-    /// Straight-alpha "over": layer (r, g, b, a) on top of the accumulated color.
-    static void Over(ref float r, ref float g, ref float b, ref float a, float r2, float g2, float b2, float a2)
-    {
-        float outA = Lerp(a2, 1f, a);
-        if (outA <= 1e-5f) return;
-        float k1 = a2 / outA, k0 = 1f - k1;
-        r = r2 * k1 + r * k0;
-        g = g2 * k1 + g * k0;
-        b = b2 * k1 + b * k0;
-        a = outA;
-    }
 }
 
 /// Snow speck: dot with pale halo, a glint cross on ~1/4, and a comet streak when wind-blown.
@@ -956,50 +827,25 @@ public sealed class ParticleSnow : IParticleMaterial, ICoatMatter
         Vector2 pos = p.DrawPos;
 
         float speed = p.Velocity.Length();
-        float streak = Min(Max(0f, speed - StreakFromSpeed * ctx.ScreenScale) * StreakSeconds, size * 14f);
-        if (streak > size * StreakMinSizes)
-        {
-            DrawComet(dl, pos, p.Velocity / speed, size, streak, alpha, ctx);
+        if (ctx.Gpu?.Fx is not { } fx) return;
+
+        // Blowing snow as a camera sees it: near flakes are soft crystals, far ones points, fast ones smears.
+        float run = Min(Max(0f, speed - StreakFromSpeed * ctx.ScreenScale) * StreakSeconds, size * 14f);
+            if (run > size * StreakMinSizes)
+            {
+                Vector2 way = p.Velocity / speed;
+                float half = run * 0.5f + size;
+                fx.Sprite(FxSprite.Streak, pos - way * (run * 0.5f), new(half + size, size * 2.4f), WithAlpha(IceColor.Core, alpha * 0.55f), p.Seed, rotation: Atan2(way.Y, way.X));
+            }
+            else if (size > 2.4f * ctx.ScreenScale)
+                fx.Sprite(FxSprite.Flake, pos, new(size * 2.6f, size * 2.6f), WithAlpha(IceColor.Core, alpha * 0.8f), p.Seed,
+                          rotation: ctx.Time * HashRange(p.Seed, -1.6f, 1.6f) + p.Seed,
+                          p0: 0.45f + 0.55f * Abs(Sin(ctx.Time * HashRange(p.Seed + 1, 0.6f, 2.2f) + p.Seed)), p2: size > 4f * ctx.ScreenScale ? 0.09f : 0f);
+            else fx.Sprite(FxSprite.Orb, pos, new(size * 2.4f, size * 2.4f), WithAlpha(IceColor.Core, alpha * 0.8f), p.Seed, p0: 0.34f);
             return;
-        }
-
-        dl.AddCircleFilled(pos, size * 2.2f, WithAlpha(IceColor.Cold, alpha * 0.22f));
-        dl.AddCircleFilled(pos, size,        WithAlpha(IceColor.Core, alpha * 0.92f));
-
-        // Seed-based, so a speck keeps its glint for life.
-        if ((p.Seed & 3) == 0)
-        {
-            float r = size * 2.6f;
-            uint glint = WithAlpha(IceColor.Core, alpha * 0.55f);
-            dl.AddLine(pos + new Vector2(-r, 0f), pos + new Vector2(r, 0f), glint, 0.7f);
-            dl.AddLine(pos + new Vector2(0f, -r), pos + new Vector2(0f, r), glint, 0.7f);
-        }
-    }
+}
 
     // A teardrop (bright head, tail fading to nothing) as one fan.
-    static void DrawComet(ImDrawListPtr dl, Vector2 pos, Vector2 dir, float size, float streak, float alpha, in MaterialContext ctx)
-    {
-        Vector2 nrm = new(-dir.Y, dir.X);
-        Vector2 mid = pos - dir * (streak * 0.5f);
-
-        uint head = WithAlpha(IceColor.Core, alpha * 0.95f);
-        uint side = WithAlpha(IceColor.Core, alpha * 0.80f);
-        uint back = WithAlpha(IceColor.Cold, alpha * 0.30f);
-        uint end  = WithAlpha(IceColor.Cold, 0f);
-
-        Span<Vector2> rim = stackalloc Vector2[6]
-        {
-            pos - dir * streak,
-            mid - nrm * (size * 0.8f),
-            pos - nrm * size,
-            pos + dir * size,
-            pos + nrm * size,
-            mid + nrm * (size * 0.8f),
-        };
-        Span<uint> rimCol = stackalloc uint[6] { end, back, side, head, side, back };
-        MeshDraw.Fan(dl, MeshDraw.WhiteUv(ctx.Time), pos, head, rim, rimCol);
-    }
-
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
 
     public CoatMatter Matter => _matter ??= new GranularMatter(Name);
@@ -1051,56 +897,12 @@ public sealed class ParticleSnowflake : IParticleMaterial
 
         float rot = (p.Seed & 0xFF) * 0.0246f + p.AgeRatio * 2.2f;
         Vector2 pos = p.DrawPos;
+        if (ctx.Gpu?.Fx is not { } fx) return;
 
-        dl.AddCircleFilled(pos, size * 0.95f, WithAlpha(IceColor.Cold, alpha * 0.08f));
-        dl.AddCircleFilled(pos, size * 0.55f, WithAlpha(IceColor.Cold, alpha * 0.12f));
-
-        // Inner hexagon: breaks up the six-spoke silhouette.
-        float hexR = size * 0.55f;
-        for (int i = 0; i < 6; i++)
-        {
-            float a1 = rot + i * (PI / 3f);
-            float a2 = rot + (i + 1) * (PI / 3f);
-            Vector2 v1 = pos + Dir(a1) * hexR;
-            Vector2 v2 = pos + Dir(a2) * hexR;
-            dl.AddLine(v1, v2, WithAlpha(IceColor.Cold, alpha * 0.18f), 0.7f);
-        }
-
-        for (int arm = 0; arm < 6; arm++)
-        {
-            float ang = rot + arm * (PI / 3f);
-            Vector2 dir = Dir(ang);
-            Vector2 tip = pos + dir * size;
-
-            dl.AddLine(pos, tip, WithAlpha(IceColor.Cold, alpha * 0.42f), 1.9f);
-            dl.AddLine(pos, tip, WithAlpha(Frosted, alpha * 0.90f), 0.9f);
-
-            for (int b = 0; b < 3; b++)
-            {
-                Vector2 at = Vector2.Lerp(pos, tip, 0.32f + 0.22f * b);
-                float branchLen = size * (0.30f - 0.06f * b);
-
-                for (int side = -1; side <= 1; side += 2)
-                {
-                    float bang = ang + side * 1.0f;
-                    Vector2 btip = at + Dir(bang) * branchLen;
-                    dl.AddLine(at, btip, WithAlpha(IceColor.Cold, alpha * 0.28f), 1.2f);
-                    dl.AddLine(at, btip, WithAlpha(Frosted, alpha * 0.72f), 0.55f);
-                }
-            }
-
-            // Forked tip: the detail that reads as snowflake rather than asterisk.
-            Vector2 forkBase = pos + dir * (size * 0.92f);
-            for (int side = -1; side <= 1; side += 2)
-            {
-                float fang = ang + side * 0.5f;
-                Vector2 ftip = forkBase + Dir(fang) * (size * 0.14f);
-                dl.AddLine(forkBase, ftip, WithAlpha(Frosted, alpha * 0.65f), 0.5f);
-            }
-        }
-
-        dl.AddCircleFilled(pos, Max(0.8f, size * 0.10f), WithAlpha(IceColor.White, alpha * 0.95f));
-    }
+            // a stellar frost flower lying on the glass
+            fx.Sprite(FxSprite.Flake, pos, new(size * 1.35f, size * 1.35f), WithAlpha(Frosted, alpha * 0.36f), p.Seed, rotation: rot, p0: 0.9f, p2: 0.07f);
+            return;
+}
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;
 
@@ -1135,8 +937,6 @@ public sealed class ParticleGlint : IParticleMaterial
     public string Name => _name;
     public string[] NaturalLanguageWords { get; }
 
-    const int Rays = 8;  // alternating long / short: tip, notch, tip, notch ...
-
     public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
@@ -1145,34 +945,9 @@ public sealed class ParticleGlint : IParticleMaterial
         float inten = Min(1f, k);
         float R = p.Size * (0.30f + 0.70f * Sqrt(inten));
         float rot = Hash01(p.Seed + 1) * PI * 0.5f;
-        float squash = 0.55f + 0.30f * Hash01(p.Seed + 2);
-        Vector2 c = p.Position;
+        if (ctx.Gpu?.Fx is not { } fx) return;
 
-        uint centerCol = WithAlpha(_white, inten);
-        uint notchCol  = WithAlpha(_cold, inten * 0.55f);
-        uint tipCol    = WithAlpha(_cold, 0f);
-
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-
-        // Soft bloom behind the star, so a small glint reads as a flash rather than a scratch.
-        Span<float> hr = stackalloc float[1] { R * 0.60f };
-        Span<uint> hc = stackalloc uint[1] { WithAlpha(_cold, 0f) };
-        MeshDraw.Radial(dl, c, uv, WithAlpha(_cold, inten * 0.50f), 10, hr, hc, rot, squashY: 1f, seed: p.Seed, irregular: 0f);
-
-        Span<Vector2> rim = stackalloc Vector2[Rays * 2];
-        Span<uint> rimCol = stackalloc uint[Rays * 2];
-        for (int j = 0; j < Rays; j++)
-        {
-            float ang = rot + j * (Tau / Rays);
-            float tipR = (j & 1) == 0 ? R : R * 0.34f * squash;
-            float nAng = ang + Tau / Rays * 0.5f;
-            rim[j * 2]     = c + Dir(ang) * tipR;
-            rim[j * 2 + 1] = c + Dir(nAng) * (R * 0.15f);
-            rimCol[j * 2]     = tipCol;
-            rimCol[j * 2 + 1] = notchCol;
-        }
-        MeshDraw.Fan(dl, uv, c, centerCol, rim, rimCol);
-
-        dl.AddCircleFilled(c, Max(0.8f, R * 0.09f), WithAlpha(_white, inten));
-    }
+            fx.Sprite(FxSprite.Star, p.DrawPos, new(R * 1.5f, R * 1.5f), WithAlpha(_white, inten), p.Seed, rotation: rot, p0: Hash01(p.Seed + 2) > 0.6f ? 6f : 4f);
+            return;
+}
 }

@@ -9,6 +9,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
     public string[] NaturalLanguageWords { get; } = { "rope", "ropes", "cord", "cords", "twine" };
 
     // size, as fractions of the short side
+    const int MaxHairs = 220;   // per rope
     const float MinDiameterFrac = 0.006f, MaxDiameterFrac = 0.045f;
 
     const float LayLength   = 3.6f;  // distance for a strand to go once round the rope, in diameters
@@ -140,6 +141,36 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
             gpu.SetFilm(row, sectors);
         }
         gpu.EndTube(Max(3f * px, 0.18f * diameter), Max(2.5f * px, 0.15f * look.Radius), look.Radius * 1.4f);
+
+        // stray hairs standing out of the lay: what tells the eye it is fibre and not plastic (Fx strands, over the tube's edges)
+        if (gpu.Fx is { } fx && !film)
+        {
+            uint pale = DrawHelpers.Tint(DrawHelpers.Pack(0.56f, 0.45f, 0.29f), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
+            uint dim = DrawHelpers.Tint(DrawHelpers.Pack(0.20f, 0.15f, 0.09f), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
+            float gap = Max(7f * px, diameter * 0.34f), next = gap;
+            int hair = 0;
+            for (int i = 1; i < n && hair < MaxHairs; i++)
+            {
+                ref readonly Row a0 = ref _rows[i - 1], a1 = ref _rows[i];
+                while (next <= a1.Arc && next > a0.Arc && hair < MaxHairs)
+                {
+                    float t = (next - a0.Arc) / Max(1e-3f, a1.Arc - a0.Arc);
+                    Vector2 at = Vector2.Lerp(a0.P, a1.P, t), dir = a1.P - a0.P;
+                    if (dir.LengthSquared() < 1e-4f) break;
+                    dir = Vector2.Normalize(dir);
+                    int h = s.Seed * 631 + hair * 17;
+                    Vector2 side = new Vector2(-dir.Y, dir.X) * (Hash01(h) < 0.5f ? -1f : 1f);
+                    float rad = look.Radius * Lerp(a0.Width, a1.Width, t), len = diameter * HashRange(h + 1, 0.18f, 0.62f);
+                    // lifting off the yarn it belongs to: mostly along the rope, only a little away from it
+                    float sense = Hash01(h + 2) < 0.75f ? 1f : -1f;
+                    Vector2 root = at + side * (rad * 0.80f), tip = at + side * (rad + len * HashRange(h + 5, 0.02f, 0.30f)) + dir * (sense * len);
+                    uint tone = Hash01(h + 3) < 0.45f ? pale : dim;
+                    fx.Segment(FxStrip.Shade, root, tip, 0.25f * px, 0f, tone, tone & 0x60FFFFFFu, 0.8f * px, 1f, h);
+                    next += gap * HashRange(h + 4, 0.4f, 1.6f);
+                    hair++;
+                }
+            }
+        }
 
         if (s.TipFlare > 0.001f && !closed && gpu.TubeCount > tube)
         {

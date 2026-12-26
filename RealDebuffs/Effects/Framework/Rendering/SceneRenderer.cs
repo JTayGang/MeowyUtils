@@ -24,12 +24,21 @@ public sealed class SceneRenderer
         PrepareFogSubdivisions(scene, in ctx);
         MeshDraw.AbortBatch();
 
-        if (!scene.Vignette.Over) DrawVignette(dl, scene, screenSize, globalAlpha);
+        // the Fx layer's under picture lies beneath every CPU draw of this frame, its over picture above them
+        var fx = scene.Gpu.Fx;
+        if (fx != null)
+        {
+            fx.Screen = screenSize; fx.Over = false;
+            if (scene.Regions.Count > 0 || scene.Strokes.Count > 0 || scene.Vignette.Active || fx.HasUnder) fx.Place?.Invoke(dl, false);
+        }
+        if (!scene.Vignette.Over) DrawVignette(dl, scene, globalAlpha);
         DrawRegions(dl, scene, in ctx, veil: false);
         DrawBelowVeil(dl, scene, in ctx);
         DrawRegions(dl, scene, in ctx, veil: true);
-        if (scene.Vignette.Over) DrawVignette(dl, scene, screenSize, globalAlpha);
+        if (scene.Vignette.Over) DrawVignette(dl, scene, globalAlpha);
+        if (fx != null) fx.Over = true;
         DrawStrokesAndParticles(dl, scene, in ctx);
+        if (fx is { HasOver: true }) fx.Place?.Invoke(dl, true);
         FrameProbe.EndFrame(scene);
     }
 
@@ -66,14 +75,17 @@ public sealed class SceneRenderer
             particles[_fogCandidateIndex[i]].FogSubdivision = _fogCandidateGrid[i];
     }
 
-    static void DrawVignette(ImDrawListPtr dl, EffectScene scene, Vector2 screenSize, float globalAlpha)
+    static void DrawVignette(ImDrawListPtr dl, EffectScene scene, float globalAlpha)
     {
         ref readonly var v = ref scene.Vignette;
         if (!v.Active || v.Alpha <= 0.001f) return;
 
         FrameProbe.Mark(FrameProbe.Phase.Vignette);
         PushColorOverride(v.ColorOverride);
-        try { DrawHelpers.DrawVignette(dl, screenSize, v.Tint, v.ThicknessFrac, globalAlpha * v.Alpha); }
+        try
+        {
+            if (scene.Gpu.Fx is { } fx) fx.Full(FxScreen.Vignette, WithAlpha(v.Tint, 1f), globalAlpha * v.Alpha, v.ThicknessFrac, over: v.Over);
+        }
         finally { PopColorOverride(); }
     }
 

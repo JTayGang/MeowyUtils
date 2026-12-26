@@ -103,8 +103,19 @@ public sealed class ParticleEye : IParticleMaterial
         }
 
         // Eyes sit in the order they were drawn: later ones nearer, as the painter's order had it.
+        if (gpu.EyeMeshReady && style != EyeStyle.Orb)   // an orb's nerve is still the impostor's (the mesh has the globe, not the nerve yet)
+        {
+            // A real 3D eye (VSEyeMesh): a globe with the cornea's dome, lids with a margin, the skin round them, lashes. The gaze is the globe's own turn in its head; the lights are in the eye's frame.
+            const bool orb = false;
+            float yaw = MathF.Asin(Math.Clamp(gaze.X, -0.95f, 0.95f)), pitch = MathF.Asin(Math.Clamp(-gaze.Y, -0.95f, 0.95f));   // the shader's y is up, the eye frame's down
+            Vector3 key = Vector3.Normalize(new(-0.35f, -0.55f, 0.76f));
+            Vector3 keyEye = new(key.X * cos + key.Y * sin, -key.X * sin + key.Y * cos, key.Z);                                    // the studio key, into the eye's frame
+            gpu.AddEyeMesh(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f), w * 1.04f, p.Rotation, mirror, (int)style, open, k, haze, yaw, pitch, orb, light3, keyEye, p.Seed);
+            gpu.PlaceOnce(dl);
+            return;
+        }
         int group = gpu.SharedGroup(ColorOverrideParams);
-        gpu.AddEye(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f), w, p.Rotation, (int)style, open, k, haze, forward, gaze, light3, toward, mirror, p.Seed, time, w / ctx.ScreenScale, ctx.ScreenScale, group);
+        gpu.AddEye(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f + gpu.EyeDepth), w, p.Rotation, (int)style, open, k, haze, forward, gaze, light3, toward, mirror, p.Seed, time, w / ctx.ScreenScale, ctx.ScreenScale, group);
         gpu.PlaceOnce(dl);
     }
 

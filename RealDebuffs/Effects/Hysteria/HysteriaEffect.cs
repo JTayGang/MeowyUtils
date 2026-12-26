@@ -150,6 +150,11 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         float nerves = Lerp(QuietShake, 1f, _env);
         float beat = _heart.Level(f.Age, _stress) * nerves;
 
+        // the body's side of it: with each heartbeat the edges of sight lurch and split
+        if (scene.Gpu.Fx is { } fx)
+            fx.Full(FxScreen.Lens, 0xFF9CC8B4, Saturate(f.Alpha * f.Age / 0.4f), 0.55f + 0.45f * _env, 1f, f.Size * 0.5f, f.Size.Y * 0.62f,
+                    Saturate(_heart.Level(f.Age, _stress)));
+
         // The intro plays at 18 frames a second, like a bad signal, then lets go.
         float tq = f.Age < StopMotionUntil ? Floor(f.Age * StopMotionRate) / StopMotionRate : f.Age;
         float step = f.Age < StopMotionUntil ? tq - _tqPrev : f.Dt;

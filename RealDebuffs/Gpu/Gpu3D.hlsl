@@ -313,6 +313,19 @@ float RopeHeight(float x) { return pow(max(0.03, 0.5 + 0.5 * cos(frac(x) * TAU))
 
 float RopeSlope(float x) { float a = frac(x) * TAU; return 0.80 * pow(max(0.03, 0.5 + 0.5 * cos(a)), -0.20) * (-0.5 * sin(a)); }
 
+// ---- horn growth rings: the surface climbs slowly toward the tip and steps down (u = frac of the ring phase); the slope is per unit u ----
+
+float RingProfile(float u) { return u < 0.74 ? Smooth(u / 0.74) : 1.0 - Smooth((u - 0.74) / 0.26); }
+
+float RingPhase(float psi) { return psi + 1.9 * sin(psi * 0.37) + 1.0 * sin(psi * 0.13 + 1.7); }            // years of uneven growth: rings crowd and spread
+float RingRate(float psi) { return 1.0 + 0.703 * cos(psi * 0.37) + 0.13 * cos(psi * 0.13 + 1.7); }
+
+float RingSlope(float u)
+{
+    float x = saturate(u / 0.74), y = saturate((u - 0.74) / 0.26);
+    return u < 0.74 ? 6.0 * x * (1.0 - x) / 0.74 : -6.0 * y * (1.0 - y) / 0.26;
+}
+
 // ---- tube rows ----
 
 struct RowS { float2 P, T; float R, Arc, SinA, CapW, Psi, Wet, Tone, Lump, WX, WRing, Bump, CapAx; };
@@ -413,7 +426,9 @@ V2P VSTube(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     if (horn && Shadow.w > 0.5) return o;  // a horn throws no shadow
     float th = h6.x > 0.0 ? FilmBody(start, count, f, phi) : 0.0;
     float hgt = r.Bump > 0.0 && Shadow.w < 0.5 ? PapillaHeight(r.WX, r.WRing, h2.x, cosPhi, sinPhi) : 0.0;
-    float body = rope ? r.R * (1.0 + (Shadow.w < 0.5 ? h7.y * (RopeHeight(3.0 * phi / TAU) - 0.5) : 0.0)) : r.R + 0.6 * r.Bump * hgt * (1.0 - 0.4 * Smooth(th / max(1.5 * h6.x, 1e-3)));
+    float body = rope ? r.R * (1.0 + (Shadow.w < 0.5 ? h7.y * (RopeHeight(3.0 * phi / TAU) - 0.5) : 0.0))
+               : horn ? r.R * (1.0 + 0.065 * r.Tone * (RingProfile(frac(RingPhase(r.Psi) / TAU)) - 0.45))   // growth rings stand out of the silhouette
+               : r.R + 0.6 * r.Bump * hgt * (1.0 - 0.4 * Smooth(th / max(1.5 * h6.x, 1e-3)));
     float rad = body + (h6.x > 0.0 ? 0.9 * FilmOffset(th, h6.x, h6.y) : 0.0);
     if (Shadow.w > 0.5) rad *= 1.30;
     float3 p = float3(r.P + (perp * st - T * sa * ct) * rad, h1.z + ca * ct * rad);
@@ -423,7 +438,7 @@ V2P VSTube(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     o.ax = float3(T * ca, sa);
     o.ar = float3(perp * ct + T * sa * st, -ca * st);
     o.a = float4(rope ? 3.0 : (horn ? 4.0 : (paint ? 5.0 : 0.0)), h0.z, r.Wet, r.Tone);
-    o.b = rope ? float4(r.Tone, r.Lump, r.WX, phi) : (horn ? float4(r.WX, 0, 0, r.Psi) : (paint ? float4(r.Lump, 0, 0, r.Psi) : float4(r.WX, r.WRing, r.Bump, phi)));
+    o.b = rope ? float4(r.Tone, r.Lump, r.WX, phi) : (horn ? float4(r.WX, theta, r.Arc, r.Psi) : (paint ? float4(r.Lump, 0, 0, r.Psi) : float4(r.WX, r.WRing, r.Bump, phi)));
     o.c = float4(0, h2.w, h1.w, p.z - h1.z);
     o.d = rope ? float4(r.CapW, 0, rad, r.Arc) : float4(h2.y, h2.x, rad, r.Arc);
     o.e = float4(th, h3.w, h2.z, (float)inst);
@@ -722,6 +737,66 @@ float Win8(float2 d) { return max(max(abs(d.x), abs(d.y)), (abs(d.x) + abs(d.y))
 float GlintA(float m) { return m < 0.62 ? 1.0 : m < 0.86 ? lerp(1.0, 0.55, (m - 0.62) / 0.24) : lerp(0.55, 0.0, saturate((m - 0.86) / 0.26)); }
 float WrapPi(float a) { return a - TAU * floor(a / TAU + 0.5); }
 
+// the iris and pupil of every style, painted on the iris plane: r is the distance from the pupil's centre in iris radii, cv the direction; returns colour and coverage. Shared by the impostor and the mesh.
+// under: how near the lid it sits (0 clear .. 1 under it), caustic: light thrown to the far side of the iris, cornea: how lit the dome over it is.
+float4 IrisPaint(EyeLook lk, uint style, float r, float2 cv, float time, float pw, float aa, float sz, uint seed, float under, float caustic, float cornea)
+{
+    float3 c = 0; float4 res = 0;
+    float th = atan2(cv.y, cv.x), t2 = time;
+    float pr;
+    if (lk.pupil == 1u) pr = 1.0 / sqrt(cv.x * cv.x / (0.13 * 0.13) + cv.y * cv.y / (0.92 * 0.92));
+    else if (lk.pupil == 2u) pr = 1.0 / pow(pow(abs(cv.x) / 0.86, 4.0) + pow(abs(cv.y) / 0.22, 4.0), 0.25);
+    else if (lk.pupil == 3u) pr = 0.04;
+    else pr = lk.pupilR + 0.05 * sin(t2 * 1.3);
+    float rRuff = pr + 0.05, rRing = max(0.40, rRuff + 0.06), rColl = max(0.56, rRing + 0.06), rBody = max(0.82, rColl + 0.08), rLimb = max(0.96, rBody + 0.05), rEdge = max(1.0, rLimb + 0.03), rOut = rEdge + 0.07;
+    float squeeze = saturate((pr - 0.70) / 0.22);
+    if (r < rOut)
+    {
+        float shadeLid = 1.0 - 0.62 * (lk.sclScale < 0.5 ? 0.35 : 1.0) * under * under;
+        float fx = 2.4 + 2.8 * Smooth((sz - 14.0) / 30.0), rf = saturate(r / 1.07), nx = Hash01(seed * 7u + 1u) * 60.0, ny = Hash01(seed * 7u + 2u) * 60.0;
+        // fibres flow out from the pupil: noise round a circle (so it closes), changing slowly with radius; crypts are the darker pits further out
+        float fibre = 0.76 + 0.36 * VNoise(float2(cv.x * fx + nx, cv.y * fx + rf * 1.7 + ny)) + 0.10 * (Hash01(seed * 131u + (uint)(th * 7.0 + 21.0)) - 0.5);
+        float crypt = Smooth((VNoise(float2(cv.x * 1.7 + nx * 0.3, cv.y * 1.7 + rf * 2.5 + ny * 0.3)) - 0.65) / 0.175);
+        float base = shadeLid * fibre * cornea;
+        float3 cRuff = lerp(lk.ring, EyeInk, 0.62) * base, cRing = lk.ring * base * (1.0 + 0.25 * caustic), cColl = lk.coll * base * (1.0 + 0.40 * caustic),
+               cBody = lk.mid * base * (1.0 - 0.32 * crypt) * (1.0 + 0.30 * caustic), cLimb = lerp(lk.mid, lk.limb, 0.65) * base * (1.0 - 0.20 * crypt), cEdge = lk.limb * base;
+        float3 ic3; float ia = 0.97;
+        if (r <= pr) { ic3 = EyeInk; ia = 0.98; }
+        else if (r <= rRuff) ic3 = lerp(EyeInk, cRuff, (r - pr) / (rRuff - pr));
+        else if (r <= rRing) ic3 = lerp(cRuff, cRing, (r - rRuff) / (rRing - rRuff));
+        else if (r <= rColl) ic3 = lerp(cRing, cColl, (r - rRing) / (rColl - rRing));
+        else if (r <= rBody) ic3 = lerp(cColl, cBody, (r - rColl) / (rBody - rColl));
+        else if (r <= rLimb) ic3 = lerp(cBody, cLimb, (r - rBody) / (rLimb - rBody));
+        else if (r <= rEdge) ic3 = lerp(cLimb, cEdge, (r - rLimb) / (rEdge - rLimb));
+        else { ic3 = cEdge; ia = 0.97 * (1.0 - (r - rEdge) / (rOut - rEdge)); }
+        if (r > pr) ia *= lerp(1.0, 1.0 - squeeze, smoothstep(pr, rRuff, r));
+        // a spiral that winds away from the pupil, or three small pupils circling in one iris
+        if (style == 6u && r > 0.12 && r < 1.0)
+        {
+            float tt = (r - 0.16) / 0.80;
+            [unroll] for (int arm = 0; arm < 2; arm++)
+            {
+                float d = abs(WrapPi(th - (t2 * 0.9 + (float)arm * PI + saturate(tt) * TAU * 1.1))) * r * lk.irisR;
+                float hw = max(0.3 * pw, lk.irisR * 0.075 * (1.0 - 0.6 * saturate(tt)));
+                float cv2 = saturate((hw - d) / aa + 0.5) * 0.78;
+                ic3 = lerp(ic3, EyeInk, cv2); ia = max(ia, cv2);
+            }
+        }
+        if (style == 7u)
+        {
+            [unroll] for (int k = 0; k < 3; k++)
+            {
+                float ang = t2 * 0.35 + (float)k * TAU / 3.0;
+                float d = length(cv * r - float2(cos(ang), sin(ang)) * 0.40) * lk.irisR;
+                float cv3 = saturate((0.17 * lk.irisR - d) / aa + 0.5) * 0.98;
+                ic3 = lerp(ic3, EyeInk, cv3); ia = max(ia, cv3);
+            }
+        }
+        res = float4(ic3, saturate(ia));
+    }
+    return res;
+}
+
 float4 EyePixel(V2P i, float2 dl)
 {
     uint si = (uint)i.b.x * 8u;
@@ -803,8 +878,13 @@ float4 EyePixel(V2P i, float2 dl)
             float3 ns;
             if (rr < r0) { float H = sqrt(max(Rl * Rl - rr * rr, 1e-3)); ns = normalize(float3(p / H, 1.0)); }
             else { float t = saturate((rr - r0) / (1.55 - r0)); float dH = -1.6 * Hh * pow(1.0 - t, 0.6) / (1.55 - r0); ns = normalize(float3(-dH * p / max(rr, 1e-3), 1.0)); }
+            float2 mg = Micro(p * (sz * 0.30) + float2(seed * 3.1, 7.7));   // pores and fine wrinkles tilt the skin's normal
+            ns = normalize(ns + float3(mg * (0.05 * Smooth((sz - 24.0) / 30.0)), 0.0));
             float sl = saturate(0.30 + 0.70 * (0.5 + 0.5 * dot(ns, L))) * (p.y > 0.0 ? lerp(1.0, 0.62, saturate(p.y / 0.9)) : 1.0);
             float3 sc = lerp(EyeSkinShade, EyeSkinLit, sl);
+            sc = lerp(sc, EyeFlesh * 0.75, 0.30 * saturate(1.0 - rr / 1.25) * open);                                  // the thin skin by the lids runs red
+            float crease = Band(p.y - (yu - 0.40 * open - 0.03), 0.016, 0.07) * saturate((yu - p.y) / 0.03) * (1.0 - smoothstep(0.55, 1.05, abs(p.x))), bag = Band(p.y - (yl + 0.30), 0.02, 0.08) * (1.0 - smoothstep(0.55, 1.05, abs(p.x)));
+            sc *= 1.0 - 0.38 * crease * saturate(open * 2.0) - 0.24 * bag;                                              // the fold above the upper lid, the bag under the lower
             Over(acc, lerp(sc, EyeHaze, 0.55 * haze), sa * op * K);
         }
     }
@@ -824,18 +904,22 @@ float4 EyePixel(V2P i, float2 dl)
         float calpha = 0.97;
         if (orb)
         {
-            float ndl = max(0.0, dot(P, L));
-            float tone = 0.14 + 0.72 * pow(ndl, 0.85) + 0.10 * nz + 0.30 * pow(1.0 - nz, 3.0) * saturate(dot(dir, L2) * 1.4);
+            float ndl = saturate((dot(P, L) + 0.30) / 1.30);
+            float tone = 0.16 + 0.70 * pow(ndl, 0.90) + 0.10 * nz + 0.30 * pow(1.0 - nz, 3.0) * saturate(dot(dir, L2) * 1.4);
             float flush = Smooth(ndl * 5.0) * (1.0 - Smooth(ndl * 1.6)) * pow(f, 1.5);
             c = lerp(Ramp(saturate(tone)), EyeFlesh, saturate(0.20 * pow(f, 3.0) + 0.42 * flush));
         }
         else
         {
-            float lit = 0.80 * pow(nz, 0.75) + 0.12 * dot(P.xy, L.xy);
+            float wrapL = saturate((dot(P, L) + 0.30) / 1.30);
+            float lit = 0.16 + 0.60 * pow(wrapL, 0.85) + 0.26 * pow(nz, 1.4);
             float lid = 0.66 * pow(1.0 - v, 2.2) * (0.45 + 0.55 * open), under = 0.20 * v * v * v;
-            float tone = (lit - lid - under + lk.sclTone) * lk.sclScale;
-            float warm = min(lk.flesh + lk.corner * (p.x * inner > 0.0 ? 1.25 : 0.85) * pow(xax, 2.6), 0.95);
+            float shLen = 0.07 + 0.34 * saturate(-L.y), castSh = (1.0 - smoothstep(0.0, shLen, p.y - yu)) * saturate(open * 3.0);   // the upper lid's shadow on the ball: long when the light comes from above
+            float tone = (lit - lid - under - 0.30 * castSh + lk.sclTone) * lk.sclScale;
+            float warm = min(lk.flesh + lk.corner * (p.x * inner > 0.0 ? 1.25 : 0.85) * pow(xax, 2.6) + 0.30 * pow(1.0 - nz, 3.0), 0.95);
             c = lerp(Ramp(saturate(tone)), EyeFlesh, warm);
+            float3 hS = normalize(L + float3(0, 0, 1));
+            c += Ramp(0.95) * (0.16 * pow(saturate(dot(P, hS)), 70.0) + 0.05 * pow(saturate(dot(P, hS)), 12.0)) * lk.sclScale * (1.0 - 0.7 * castSh);   // a wet sheen on the white
             calpha = (lk.sclScale < 0.5 ? 0.88 : 0.97) * (1.0 - 0.45 * pow(xax, 4.0));
         }
 
@@ -889,93 +973,40 @@ float4 EyePixel(V2P i, float2 dl)
         // the iris, on the ball: its distance from the gaze axis is a true angle on the sphere, so it foreshortens as the eye turns
         float ndG = dot(P, gazeV);
         float3 Uv = normalize(float3(1, 0, 0) - gazeV * gazeV.x), Vv = cross(gazeV, Uv);
-        float3 off = P - gazeV * ndG;
-        float sr3 = length(off), r = sr3 / lk.irisR;
+        // the cornea: a dome standing over the iris; the view ray refracts through it (n 1.376), so the iris is magnified and slides as the eye turns
+        const float CorR = 0.72, CorApex = 1.07, IrisDepth = 0.84;
+        float3 Cc = gazeV * (CorApex - CorR);
+        float2 latC = p - Cc.xy;
+        float dd = CorR * CorR - dot(latC, latC);
+        float3 Pc = float3(p, Cc.z + sqrt(max(dd, 0.0)));
+        float3 nCor = (Pc - Cc) / CorR;
+        bool dome = dd > 0.0 && dot(Pc, Pc) >= 1.0 && ndG > 0.0;
+        float3 Tr = refract(float3(0, 0, -1), nCor, 1.0 / 1.376);
+        float3 Xi = Pc + Tr * ((IrisDepth - dot(Pc, gazeV)) / min(dot(Tr, gazeV), -0.2));
+        float3 off = dome ? Xi - gazeV * dot(Xi, gazeV) : P - gazeV * ndG;
+        float sr3 = length(off), r = sr3 / (lk.irisR * (dome ? 1.07 : 1.0));
         float2 cv = sr3 > 1e-5 ? float2(dot(off, Uv), dot(off, Vv)) / sr3 : float2(1, 0);   // (cos, sin) round the gaze axis
-        float th = atan2(cv.y, cv.x), t2 = time;
-        float pr;
-        if (lk.pupil == 1u) pr = 1.0 / sqrt(cv.x * cv.x / (0.13 * 0.13) + cv.y * cv.y / (0.92 * 0.92));
-        else if (lk.pupil == 2u) pr = 1.0 / pow(pow(abs(cv.x) / 0.86, 4.0) + pow(abs(cv.y) / 0.22, 4.0), 0.25);
-        else if (lk.pupil == 3u) pr = 0.04;
-        else pr = lk.pupilR + 0.05 * sin(t2 * 1.3);
-        float rRuff = pr + 0.05, rRing = max(0.40, rRuff + 0.06), rColl = max(0.56, rRing + 0.06), rBody = max(0.82, rColl + 0.08), rLimb = max(0.96, rBody + 0.05), rEdge = max(1.0, rLimb + 0.03), rOut = rEdge + 0.07;
-        float squeeze = saturate((pr - 0.70) / 0.22);
-        if (ndG > 0.0 && r < rOut)
+        if (ndG > 0.0 && r < 1.4)
         {
             float under = orb ? saturate(0.5 - p.y / 1.6) : saturate(1.0 - (p.y - yu) / (0.55 * lk.irisR + 0.12));   // how near the top of the eye (the lid, or an orb's own crown) it sits
-            float shadeLid = 1.0 - 0.62 * (lk.sclScale < 0.5 ? 0.35 : 1.0) * under * under;
-            float fx = 2.4 + 2.8 * Smooth((sz - 14.0) / 30.0), rf = saturate(r / 1.07), nx = Hash01(seed * 7u + 1u) * 60.0, ny = Hash01(seed * 7u + 2u) * 60.0;
-            // fibres flow out from the pupil: noise round a circle (so it closes), changing slowly with radius; crypts are the darker pits further out
-            float fibre = 0.76 + 0.36 * VNoise(float2(cv.x * fx + nx, cv.y * fx + rf * 1.7 + ny)) + 0.10 * (Hash01(seed * 131u + (uint)(th * 7.0 + 21.0)) - 0.5);
-            float crypt = Smooth((VNoise(float2(cv.x * 1.7 + nx * 0.3, cv.y * 1.7 + rf * 2.5 + ny * 0.3)) - 0.65) / 0.175);
             float caustic = saturate(-dot(cv, L2));   // light on the far side of the iris from the light, as a lens throws it
             float3 nC = normalize(gazeV + (Uv * cv.x + Vv * cv.y) * (min(r, 1.2) * lk.irisR / 0.8));
-            float cornea = 0.78 + 0.22 * saturate(dot(nC, L) + 0.3);
-            float base = shadeLid * fibre * cornea;
-            float3 cRuff = lerp(lk.ring, EyeInk, 0.62) * base, cRing = lk.ring * base * (1.0 + 0.25 * caustic), cColl = lk.coll * base * (1.0 + 0.40 * caustic),
-                   cBody = lk.mid * base * (1.0 - 0.32 * crypt) * (1.0 + 0.30 * caustic), cLimb = lerp(lk.mid, lk.limb, 0.65) * base * (1.0 - 0.20 * crypt), cEdge = lk.limb * base;
-            float3 ic3; float ia = 0.97;
-            if (r <= pr) { ic3 = EyeInk; ia = 0.98; }
-            else if (r <= rRuff) ic3 = lerp(EyeInk, cRuff, (r - pr) / (rRuff - pr));
-            else if (r <= rRing) ic3 = lerp(cRuff, cRing, (r - rRuff) / (rRing - rRuff));
-            else if (r <= rColl) ic3 = lerp(cRing, cColl, (r - rRing) / (rColl - rRing));
-            else if (r <= rBody) ic3 = lerp(cColl, cBody, (r - rColl) / (rBody - rColl));
-            else if (r <= rLimb) ic3 = lerp(cBody, cLimb, (r - rBody) / (rLimb - rBody));
-            else if (r <= rEdge) ic3 = lerp(cLimb, cEdge, (r - rLimb) / (rEdge - rLimb));
-            else { ic3 = cEdge; ia = 0.97 * (1.0 - (r - rEdge) / (rOut - rEdge)); }
-            if (r > pr) ia *= lerp(1.0, 1.0 - squeeze, smoothstep(pr, rRuff, r));
-            // a spiral that winds away from the pupil, or three small pupils circling in one iris
-            if (style == 6u && r > 0.12 && r < 1.0)
-            {
-                float tt = (r - 0.16) / 0.80;
-                [unroll] for (int arm = 0; arm < 2; arm++)
-                {
-                    float d = abs(WrapPi(th - (t2 * 0.9 + (float)arm * PI + saturate(tt) * TAU * 1.1))) * r * lk.irisR;
-                    float hw = max(0.3 * pw, lk.irisR * 0.075 * (1.0 - 0.6 * saturate(tt)));
-                    float cv2 = saturate((hw - d) / aa + 0.5) * 0.78;
-                    ic3 = lerp(ic3, EyeInk, cv2); ia = max(ia, cv2);
-                }
-            }
-            if (style == 7u)
-            {
-                [unroll] for (int k = 0; k < 3; k++)
-                {
-                    float ang = t2 * 0.35 + (float)k * TAU / 3.0;
-                    float d = length(cv * r - float2(cos(ang), sin(ang)) * 0.40) * lk.irisR;
-                    float cv3 = saturate((0.17 * lk.irisR - d) / aa + 0.5) * 0.98;
-                    ic3 = lerp(ic3, EyeInk, cv3); ia = max(ia, cv3);
-                }
-            }
-            // blends into the white at the rim
-            c = lerp(c, ic3, saturate(ia));
+            float4 ip = IrisPaint(lk, style, r, cv, time, pw, aa, sz, seed, under, caustic, 0.78 + 0.22 * saturate(dot(nC, L) + 0.3));
+            c = lerp(c, ip.rgb, ip.a);   // blends into the white at the rim
         }
 
-        // the wet glint on the cornea (a window shaped like the lit end of the tunnel) and a faint answer opposite
-        if (detailed && (orb || open >= 0.35))
+        // the wet glints: the lit end of the tunnel as a window, found by reflecting the view ray in the surface it meets (the cornea's dome over the iris, the ball elsewhere), so it bends over the curve
+        if (detailed && (orb || open >= 0.35) && nz > 0.05)
         {
             float flick = 0.94 + 0.06 * sin(time * 2.3), gain = 1.0 - 0.5 * haze;
-            float3 white = Ramp(1.0);
-            if (orb)
+            float3 white = Ramp(1.0), nRf = dome ? nCor : P, rfl = reflect(float3(0, 0, -1), nRf);
+            float fres = dome ? 1.0 : 0.55 + 0.45 * pow(1.0 - saturate(nRf.z), 2.0);
+            [unroll] for (int g = 0; g < 2; g++)
             {
-                float3 h3 = normalize(L + float3(0, 0, 1));
-                [unroll] for (int g = 0; g < 2; g++)
-                {
-                    float2 at = g == 0 ? h3.xy * 0.92 : -h3.xy * 0.62;
-                    float size = g == 0 ? 0.20 : 0.08, ga = (g == 0 ? 1.0 : 0.28) * gain;
-                    float2 d = (p - at) / size; if (g == 0) d.y /= 0.86;
-                    c = lerp(c, white, GlintA(Win8(d)) * ga);
-                }
-            }
-            else if (ndG > 0.0 && r < 1.6)
-            {
-                float2 sp = cv * r;   // the point's place on the iris plane, in iris radii
-                [unroll] for (int g = 0; g < 2; g++)
-                {
-                    float2 hc = g == 0 ? L.xy * 0.30 + float2(0, -0.10) : -L.xy * 0.30 + float2(0, 0.08);
-                    float size = g == 0 ? 0.27 : 0.13, ga = (g == 0 ? 1.0 : 0.30) * gain * flick;
-                    float2 d = (sp - hc) / size; if (g == 0) d.y /= 0.86;
-                    c = lerp(c, white, GlintA(Win8(d)) * ga);
-                }
+                float2 at = dome ? (g == 0 ? L.xy * 0.35 + float2(0.0, -0.12) : -L.xy * 0.30 + float2(0.0, 0.10)) : (g == 0 ? L.xy : -L.xy * 0.55);   // the cornea mirrors a window near the view axis; the white mirrors the light itself
+                float size = (g == 0 ? 0.20 : 0.10) * (dome ? 1.0 : 2.2), ga = (g == 0 ? 1.0 : 0.30) * gain * flick * (dome ? 1.0 : 0.38) * fres;
+                float2 d = (rfl.xy - at) / size; if (g == 0) d.y /= 0.86;
+                c = lerp(c, white, GlintA(Win8(d)) * ga);
             }
         }
 
@@ -1025,6 +1056,31 @@ float4 EyePixel(V2P i, float2 dl)
             {
                 float a = Band(p.y - (yl + 0.016), 0.016, 0.02 + 0.6 * soft) * 0.38 * huge * lm;
                 Over(acc, lerp(EyeLidFlesh, EyeHaze, 0.55 * haze), a * K);
+            }
+            if (big > 0.02)  // the upper lid's margin: a rounded, wet rim, then the lashes curling off it
+            {
+                float tm = 0.022 * open + 0.008, um = clamp((p.y - (yu - tm)) / tm, -1.0, 1.0);
+                float3 nr = float3(0.0, um, sqrt(max(0.0, 1.0 - um * um)));
+                float3 rc = lerp(EyeLidFlesh * 0.30, EyeCaruncle * 0.80, saturate(0.20 + 0.65 * dot(nr, L))) * (1.0 - 0.55 * smoothstep(0.3, 1.0, um));
+                rc += Ramp(0.95) * (0.40 * pow(saturate(dot(nr, normalize(L + float3(0, 0, 1)))), 30.0));
+                Over(acc, lerp(rc, EyeHaze, 0.55 * haze), Band(p.y - (yu - tm), tm, 0.5 * soft + 0.006) * 0.75 * big * lm * K);
+                const float span = 0.88; float fiU = (p.x + span) / (2.0 * span) * 18.0;
+                [unroll] for (int dk = -1; dk <= 1; dk++)
+                {
+                    int li = (int)floor(fiU) + dk;
+                    if (li < 0 || li >= 18) continue;
+                    uint h = seed * 53u + 211u + (uint)li * 17u;
+                    float lx = -span + 2.0 * span * ((float)li + 0.7 * Hash01(h + 1u)) / 18.0, ly0, ly1, lq;
+                    EyeLids(lx, open, ly0, lq); EyeLids(lx + 0.03, open, ly1, lq);
+                    float2 tn = normalize(float2(0.03, ly1 - ly0)), outw = float2(tn.y, -tn.x);
+                    float len = (0.11 + 0.10 * Hash01(h + 2u)) * (1.0 - 0.55 * lx * lx) * open;
+                    float2 dirv = normalize(outw + tn * (lx * 0.55 + (Hash01(h + 3u) - 0.5) * 0.35)), cur = float2(-dirv.y, dirv.x) * (lx < 0.0 ? 1.0 : -1.0);
+                    float2 ab = dirv * len, ap2 = p - float2(lx, ly0);
+                    float tt = saturate(dot(ap2, ab) / max(dot(ab, ab), 1e-6));
+                    float d = length(ap2 - ab * tt - cur * (0.35 * len * tt * tt));
+                    float hw = max(0.30 * pw, 0.011) * (1.0 - 0.80 * tt);
+                    Over(acc, lerp(EyeInk, EyeHaze, 0.55 * haze), saturate((hw - d) / aa + 0.5) * 0.85 * big * K);
+                }
             }
             if (huge > 0.02)  // sparse lower lashes
             {
@@ -1263,6 +1319,79 @@ float4 DropPixel(V2P i)
     return float4(rgb * a, a);
 }
 
+// ---- horn (Doom): keratin built from growth rings, fibres, fissures and pits; lit by the key, the fire beneath, a rim, and the light that passes through its thin tip ----
+// Row slots (see StrokeHorn): Psi ring phase, Wet emergence, Tone ring depth, WX length fraction; varyings: b = (f, theta, arc, psi), d.z = radius px, e.y = seed.
+
+static const float3 HornFire = float3(1.00, 0.30, 0.05), HornEmber = float3(1.00, 0.36, 0.06), HornAmber = float3(0.92, 0.34, 0.05);
+
+float HornFibre(float c, float s, float seed) { return 0.65 * VNoise(float2(c / 2.6 + seed, s / 90.0 + seed * 0.37)) + 0.35 * VNoise(float2(c / 1.1 + seed * 2.1, s / 34.0)); }
+
+float3 HornColor(V2P i, float dPsi, float ridgeDepth, uint ti)
+{
+    float f = saturate(i.b.x), theta = i.b.y, psi = i.b.w, s = i.d.w, rad = max(i.d.z, 3.0);
+    float seed = frac(i.e.y * 0.0137) * 40.0, c = theta * rad;                 // c: px round the horn from its crest, s: px along it
+    float fireLevel = 0.55 + 0.45 * Fetch(Tubes, ti * 8 + 3).x;
+    float3 N = normalize(i.n), A = normalize(i.ax), R = normalize(i.ar), V = float3(0, 0, 1);
+
+    // growth rings: a sawtooth relief with its own slope, a dark groove after each step, and a tone of its own
+    float grown = RingPhase(psi), u = frac(grown / TAU), hRing = RingProfile(u), ringId = floor(grown / TAU);
+    float ringTone = Hash01((uint)(ringId + 4096.0) * 2654435761u + (uint)seed * 97u);
+    float slopeA = rad * 0.11 * ridgeDepth * (0.35 + 1.1 * ringTone) * RingSlope(u) * dPsi * RingRate(psi) / TAU;   // some rings bold, some worn
+    float groove = (1.0 - hRing) * (1.0 - hRing);
+
+    // fibres run along the horn: fine streaks across it, fading to polish toward the tip
+    float fib = HornFibre(c, s, seed), e = 0.6;
+    float polish = Smooth((f - 0.30) / 0.55), tip = Smooth((f - 0.50) / 0.38);
+    float slopeR = rad * 0.008 * (1.0 - 0.7 * polish) * (HornFibre(c + e, s, seed) - HornFibre(c - e, s, seed)) / (2.0 * e);
+
+    // fissures: elongated cells, so the cracks run along the horn; the old keratin near the root splits, the tip is sound
+    float2 q = float2(c / 34.0 + 0.55 * (VNoise(float2(c / 11.0, s / 70.0) + seed) - 0.5), s / 260.0 + 0.10 * (VNoise(float2(c / 19.0, s / 40.0) + seed * 2.0) - 0.5)) + seed * 3.7;   // warped, so the splits wander
+    Cells ck = Worley(q);
+    float zone = Smooth((VNoise(float2(c / 40.0, s / 110.0) + seed) - 0.45) / 0.22), wear = Smooth((0.86 - f) / 0.5);
+    float cd = ck.f2 - ck.f1, crackOn = zone * wear;
+    float crack = (1.0 - smoothstep(0.0, 0.10, cd)) * crackOn, crackCore = (1.0 - smoothstep(0.0, 0.040, cd)) * crackOn;
+    float2 g = normalize(ck.d1 / max(ck.f1, 1e-3) - ck.d2 / max(ck.f2, 1e-3) + 1e-4);
+    float wall = crack * (1.0 - crack) * 4.0;
+
+    // pits, only where they are big enough not to sparkle
+    Cells pc = Worley(float2(c, s) / (rad * 0.18 + 2.0) + seed * 1.3);
+    float pit = (1.0 - smoothstep(0.0, 0.22, pc.f1)) * step(0.70, pc.id) * Smooth((rad - 9.0) / 16.0);
+
+    float3 n = N - slopeA * A - slopeR * R - 0.9 * wall * (g.x * R + 0.25 * g.y * A);
+    n.z = max(n.z, 0.0); n = normalize(n + float3(0, 0, 1e-4));
+    float ao = saturate(1.0 - 0.60 * ridgeDepth * groove - 0.55 * crack - 0.30 * pit);
+
+    // keratin: dark umber with a tone per ring, honey toward the polished tip, sooty in the grooves
+    float3 alb = lerp(float3(0.005, 0.0035, 0.003), float3(0.024, 0.012, 0.006), saturate(0.30 + 0.55 * ringTone + 0.35 * (fib - 0.5)));
+    alb = lerp(alb, float3(0.120, 0.048, 0.016), 0.55 * tip);
+    alb *= 1.0 - 0.55 * ridgeDepth * groove - 0.85 * crack - 0.55 * pit;
+
+    // light: key and fill wrapped, the fire beneath (strongest at the root), a faint ambient
+    float dK = saturate((dot(n, Key.xyz) + 0.30) / 1.30), dFill = saturate((dot(n, Fill.xyz) + 0.30) / 1.30);
+    float3 Lf = normalize(float3(0.0, 0.92, 0.38));
+    float fireAmt = fireLevel * (0.28 + 0.72 * exp(-f * 1.9)), dF = pow(saturate((dot(n, Lf) + 0.30) / 1.30), 1.8);
+    float3 col = alb * (KeyCol.rgb * float3(0.62, 0.55, 0.47) * dK + FillCol.rgb * (0.20 * dFill) + HornFire * (1.20 * dF * fireAmt) + 0.008) * ao;
+    float rimT = pow(1.0 - n.z, 1.6);
+    col += HornAmber * (fireAmt * (0.06 + 0.32 * tip) * (0.25 + 0.75 * saturate(dot(n, Lf) * 0.5 + 0.5)) * (0.4 + 0.6 * rimT)) * ao;   // light through the thin horn
+
+    // sheen: a polished lobe from the key and from the fire, the studio's softboxes mirrored in it, grooves and cracks dull
+    float rough = saturate(lerp(0.46, 0.18, polish) + 0.25 * ridgeDepth * groove + 0.30 * crack), gl = (1.0 - rough) * (1.0 - rough);
+    float pT = 14.0 + 700.0 * gl;
+    float3 hK = normalize(Key.xyz + V), hF = normalize(Lf + V);
+    float Fk = 0.14 + 0.86 * pow(1.0 - saturate(hK.z), 5.0);
+    float lobe = pow(saturate(dot(n, hK)), pT) * 1.7 + pow(saturate(dot(n, hK)), max(3.0, pT * 0.11)) * 0.16;
+    col += KeyCol.rgb * float3(1.0, 0.90, 0.78) * (Fk * lobe * 1.5 * saturate(dot(n, Key.xyz) * 3.0)) * ao;
+    col += HornFire * (pow(saturate(dot(n, hF)), pT * 0.5) * 0.85 * fireAmt * (0.10 + 0.90 * (1.0 - rough))) * ao;
+    float3 r = 2.0 * n.z * n - V;
+    col += (Environment(r) * 0.7 + SoftBoxes(r)) * ((0.045 + 0.40 * pow(1.0 - n.z, 4.0)) * gl * 0.38 * ao);
+    col += RimCol.rgb * (0.20 * pow(1.0 - n.z, 3.0) * (0.25 + 0.75 * max(0.0, dot(n, Rim.xyz)))) + HornFire * (0.55 * pow(1.0 - n.z, 2.5) * fireAmt * saturate(n.y * 1.5 + 0.4));
+
+    // the fire seen through the splits near the root
+    float flick = 0.80 + 0.20 * sin(Env.x * 6.1 + seed + s * 0.05) * sin(Env.x * 2.3 + c * 0.1);
+    col += HornEmber * (crackCore * 0.55 * Smooth((0.48 - f) / 0.36) * Smooth((VNoise(float2(c / 13.0, s / 46.0) + seed * 5.0) - 0.45) / 0.30) * fireLevel * flick);
+    return ToDisplay(col);
+}
+
 float4 PSMain(V2P i) : SV_Target
 {
     float alpha = i.c.z;
@@ -1271,6 +1400,7 @@ float4 PSMain(V2P i) : SV_Target
 
     float2 dsp = fwidth(float2(i.d.w, i.b.w * max(i.d.z, 1.0)));  // skin footprint, taken outside the branches below (gradients need uniform flow)
     float2 dloc = fwidth(i.d.xy);                                 // an eye's footprint, in w
+    float dPsi = length(float2(ddx(i.b.w), ddy(i.b.w)));           // a horn's ring phase per px (the rings' own slope)
     if (i.a.x > 6.5) return DropPixel(i);
     if (i.a.x > 5.5) return EyePixel(i, dloc);
     float3 n = normalize(i.n), smoothN = n;
@@ -1284,6 +1414,7 @@ float4 PSMain(V2P i) : SV_Target
     bool candle = false;
     bool paint = false;                                   // a horn's fire-lit underside and rim, added after its keratin is darkened
     bool horn = false;
+    float ironSheen = 0.0;   // chain links: how much of the open sky and ground the rubbed metal mirrors
     float rustMask = 0.0, shadeMul = 1.0, shadeAgit = 0.0;  // chain links, rope, fist: rust patches, a brightness factor, the swing's glow
     bool grouped = kind < 1.5 || i.e.w >= 0.0;           // carries a recolour and may carry a film
 
@@ -1384,6 +1515,12 @@ float4 PSMain(V2P i) : SV_Target
             float rm = lerp(VNoise(float2(nx - 0.9, ny)), VNoise(float2(nx + 0.9, ny)), u * 0.5 + 0.5) + (rust - 0.5) * 0.95;
             rustMask = Smooth((rm - 0.56) / 0.24) * (1.0 - 0.85 * cap) * 0.85;
         }
+        // forged and weathered iron: hammer marks and pits break up every highlight, and nothing is one even grey
+        float2 pit = float2(i.b.x * 5.3 + i.e.y * 0.0131, i.b.y * 3.1 + i.d.y * 2.7);
+        float dent = VNoise(pit), grit = VNoise(pit * 3.7 + 11.3), patch_ = VNoise(pit * 0.41 + 5.1);
+        n = normalize(n + (ou * (dent - 0.5) + pn * (grit - 0.5)) * 0.34);
+        ironSheen = (0.35 + 1.30 * patch_) * (1.0 - rustMask) * (0.55 + 0.9 * cap * max(0.0, outer));
+        tone *= 0.82 + 0.26 * patch_ + 0.14 * grit;
         float far = saturate(-i.b.z * 1.6);
         shadeMul = tone * (1.0 - 0.50 * cap * max(0.0, -outer)) * (1.0 - 0.20 * far) * (1.0 + 0.10 * cap * max(0.0, outer) * (1.0 - rustMask));
         shadeAgit = 0.55 * i.c.x; studio = 0.35;
@@ -1428,20 +1565,18 @@ float4 PSMain(V2P i) : SV_Target
         int strand = ((int)floor(x) % 3 + 3) % 3;
         float vg = 1.0 - g;
         shadeMul = (1.0 - rp.w * vg * vg) * (strand == 0 ? i.b.x : (strand == 1 ? i.b.y : i.b.z));
+        // hemp: each strand is itself twisted from yarns, and each yarn from hairs that catch the light one by one
+        float run = i.d.w / max(i.d.z, 1.0);
+        float yarn = VNoise(float2(x * 8.0 + run * 2.1, run * 0.30 + float(strand) * 7.3));
+        float hair = VNoise(float2(x * 27.0 + run * 9.0, run * 1.7 - x * 3.0));
+        n = normalize(n + i.ar * ((yarn - 0.5) * 0.55) + i.ax * ((hair - 0.5) * 0.30));
+        shadeMul *= 0.62 + 0.52 * yarn + 0.30 * hair;
         shadeAgit = 0.50 * Fetch(Tubes, ti * 8 + 3).x;
     }
-    else if (kind > 3.5 && kind < 4.5)  // ---- horn: near-black keratin, growth ridges crowding toward the tip, lit from the fire beneath ----
+    else if (kind > 3.5 && kind < 4.5)  // ---- horn: keratin of rings, fibres and fissures (HornColor); the row's wet slot is how far it has risen out of the dark ----
     {
-        float f = i.b.x, ridge = 0.5 + 0.5 * sin(i.b.w), fire = 0.55 + 0.45 * Fetch(Tubes, ti * 8 + 3).x;
-        float2 t2 = normalize(i.ax.xy), p2 = float2(-t2.y, t2.x);
-        float w = -0.95 * i.ar.z, nz = sqrt(max(0.0, 1.0 - w * w));
-        n = normalize(float3(p2 * w + t2 * (cos(i.b.w) * 0.46 * tone * nz), nz));  // across the horn, tilted along it by the ridge
-        float below = max(0.0, n.y), rim = pow(1.0 - nz, 3.0);
-        hornAdd = float3(1.00, 0.30, 0.05) * (pow(below, 1.4) * 0.75 * fire + 0.20 * fire * exp(-f * 3.2))
-                + float3(1.00, 0.22, 0.04) * (rim * (0.42 + 0.70 * fire) * (0.50 + 0.50 * (1.0 - f)));
-        shadeMul = 0.55 + 0.65 * ridge;
-        alpha *= wet; wet = 0.0;  // the row's wet slot is how far the horn has risen out of the dark
-        horn = true;
+        paintCol = HornColor(i, dPsi, tone, ti); paint = true;
+        alpha *= wet; wet = 0.0;
     }
     else if (kind > 4.5)  // ---- paint: wet blood, a flattened tube leaning with the paint's unevenness, lit by the key and by the fire below ----
     {
@@ -1487,6 +1622,15 @@ float4 PSMain(V2P i) : SV_Target
     if (horn) base = base * base * 1.35;  // the bake is display-space and lifted; a horn is nearly black
     if (shadeMul != 1.0) { base *= shadeMul; base += base * (base * shadeAgit); }
     base += hornAdd;
+    if (ironSheen > 0.0)   // metal is what it reflects: a horizon, a sky above it and dim ground below, stronger at grazing angles
+    {
+        float3 r = 2.0 * n.z * n - float3(0, 0, 1);
+        float up = -r.y;
+        float3 world = lerp(float3(0.055, 0.042, 0.030), float3(0.16, 0.22, 0.32), smoothstep(-0.25, 0.35, up));
+        world += float3(0.55, 0.52, 0.46) * exp(-sq((up - 0.05) / 0.10)) * 0.55 + float3(0.9, 0.92, 0.95) * pow(saturate(dot(r, Key.xyz)), 24.0);
+        float f = 0.30 + 0.70 * pow(1.0 - saturate(n.z), 3.0);
+        base = ToDisplay(ToLinear(base) + world * f * ironSheen * ao * 0.42);
+    }
     float3 col = Recolour(base, ov, true);
     if (cover > 0.0)  // thin slime glazes the skin (it shows through, tinted); thick slime stands on it, nearly opaque
     {
@@ -2166,4 +2310,384 @@ float4 PSFog(FogV2P i) : SV_Target
     }
 
     return float4(col, saturate(alphaScale * thick));
+}
+
+// ---- volumetric fog (Amnesia, Charm): one slab marched through world-space noise, clipped by the game's depth. Entry point PSFogVol (with VSFull) into its own target; straight alpha for ImGui. ----
+// World space, yalms, y up. Depth is reversed-Z (larger = nearer) as the game's is; the camera comes from the inverse view-projection (clip = p * VP, so p = clip * inverse).
+
+cbuffer FogVol : register(b3)
+{
+    float4 FvTarget;                          // w, h, 1/w, 1/h of the fog target
+    float4 FvEye;                             // eye xyz, time
+    float4 FvRight, FvUp, FvFwd;              // view axes xyz; w of each: depth on (1), depth width, depth height
+    float4 FvInv0, FvInv1, FvInv2, FvInv3;    // rows of the inverse view-projection
+    float4 FvSlab0;                           // near, far (yalms of view depth), steps, style
+    float4 FvSlab1;                           // intensity, sigma per yalm, cover, travel
+    float4 FvSlab2;                           // wind xyz (yalms/s), seed
+    float4 FvSlab3;                           // envelope in, out, beat, rise (yalms/s)
+    float4 FvShadow, FvMid, FvLit, FvPeak;    // palette rgb
+    float4 FvRecolour;                        // hue, saturation, valuePower, valueScale (0 = none)
+    float4 FvKey;                             // key light, world, toward the light: xyz
+    float4 FvScreen;                          // w, h, 1/w, 1/h of the screen
+};
+Texture3D<float4> FogNoise : register(t8);
+Texture2D<float>  FogDepth : register(t9);
+SamplerState      FogSamp  : register(s0);
+
+float3 FvUnproject(float2 ndc, float z)
+{
+    float4 h = ndc.x * FvInv0 + ndc.y * FvInv1 + z * FvInv2 + FvInv3;
+    return h.xyz / h.w;
+}
+
+// density 0..1 at a world point; `low` skips the fine erosion (the light's probe only needs the body)
+float FvDensity(float3 p, float3 adv, float cover, float seed, float style, float low)
+{
+    float3 q = (p + adv) * float3(0.105, lerp(0.24, 0.075, style), 0.105) + seed;   // style 0 strata (squashed in y), style 1 tall curls
+    float4 w = FogNoise.SampleLevel(FogSamp, q * 0.43 + 0.31, 0.0);                  // the warp
+    q += (w.rgb - 0.5) * float3(0.55, 0.28 + 0.30 * style, 0.55);
+    float4 n = FogNoise.SampleLevel(FogSamp, q, 0.0);
+    float body = 0.62 * n.r + 0.38 * n.g;
+    float d = saturate((body - (1.0 - cover)) * 1.7);
+    if (low < 0.5 && d > 0.002)
+    {
+        float4 m = FogNoise.SampleLevel(FogSamp, q * 2.3 + w.a, 0.0);
+        d = saturate(d - (1.0 - (0.55 * m.g + 0.45 * m.b)) * (0.20 + 0.12 * style) * (1.0 - 0.5 * d));
+    }
+    return d;
+}
+
+float FvHG(float c, float g) { float g2 = g * g; return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-3), 1.5)); }
+
+float3 FvRamp(float t)
+{
+    t = saturate(t);
+    if (t < 0.40) return lerp(FvShadow.rgb, FvMid.rgb, t / 0.40);
+    if (t < 0.75) return lerp(FvMid.rgb, FvLit.rgb, (t - 0.40) / 0.35);
+    return lerp(FvLit.rgb, FvPeak.rgb, (t - 0.75) / 0.25);
+}
+
+float4 PSFogVol(float4 sp : SV_Position) : SV_Target
+{
+    float2 uv = sp.xy * FvTarget.zw;
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float3 eye = FvEye.xyz, fwd = FvFwd.xyz;
+    float3 dir = normalize(FvUnproject(ndc, 0.5) - eye);
+    float cz = max(dot(dir, fwd), 0.2);
+    float time = FvEye.w, style = FvSlab0.w, intensity = FvSlab1.x, sigma = FvSlab1.y, cover = FvSlab1.z, travel = FvSlab1.w;
+    float near = FvSlab0.x, far = FvSlab0.y;
+
+    float t0 = near / cz, t1 = far / cz, tEnd = t1;
+    if (FvRight.w > 0.5)   // the nearest of 2x2 depth texels: fog never spills over what stands in front of it
+    {
+        int2 dsz = int2(FvUp.w, FvFwd.w), dp = clamp(int2(uv * float2(dsz)), int2(0, 0), dsz - 1);
+        float zd = max(max(FogDepth.Load(int3(dp, 0)), FogDepth.Load(int3(min(dp + int2(1, 0), dsz - 1), 0))),
+                       max(FogDepth.Load(int3(min(dp + int2(0, 1), dsz - 1), 0)), FogDepth.Load(int3(min(dp + int2(1, 1), dsz - 1), 0))));
+        if (zd > 1e-6) tEnd = min(tEnd, dot(FvUnproject(ndc, zd) - eye, dir));
+    }
+    if (tEnd <= t0) return float4(0, 0, 0, 0);
+
+    float aspect = FvScreen.x * FvScreen.w;
+    float rs = length(float2(ndc.x * aspect, ndc.y));
+    float time0 = FvEye.w * 0.018 + FvSlab2.w;                     // the clearing's edge is ragged and slowly changes: tongues of fog reach into it, never a round hole
+    float rag = FogNoise.SampleLevel(FogSamp, float3(ndc.x * aspect * 0.34, ndc.y * 0.34, time0), 0.0).r - 0.5;
+    float fine = FogNoise.SampleLevel(FogSamp, float3(ndc.x * aspect * 0.95 + 0.37, ndc.y * 0.95, time0 * 1.7), 0.0).a - 0.5;
+    float env = smoothstep(FvSlab3.x, FvSlab3.y, rs + rag * 1.5 + fine * 0.55);   // thin in the middle so you can still see, banked toward the edges
+    if (env < 0.003) return float4(0, 0, 0, 0);
+
+    float3 adv = -(FvSlab2.xyz * time + fwd * travel) - float3(0, FvSlab3.w * time, 0);
+    float seed = FvSlab2.w, steps = clamp(FvSlab0.z, 4.0, 28.0);
+    float3 Lw = normalize(FvKey.xyz);
+    float cosT = dot(dir, Lw);
+    float phase = 0.35 + 1.9 * FvHG(cosT, 0.55) + 0.9 * FvHG(cosT, -0.25);   // forward scatter toward the light, a little back
+    float dt = (tEnd - t0) / steps;
+    float t = t0 + dt * (0.5 + 0.5 * (frac(52.9829189 * frac(dot(sp.xy, float2(0.06711056, 0.00583715)))) - 0.5));   // half a step of dither: enough against banding, little grain
+    float sig = sigma * (1.0 + 0.20 * FvSlab3.z);
+    float T = 1.0; float3 C = 0;
+    [loop] for (int i = 0; i < 28; i++)
+    {
+        if ((float)i >= steps || T < 0.03) break;
+        float3 p = eye + dir * t;
+        float vz = t * cz, slabW = smoothstep(near, near + 0.18 * (far - near), vz) * (1.0 - smoothstep(far - 0.25 * (far - near), far, vz));
+        float dens = FvDensity(p, adv, cover, seed, style, 0.0) * slabW * env;
+        if (dens > 0.004)
+        {
+            float a = 1.0 - exp(-dens * sig * dt);
+            float dl = FvDensity(p + Lw * 1.6, adv, cover, seed, style, 1.0);      // the body of the fog between here and the light
+            float lightT = exp(-dl * sig * 3.2);
+            float powder = 1.0 - exp(-dens * 5.0);
+            float strat = style < 0.5 ? 0.5 + 0.5 * sin(p.y * 1.7 + dens * 2.5 + seed * 6.0) : saturate(0.5 + 0.20 * (dens - dl) * 3.0);  // pearl and slate layers; rose lit on the side the light reaches
+            float L = 0.20 + 0.27 * style + 0.10 * strat + 0.72 * lightT * saturate(phase * 0.90) * (0.40 + 0.60 * powder);
+            C += T * a * FvRamp(L);
+            T *= 1.0 - a;
+        }
+        t += dt;
+    }
+    float alpha = (1.0 - T) * intensity;
+    float3 rgb = alpha > 1e-4 ? C / max(1.0 - T, 1e-4) : float3(0, 0, 0);
+    rgb = Recolour(rgb, FvRecolour, true);
+    return float4(rgb, alpha);
+}
+
+// ---- eye mesh (Hysteria): a real 3D eye, drawn as triangles and shaded in its own object space, so it can be turned to any angle and set in the world ----
+// Object space: x right, y up, +z the way the head faces; the globe has radius 1 and its own gaze rotation. Parts, all generated from SV_VertexID: the globe (its radius follows the cornea's dome),
+// the lids and the skin round them (one patch round the opening: a rounded, wet margin, then the lid, then the flare into the face), and the lashes (camera-facing ribbons).
+// Instance, 8 float4 at EyeInst[inst * 8 ..]: 0-2 rows of the object-to-pixel affine, 3 (style, open, haze, seed), 4 (gaze yaw, gaze pitch, orb, inner side +-1), 5 (tunnel light in object space, alpha),
+// 6 (key light, object space, size px), 7 (view direction toward the viewer in object space, 0).
+
+Texture2D<float4> EyeInst : register(t10);
+
+static const uint EmA = 64, EmB = 48, EsA = 96, EsKRim = 6, EsKT = 30, EmLashN = 52, EmLashSeg = 5;
+static const uint EmGlobeVerts = EmA * EmB * 6, EmSkinVerts = EsA * EsKT * 6, EmLashVerts = EmLashN * EmLashSeg * 6, EyeMeshVerts = EmGlobeVerts + EmSkinVerts + EmLashVerts;
+static const float EmCorR = 0.72, EmCorApex = 1.07, EmIrisDepth = 0.84, EmRl = 1.056, EmH = 0.026, EmMuC = 1.30;
+
+struct EmOut { float4 pos : SV_Position; float3 po : TEXCOORD0; float3 nm : TEXCOORD1; float4 a : TEXCOORD2; float4 b : TEXCOORD3; nointerpolation float inst : TEXCOORD4; };
+
+float3 EmDir(float mu, float nu) { float cn = cos(nu); return float3(cn * sin(mu), sin(nu), cn * cos(mu)); }
+
+float EmNuUp(float x, float open) { float s = max(0.0, 1.0 - x * x); return lerp(-0.07 * s, 0.62 * pow(s, 0.85) * (1.0 + 0.10 * x), open); }   // the opening's edges as angles, as the impostor's lids
+float EmNuLo(float x, float open) { float s = max(0.0, 1.0 - x * x); return -lerp(0.07 * s, 0.36 * s, open); }
+
+float3 EmRot(float3 v, float yaw, float pitch)    // globe frame -> head frame: Ry(yaw) Rx(-pitch)
+{
+    float cp = cos(pitch), sp = sin(pitch), cy = cos(yaw), sy = sin(yaw);
+    v = float3(v.x, v.y * cp + v.z * sp, -v.y * sp + v.z * cp);
+    return float3(v.x * cy + v.z * sy, v.y, -v.x * sy + v.z * cy);
+}
+
+float3 EmUnrot(float3 v, float yaw, float pitch)  // head frame -> globe frame
+{
+    float cp = cos(pitch), sp = sin(pitch), cy = cos(yaw), sy = sin(yaw);
+    v = float3(v.x * cy - v.z * sy, v.y, v.x * sy + v.z * cy);
+    return float3(v.x, v.y * cp - v.z * sp, v.y * sp + v.z * cp);
+}
+
+float EmGlobeRadius(float dz)   // along a direction from the centre: the ball, or the cornea's dome where it stands out of it
+{
+    float c = EmCorApex - EmCorR, cd = c * dz;
+    return max(1.0, cd + sqrt(max(cd * cd - c * c + EmCorR * EmCorR, 0.0)));
+}
+
+// the opening's edge at an angle round it (0 the right corner, over the top, pi the left, back underneath): the direction there, the way into the opening, its angles
+void EmEdge(float ang, float open, out float3 dE, out float3 eIn, out float3 dmu, out float2 mn)
+{
+    float x = cos(ang);
+    bool up = ang < PI;
+    float nuE = up ? EmNuUp(x, open) : EmNuLo(x, open), muE = EmMuC * x, cn = cos(nuE);
+    dE = EmDir(muE, nuE);
+    dmu = float3(cn * cos(muE), 0.0, -cn * sin(muE));
+    float3 dnu = float3(-sin(nuE) * sin(muE), cos(nuE), -sin(nuE) * cos(muE)), eV = up ? -dnu : dnu, eH = -(x >= 0.0 ? 1.0 : -1.0) * dmu;
+    eIn = normalize(lerp(eV, eH, smoothstep(0.82, 1.0, abs(x))));   // at the corners the lids meet side on
+    mn = float2(muE, nuE);
+}
+
+float EmBump(float t, float at, float w) { float d = (t - at) / w; return exp(-d * d); }
+
+// the skin patch: a = 0..EsA round the opening, k = 0..EsKT out from it (the rim first, half a torus round the margin, then the lid, then the flare)
+float3 EmSkin(float a, float k, float open, out float2 mn)
+{
+    float ang = TAU * a / (float)EsA, x = cos(ang);
+    float3 dE, eIn, dmu; float2 mE;
+    EmEdge(ang, open, dE, eIn, dmu, mE);
+    float kr = (float)EsKRim, kt = (float)EsKT;
+    mn = mE;
+    if (k <= kr)
+    {
+        float rho = PI * (1.0 - k / kr);   // pi against the ball inside, pi/2 the margin, 0 the outer lid
+        float h = EmH * lerp(0.15, 1.0, saturate(open * 8.0));   // shut lids press flat
+        return dE * (EmRl - h) + h * (cos(rho) * dE + sin(rho) * eIn);
+    }
+    float t = (k - kr) / (kt - kr), tt = pow(t, 1.35);
+    mn = lerp(mE, float2(1.52 * x, 1.05 * sin(ang)), tt);   // the outer edge lies beyond the corners (EmMuC), else the patch folds back on itself there
+    float3 pS = EmDir(mn.x, mn.y) * (EmRl * (1.0 - 0.06 * smoothstep(0.25, 1.0, t)));
+    float fl = smoothstep(0.15, 1.0, t);   // the lid flares out and falls back into the plane of the face
+    float3 q = float3(pS.x * (1.0 + 0.45 * fl * fl), pS.y * (1.0 + 0.45 * fl * fl), lerp(pS.z, 0.26, fl));
+    float sa = sin(ang), side = sa * sa * (3.0 - 2.0 * abs(sa));   // fades all the way round to the corners, no notch there
+    q.z += side * (sa > 0.0 ? -0.10 * EmBump(t, 0.27, 0.085) + 0.22 * EmBump(t, 0.60, 0.19)                                   // the fold, then the brow
+                            : 0.055 * EmBump(t, 0.22, 0.10) - 0.065 * EmBump(t, 0.47, 0.085) + 0.06 * EmBump(t, 0.72, 0.16));   // the bag, its groove, the cheek
+    return q;
+}
+
+float3 EmSkinNormal(float a, float k, float open)
+{
+    float2 m; float kt = (float)EsKT;
+    float3 pa = EmSkin(a + 0.5, k, open, m) - EmSkin(a - 0.5, k, open, m), pk = EmSkin(a, min(k + 0.5, kt), open, m) - EmSkin(a, max(k - 0.5, 0.0), open, m);
+    float3 ra = EmSkin(a + 0.5, 12.0, open, m) - EmSkin(a - 0.5, 12.0, open, m), rk = EmSkin(a, 12.5, open, m) - EmSkin(a, 11.5, open, m), rp = EmSkin(a, 12.0, open, m);
+    float sgn = dot(cross(ra, rk), rp) >= 0.0 ? 1.0 : -1.0;          // outward, judged where the skin is plainly a shell
+    return normalize(cross(pa, pk) * sgn + 1e-7);
+}
+
+EmOut VSEyeMesh(uint vid : SV_VertexID, uint inst : SV_InstanceID)
+{
+    EmOut o = (EmOut)0; o.inst = (float)inst;
+    float4 A0 = Fetch(EyeInst, inst * 8), A1 = Fetch(EyeInst, inst * 8 + 1), A2 = Fetch(EyeInst, inst * 8 + 2), I3 = Fetch(EyeInst, inst * 8 + 3), I4 = Fetch(EyeInst, inst * 8 + 4), I7 = Fetch(EyeInst, inst * 8 + 7);
+    float open = I3.y, yaw = I4.x, pitch = I4.y; bool orb = I4.z > 0.5;
+    float3 po, nm; float4 a = 0, b = 0;
+    if (vid < EmGlobeVerts)
+    {
+        uint cell = vid / 6, lv = vid % 6, ci = cell % EmA, cj = cell / EmA; uint2 g = Corner(lv, ci, cj);
+        float3 dg = float3(0, 0, 1);
+        float th = PI * pow((float)g.y / (float)EmB, 1.4), ph = TAU * (float)g.x / (float)EmA;
+        dg = float3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th));
+        float3 pg = dg * EmGlobeRadius(dg.z);
+        po = EmRot(pg, yaw, pitch); nm = normalize(EmRot(length(pg) > 1.0015 ? (pg - float3(0, 0, EmCorApex - EmCorR)) / EmCorR : dg, yaw, pitch));
+        a = float4(0, 0, 0, 0); b = float4(0, 0, 0, 0);
+    }
+    else if (vid < EmGlobeVerts + EmSkinVerts)
+    {
+        if (orb) { o.pos = Cull(); return o; }
+        uint u = vid - EmGlobeVerts, cell = u / 6, lv = u % 6, ci = cell % EsA, cj = cell / EsA; uint2 g = Corner(lv, ci, cj);
+        float2 mn; po = EmSkin((float)g.x, (float)g.y, open, mn); nm = EmSkinNormal((float)g.x, (float)g.y, open);
+        float kr = (float)EsKRim;
+        a = float4(1, (float)g.x / (float)EsA, (float)g.y, saturate(((float)g.y - kr) / ((float)EsKT - kr))); b = float4(mn, 0, 0);
+    }
+    else
+    {
+        if (orb) { o.pos = Cull(); return o; }
+        uint u = vid - EmGlobeVerts - EmSkinVerts, cell = u / 6, lv = u % 6, li = cell / EmLashSeg, sg = cell % EmLashSeg; uint2 g = Corner(lv, sg, 0);
+        bool upper = li < 36u; uint seed = (uint)Fetch(EyeInst, inst * 8 + 3).w;
+        uint hh = seed * 977u + li * 31u + 5u;
+        float jit = Hash01(hh + 1u);
+        float ang = upper ? PI * (0.07 + 0.86 * ((float)li + jit * 1.3) / 36.0) : PI + PI * (0.14 + 0.72 * ((float)(li - 36u) + jit * 1.2) / 16.0), x = cos(ang);
+        float3 dE, eIn, dmu; float2 mn; EmEdge(ang, open, dE, eIn, dmu, mn);
+        float3 root = dE * EmRl + eIn * (EmH * 0.9) - dE * EmH;                       // on the margin, at its tip
+        float3 eOut = -eIn, dir0 = normalize(eOut * (upper ? 0.55 : 0.75) + dE * (upper ? 0.85 : 0.55) + dmu * x * 0.30);
+        float len = (0.12 + 0.14 * Hash01(hh + 2u)) * (1.0 - 0.5 * x * x) * lerp(0.15, 1.0, saturate(open * 3.0)) * (upper ? 1.0 : 0.55);
+        float s = (float)g.x / (float)EmLashSeg, s2 = (float)(g.x + 1u) / (float)EmLashSeg;
+        float3 curl = dE * 0.62 + dmu * (Hash01(hh + 3u) - 0.5) * 0.55 + float3(0.0, upper ? 0.30 : -0.20, 0.0);
+        float3 p0 = root + len * (dir0 * s + curl * s * s), tg = normalize(dir0 + curl * 2.0 * s + 1e-6);
+        float3 Vo = normalize(I7.xyz), side = normalize(cross(tg, Vo) + 1e-6);
+        float w = 0.012 * (1.0 - 0.85 * s) * (upper ? 1.0 : 0.7), sd = g.y == 0u ? -1.0 : 1.0;
+        po = p0 + side * w * sd; nm = Vo;
+        a = float4(2, 0, 0, s); b = float4(0, 0, sd, 0);
+    }
+    float3 w3 = float3(dot(A0.xyz, po) + A0.w, dot(A1.xyz, po) + A1.w, dot(A2.xyz, po) + A2.w);
+    o.pos = ToClip(w3); o.po = po; o.nm = nm; o.a = a; o.b = b;
+    return o;
+}
+
+float EmWin(float3 rf, float3 W, float3 up, float size, float squash)   // a window of light in direction W: 1 inside, soft at the edge
+{
+    float3 t1 = normalize(cross(up, W)), t2 = cross(W, t1);
+    float2 d = float2(dot(rf, t1), dot(rf, t2) / squash) / size;
+    return dot(rf, W) > 0.0 ? GlintA(Win8(d)) : 0.0;
+}
+
+float4 PSEyeMesh(EmOut i) : SV_Target
+{
+    uint inst = (uint)(i.inst + 0.5);
+    float4 I3 = Fetch(EyeInst, inst * 8 + 3), I4 = Fetch(EyeInst, inst * 8 + 4), I5 = Fetch(EyeInst, inst * 8 + 5), I6 = Fetch(EyeInst, inst * 8 + 6), I7 = Fetch(EyeInst, inst * 8 + 7);
+    uint style = (uint)(I3.x + 0.5), seed = (uint)(I3.w + 0.5);
+    float open = I3.y, haze = I3.z, yaw = I4.x, pitch = I4.y, inner = I4.w, K = I5.w, scale = I6.w, time = Env.x;
+    float3 Lt = normalize(I5.xyz), Lk = normalize(I6.xyz), V = normalize(I7.xyz), up = float3(0, 1, 0);
+    EyeLook lk = LookOf(style);
+    float3 col = 0; float alpha = 1.0;
+    float3 po = i.po, dh = normalize(po);
+    float mu = atan2(dh.x, dh.z), nu = asin(clamp(dh.y, -1.0, 1.0)), x = clamp(mu / EmMuC, -1.0, 1.0);
+    float nuU = EmNuUp(x, open), nuL = EmNuLo(x, open);
+
+    if (i.a.x < 0.5)  // ---- the globe ----
+    {
+        float3 pg = EmUnrot(po, yaw, pitch), Lg = EmUnrot(Lt, yaw, pitch), Kg = EmUnrot(Lk, yaw, pitch), Vg = EmUnrot(V, yaw, pitch);
+        bool orbG = I4.z > 0.5;
+        float mAp = min(min(nuU - nu, nu - nuL), (1.0 - abs(mu / EmMuC)) * 0.6);   // inside the opening: the rest of the globe is behind the lids and the skin
+        if (!orbG && (mAp < -0.03 || dh.z < 0.0 || open < 0.04)) discard;   // shut lids hide the globe
+        float rp = length(pg);
+        bool dome = rp > 1.0015;
+        float3 Cc = float3(0, 0, EmCorApex - EmCorR), d = pg / rp, nG = dome ? (pg - Cc) / EmCorR : d;
+        float nz = saturate(dot(d, Vg));
+        // the lids' shade on the globe: how close it is to the edges, and the shadow the upper lid throws along the light
+        float occl = orbG ? 0.0 : saturate(0.82 * exp(-(nuU - nu) / 0.24) + 0.35 * exp(-(nu - nuL) / 0.14) + 0.5 * smoothstep(0.80, 1.0, abs(x)));
+        float bq = dot(dh, Lt), cq = 1.0 - EmRl * EmRl, sq = -bq + sqrt(max(bq * bq - cq, 0.0));
+        float3 Q = normalize(dh + sq * Lt); float xq = clamp(atan2(Q.x, Q.z) / EmMuC, -1.0, 1.0), nq = asin(clamp(Q.y, -1.0, 1.0));
+        float marg = min(min(EmNuUp(xq, open) - nq, nq - EmNuLo(xq, open)), (1.0 - abs(xq)) * 0.5);
+        float castSh = orbG ? 0.0 : (1.0 - smoothstep(-0.03, 0.10, marg)) * saturate(dot(dh, Lt) * 4.0 + 1.0);
+        float wrapL = saturate((dot(d, Lg) + 0.30) / 1.30);
+        float lit = 0.16 + 0.60 * pow(wrapL, 0.85) + 0.26 * pow(nz, 1.4);
+        float tone = (lit - 0.60 * occl - 0.30 * castSh + lk.sclTone) * lk.sclScale;
+        float warm = min(lk.flesh + lk.corner * (x * inner > 0.0 ? 1.25 : 0.85) * pow(abs(x), 2.6) + 0.30 * pow(1.0 - nz, 3.0), 0.95);
+        col = lerp(Ramp(saturate(tone)), EyeFlesh, warm);
+        // veins: the edges between cells of a network, drawn near the lids and thinning toward the iris
+        float2 vs = d.xy / (1.25 + d.z);
+        float2 vw = vs * (1.0 + 0.30 * lk.veins) + (VNoise(vs * 3.1 + (float)seed) - 0.5) * 0.55 + (float)seed * 0.37;   // warped, so the veins wander
+        Cells vc = Worley(vw);
+        float patch = smoothstep(0.30, 0.70, VNoise(vs * 2.2 + (float)seed * 1.7));   // veins come in patches, thickest near the corners and the rim
+        float vein = (1.0 - smoothstep(0.0, 0.045, vc.f2 - vc.f1)) * saturate(lk.vein * patch * (0.35 + 1.1 * length(vs))) + 0.20 * (1.0 - smoothstep(0.0, 0.14, vc.f2 - vc.f1)) * lk.vein * patch;
+        col = lerp(col, EyeVein, saturate(vein) * 0.85 * (1.0 - 0.6 * castSh));
+        // a wet sheen on the white
+        float3 hS = normalize(Lg + Vg);
+        col += Ramp(0.95) * (0.16 * pow(saturate(dot(d, hS)), 70.0) + 0.05 * pow(saturate(dot(d, hS)), 12.0)) * lk.sclScale * (1.0 - 0.7 * castSh);
+        // the iris, seen through the cornea: the view ray refracts at the dome (n 1.376) and meets the iris plane inside
+        float3 Tr = refract(-Vg, nG, 1.0 / 1.376);
+        float3 X = pg + Tr * ((EmIrisDepth - pg.z) / min(Tr.z, -0.2));
+        float2 ixy = X.xy; float sr3 = length(ixy);
+        float2 fw = fwidth(ixy); float pw = max(max(fw.x, fw.y), 1e-4);
+        float r = sr3 / (lk.irisR * 1.07); float2 cv = sr3 > 1e-5 ? ixy / sr3 : float2(1, 0);
+        float under = saturate(exp(-(nuU - nu) / 0.30)), caustic = saturate(-dot(cv, normalize(Lg.xy + 1e-5)));
+        float4 ip = IrisPaint(lk, style, r, cv, time, pw, pw, scale * 2.0, seed, under, caustic, 0.78 + 0.22 * saturate(dot(nG, Lg) + 0.3));
+        col = lerp(col, ip.rgb, dome && Vg.z > 0.0 ? ip.a : 0.0);
+        // glints: windows of light mirrored in the surface the view ray meets (the dome over the iris, the ball elsewhere), anywhere on it as the eye or the camera turns
+        float3 rf = reflect(-Vg, nG), upg = EmUnrot(up, yaw, pitch), perp = normalize(Lg - Vg * dot(Lg, Vg) + 1e-5);
+        float flick = 0.94 + 0.06 * sin(time * 2.3), fres = dome ? 1.0 : 0.55 + 0.45 * pow(1.0 - nz, 2.0), gain = (1.0 - 0.5 * haze) * flick * fres * (1.0 - 0.8 * castSh);
+        float3 W0 = normalize(Vg + 0.36 * perp + 0.12 * upg), W1 = normalize(Vg - 0.30 * perp - 0.10 * upg), W2 = normalize(Lg), W3 = normalize(Kg);
+        float3 white = Ramp(1.0);
+        if (dome) { col = lerp(col, white, saturate(EmWin(rf, W0, upg, 0.20, 0.86) * gain + EmWin(rf, W1, upg, 0.10, 1.0) * 0.30 * gain)); }
+        else      { col = lerp(col, white, saturate((EmWin(rf, W2, upg, 0.45, 1.0) * 0.38 + EmWin(rf, W3, upg, 0.45, 1.0) * 0.20) * gain)); }
+        col = lerp(col, EyeHaze, 0.55 * haze);
+    }
+    else if (i.a.x < 1.5)  // ---- the lids and the skin ----
+    {
+        float3 n = normalize(i.nm);
+        float tOut = i.a.w, kk = i.a.z, kr = (float)EsKRim;
+        float2 mg = Micro(po.xy * (scale * 0.45) + (float)seed * 3.1);   // pores and fine wrinkles tilt the normal
+        float3 t1 = normalize(cross(n, float3(0, 1, 0.01))), t2 = cross(n, t1);
+        n = normalize(n + (t1 * mg.x + t2 * mg.y) * (0.05 * Smooth((scale * 2.0 - 24.0) / 30.0)));
+        float sl = saturate(0.30 + 0.70 * (0.5 + 0.5 * dot(n, Lt))) * lerp(1.0, 0.70, saturate(-i.b.y / 0.9));
+        float3 sc = lerp(EyeSkinShade, EyeSkinLit, sl);
+        sc = lerp(sc, EyeFlesh * 0.75, 0.30 * (1.0 - smoothstep(0.0, 0.45, tOut)) * open);            // the thin skin by the lids runs red
+        sc *= 0.86 + 0.20 * VNoise(po.xy * 7.0 + (float)seed) + 0.10 * VNoise(po.xy * 27.0 - (float)seed);       // mottled, not one tone (in object space, so the flare does not streak it)
+        float xx = clamp(i.b.x / EmMuC, -1.0, 1.0), nuUs = EmNuUp(xx, open), nuLs = EmNuLo(xx, open), edgeFade = 1.0 - smoothstep(0.55, 1.05, abs(xx));
+        float sa = sin(TAU * i.a.y), side = sa * sa * (3.0 - 2.0 * abs(sa));                              // the relief's own occlusion: the fold, the groove under the bag
+        sc *= 1.0 - side * (sa > 0.0 ? 0.36 * EmBump(tOut, 0.27, 0.07) : 0.22 * EmBump(tOut, 0.47, 0.07));
+        float3 H = normalize(Lt + V); float spec = 0.04 * pow(saturate(dot(n, H)), 12.0);
+        if (kk <= kr)  // the margin: the outer half is lid skin, the inner half is wet, pink and thin
+        {
+            float inside = saturate((kr * 0.5 - kk) / (kr * 0.5));   // 0 at the tip of the margin .. 1 against the ball
+            float lit = saturate(0.20 + 0.65 * dot(n, Lt));
+            float mucosa = smoothstep(0.10, 0.65, inside);                                                   // only the inner half is wet flesh: the rest is lid skin
+            float3 mc = lerp(EyeLidFlesh, EyeCaruncle, 0.40) * (0.35 + 0.55 * lit);
+            sc = lerp(sc * lerp(0.80, 1.0, smoothstep(0.0, 1.0, saturate((kk - kr * 0.5) / (kr * 0.5)))), mc, mucosa * 0.9);
+            float lower = saturate(-i.b.y * 5.0 + 0.2);
+            spec += 0.30 * pow(saturate(dot(n, H)), 60.0) * (0.20 + 0.80 * lower) * mucosa * saturate(open * 6.0);   // the tear line, mostly along the lower lid
+            sc *= 1.0 - 0.45 * smoothstep(0.55, 1.0, inside);                                                // dark where it meets the ball
+        }
+        if (style == 9u)  // stitched shut: thread across the seam
+        {
+            float cx = frac(i.b.x * 6.0 + 0.5) - 0.5, slant = (i.b.y + 0.07) * 4.0;
+            float thread = Band(cx + slant * 0.30, 0.045, 0.03) * (1.0 - smoothstep(0.16, 0.24, abs(i.b.y + 0.04))) * edgeFade;
+            sc = lerp(sc, float3(0.82, 0.80, 0.74), thread * 0.9);
+        }
+        if (style == 8u)  // weeping: a black tear run from the lower lid down the cheek, with its hanging bead, wet on the surface
+        {
+            float below = nuLs - i.b.y, tx = i.b.x + 0.46 + 0.035 * sin(below * 9.0), len = 0.50;
+            float run = Band(tx, 0.040 * (1.0 - 0.55 * saturate(below / len)), 0.012) * step(-0.02, below) * (1.0 - smoothstep(len - 0.04, len, below));
+            float bead = 1.0 - smoothstep(0.048, 0.064, length(float2(tx, (below - len) * 0.85)));
+            float wet = max(run, bead);
+            sc = lerp(sc, EyeInk, 0.96 * wet);
+            float glint = max(0.35 * Band(tx + 0.012, 0.005, 0.008) * run, 0.60 * (1.0 - smoothstep(0.006, 0.018, length(float2(tx + 0.018, below - len + 0.018)))));
+            spec = lerp(spec, glint, wet);   // black and wet: a thin line of light down it and a point on the bead
+        }
+        col = sc + Ramp(0.95) * spec;
+        col = lerp(col, EyeHaze, 0.55 * haze);
+        alpha = 1.0 - smoothstep(0.64, 1.0, tOut);
+    }
+    else  // ---- a lash ----
+    {
+        float across = abs(i.b.z);
+        alpha = saturate(1.35 - across * 1.2) * (1.0 - smoothstep(0.80, 1.0, i.a.w));
+        col = lerp(EyeInk, EyeHaze, 0.55 * haze) + Ramp(0.9) * 0.10 * pow(1.0 - across, 3.0);
+    }
+    alpha *= K;
+    clip(alpha - 0.004);
+    return float4(col * alpha, alpha);
 }

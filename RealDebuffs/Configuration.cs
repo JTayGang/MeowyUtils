@@ -57,6 +57,7 @@ public class Configuration : IPluginConfiguration
 
     /// OFF by default: actually stop outgoing chat while silenced. See ChatBlocker.cs.
     public bool SilenceBlocksChat { get; set; }
+
 }
 
 /// One "while I have THIS custom status, show THAT effect" link.

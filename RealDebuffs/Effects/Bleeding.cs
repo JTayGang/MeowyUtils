@@ -284,6 +284,22 @@ public sealed class StrokeGash : IStrokeMaterial
         st.Resample(path, visible, Math.Clamp(9f * px, 6f, 14f));
         int n = st.Count;
         if (n < 2) return;
+        if (gpu.Fx is { } fx)
+        {
+            // the cut as flesh: swollen skin, raised torn lips, a wet cavity. It lies beneath the drops it sheds.
+            Span<float> half = stackalloc float[n];
+            Span<uint> blood = stackalloc uint[n];
+            float widest = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                float prof = Open(st.Arc[i], total, s.Reveal, px);
+                half[i] = open * prof * Torn(st.Arc[i], phA) * 1.25f;
+                widest = Max(widest, half[i]);
+                blood[i] = DrawHelpers.Tint(Pack(0.66f, 0.015f, 0.035f), Saturate(prof * 3f), ColorOverrideActive);
+            }
+            fx.Strand(FxStrip.Wound, st.Pts.AsSpan(0, n), half, blood, widest * 2.2f + 5f * px, alpha, s.Seed, minStepPx: 6f * px, over: false);
+            return;
+        }
         int group = gpu.SharedGroup(ColorOverrideParams);
 
         // The bruise first, under everything: a soft tent across the cut's reach.

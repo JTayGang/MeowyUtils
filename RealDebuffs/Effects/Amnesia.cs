@@ -69,6 +69,10 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
     {
     }
 
+    // the fog as a volume (FogVolumeParams): marched in world space against the game's depth when available; otherwise the billows use the GPU fog atlas.
+    readonly FogVolumeParams _vol = new() { Style = 0, Near = 0.6f, Far = 26f, Steps = 22, Sigma = 0.55f, Cover = 0.68f, EnvIn = 0.40f, EnvOut = 1.45f, Wind = new(0.35f, 0f, 0f) };
+    float _fogTravel;
+
     protected override void Emit(EffectScene scene, in CastFrame f)
     {
         _f = f;
@@ -79,6 +83,8 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
         _appear = Prog(f.Age, 0.10f, 1.0f);
 
         _tunnel.Advance(f.Dt, CruiseSpeed * _cruise * Intro(f.Age, 11f));
+        _fogTravel += f.Dt * 1.6f * _cruise * Intro(f.Age, 11f);   // the fog streams toward you as the fall does
+        _vol.Travel = _fogTravel; _vol.Intensity = Min(1f, f.Alpha * _appear * (1f - 0.6f * f.Leave) * 1.1f); _vol.Seed = (f.Seed & 1023) * 0.0137f;
 
         // The spiral turns so its bands flow outward, the way the fog does.
         float omega = SpiralFlow * Tau / (_spiral.BandArms * _spiral.Gap);
@@ -207,7 +213,7 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
             AddThing(hu, new ParticlePrimitive
             {
                 Position = at, Size = HashRange(s + 3, 240f, 440f) * f.Px * scale * 0.75f, AgeRatio = 0.45f, Brightness = k,
-                Seed = s, Role = PrimitiveRole.Mist, Rotation = Hash01(s + 4) * Tau, Variant = 60, ColorOverride = f.Color,
+                Seed = s, Role = PrimitiveRole.Mist, Rotation = Hash01(s + 4) * Tau, Variant = 60, ColorOverride = f.Color, Volume = _vol,
             });
         }
     }
@@ -390,61 +396,20 @@ internal sealed class RegionVortex : RegionMaterial<VortexField>
         float a = r.Alpha * ctx.Alpha * f.Alpha;
         if (a <= 0.003f) return;
 
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
-        if (!r.Veil) { DrawSpiral(dl, f, a, (r.Min + r.Max) * 0.5f, r.Max - r.Min, uv); return; }
+        if (!r.Veil)
+        {
+            if (ctx.Gpu?.Fx is not { } fx) return;
+            // memory slipping: the world itself winds round the middle of the view and doubles
+            if (f.SpiralReach > 0.01f)
+                fx.Full(FxScreen.Lens, MemoryColor.Glow.Sample(0.80f), Saturate(a * 1.1f), 0.55f + 0.22f * Sin(ctx.Time * 0.47f), 0f,
+                        (r.Min + r.Max) * 0.5f, 0.78f * f.Short * Max(0.2f, f.SpiralReach));
+            return;
+        }
 
+        // The Veil is a separate world-space scene component, not a screen-space fallback.
+        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
         f.Wall.Ensure(f.Seed);
         DrawWall(dl, f, a, uv, (r.Min + r.Max) * 0.5f);
-    }
-
-    // The spiral: Archimedean arms, alternately ink and pearl with clear gaps, so it reads over dark and bright scenes.
-    const int SpiralCols = 4, MaxSamples = 1600;
-    const float Duty = 0.5f, SpiralAlpha = 0.15f, Step = 0.06f;   // Step: radians between samples, small enough that no corner shows
-    static readonly MeshBuilder Mb = new();
-
-    static void DrawSpiral(ImDrawListPtr dl, VortexField f, float a, Vector2 centre, Vector2 size, Vector2 uv)
-    {
-        if (f.SpiralReach <= 0.01f) return;
-
-        float px = f.Px, pitch = f.SpiralPitch * f.Short;
-        float perRad = f.SpiralArms * pitch / Tau;                          // radius gained per radian along an arm
-        float rEnd = (0.5f * size.Length() + pitch) * f.SpiralReach, tip = 0.18f * rEnd;
-        float hw0 = pitch * Duty * 0.5f, hole = 0.9f * pitch;                      // arms are pointed at both ends: they grow from the middle over one hole's radius
-        float k = a * SpiralAlpha;
-
-        uint pearl = MemoryColor.Glow.Sample(0.90f);  // sampled per draw: a static would bake whichever override was active at first use
-        uint inkClear = WithAlpha(MemoryColor.Ink, 0f), pearlClear = WithAlpha(pearl, 0f);
-        Mb.Reserve(f.SpiralArms * MaxSamples * SpiralCols, f.SpiralArms * MaxSamples * 6 * (SpiralCols - 1));
-
-        for (int arm = 0; arm < f.SpiralArms; arm++)
-        {
-            bool ink = arm % 2 == 0;
-            uint clear = ink ? inkClear : pearlClear, solid = WithAlpha(ink ? MemoryColor.Ink : pearl, k);
-            float offset = Tau * arm / f.SpiralArms + f.SpiralTurn;
-            int first = Mb.Vertices, rows = 0;
-
-            float phi = 0f;
-            while (rows < MaxSamples)
-            {
-                float r = Min(perRad * phi, rEnd);
-                float hw = hw0 * Smooth(r / hole) * (1f - Smooth((r - (rEnd - tip)) / tip));
-                float feather = Min(Max(1.5f * px, 0.08f * hw), hw);
-                float ang = f.SpiralHand * phi + offset;
-                var dir = Dir(ang);
-
-                float i0 = Max(0f, r - hw - feather), i1 = Max(i0, r - hw + feather), o1 = r + hw - feather, o0 = r + hw + feather;
-                Mb.VertexReserved(centre + dir * i0, clear);
-                Mb.VertexReserved(centre + dir * i1, solid);
-                Mb.VertexReserved(centre + dir * o1, solid);
-                Mb.VertexReserved(centre + dir * o0, clear);
-                rows++;
-
-                if (r >= rEnd) break;
-                phi += Step;
-            }
-            Mb.StitchGrid(first, rows, SpiralCols);
-        }
-        Mb.Flush(dl, uv);
     }
 
     static void DrawWall(ImDrawListPtr dl, VortexField f, float a, Vector2 uv, Vector2 centre)

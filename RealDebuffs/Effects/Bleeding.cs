@@ -264,7 +264,7 @@ public sealed class StrokeGash : IStrokeMaterial
         return Max(1f, open * (1f + LipFrac) * Profile(arc / Max(1f, s.Path.Length)));
     }
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         var path = s.Path;
@@ -335,7 +335,7 @@ public sealed class StrokeGash : IStrokeMaterial
             });
         }
         gpu.EndRibbon();
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
     }
 
     // what it sheds, and what happens when it is hit

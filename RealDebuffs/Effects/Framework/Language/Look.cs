@@ -175,6 +175,8 @@ internal static class CodeIds
         "region.edge-glow", "region.firelight", "region.flat-fill", "region.frost-cover", "region.haunt-tunnel",
         "region.hellglow", "region.liquid", "region.vortex",
         "region.glass",
+        "region.concussion", "region.drowse", "region.venom", "region.stone-skin", "region.drained", "region.arc-storm",
+        "region.refused-healing", "region.cold-rain", "region.binding-calm", "region.amber-drag", "region.tar-mire", "region.wind-scour",
     };
 
     public static readonly string[] Color =

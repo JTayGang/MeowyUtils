@@ -42,22 +42,16 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
     const int Billows = 14, Specks = 70;
     const float WhisperOpacity = 0.65f;
 
-    /// Something drawn this frame at some height down the tunnel: collected, sorted far to near, then drawn.
-    struct Thing { public float Height; public ParticlePrimitive Particle; }
-
-    static readonly Comparison<Thing> FarToNear = (a, b) => a.Height.CompareTo(b.Height);
-
     /// The spiral for this cast: the fog's arm count and twist, and the spiral's own arm count and band gap.
     struct Spiral { public int Arms, BandArms; public float Pitch, Gap; }
     Spiral _spiral;
 
-    readonly TunnelFlight _tunnel = new(VortexField.FarHeight, VortexField.NearHeight);
+    readonly TunnelDrift _drift = new(VortexField.FarHeight, VortexField.NearHeight, capacity: 128);
 
     CastFrame _f;
     readonly VortexField _field = new();
     readonly WhisperField _whispers = new(AmnesiaWhispers.Phrases, WhisperOpacity, belowVeil: true);
     readonly float[] _fogAt = new float[Billows], _speckAt = new float[Specks];
-    readonly List<Thing> _things = new(128);
 
     int _seed;
     float _hand, _spinDir, _spinRate, _spinPhase, _baseAngle, _cruise, _pullEvery, _pullPhase, _turn, _appear;
@@ -82,7 +76,7 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
         float pull = 0.5f + 0.5f * Sin(Tau * f.Age / _pullEvery + _pullPhase);
         _appear = Prog(f.Age, 0.10f, 1.0f);
 
-        _tunnel.Advance(f.Dt, CruiseSpeed * _cruise * Intro(f.Age, 11f));
+        _drift.Flight.Advance(f.Dt, CruiseSpeed * _cruise * Intro(f.Age, 11f));
         _fogTravel += f.Dt * 1.6f * _cruise * Intro(f.Age, 11f);   // the fog streams toward you as the fall does
         _vol.Travel = _fogTravel; _vol.Intensity = Min(1f, f.Alpha * _appear * (1f - 0.6f * f.Leave) * 1.1f); _vol.Seed = (f.Seed & 1023) * 0.0137f;
 
@@ -97,11 +91,10 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
         EmitAtmosphere(scene, pull);
 
         // Particles draw over every stroke, in the order they are submitted: the things far to near. The whispers hang under the fog.
-        _things.Clear();
+        _drift.Clear();
         CollectFog();
         CollectSpecks();
-        _things.Sort(FarToNear);
-        for (int i = 0; i < _things.Count; i++) scene.AddParticle(_things[i].Particle);
+        _drift.Submit(scene);
         _whispers.Update(in f);
         for (int depth = 2; depth >= 0; depth--) _whispers.Emit(scene, in f, depth);
     }
@@ -127,14 +120,9 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
 
         // Where each thing starts along the tunnel.
         _turn = Hash01(seed + 16) * Tau;
-        _tunnel.Travel = Hash01(seed + 12) * _tunnel.Length;
-        Spread(_fogAt, seed + 700, _tunnel.Length);
-        Spread(_speckAt, seed + 800, _tunnel.Length);
-    }
-
-    static void Spread(float[] offsets, int seed, float length)
-    {
-        for (int i = 0; i < offsets.Length; i++) offsets[i] = length * (i + Hash01(seed + i * 17)) / offsets.Length;
+        _drift.Flight.Travel = Hash01(seed + 12) * _drift.Flight.Length;
+        _drift.Spread(_fogAt, seed + 700);
+        _drift.Spread(_speckAt, seed + 800);
     }
 
     /// The cast's spiral: the fog's arm count and twist, and the spiral's own arm count (2 or 4) and gap between bands.
@@ -158,16 +146,13 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
     static float Prog(float age, float start, float secs) => Smooth(Saturate((age - start) / secs));
 
     /// Fades a thing in out of the far end and out again once it has passed the lens.
-    static float DepthFade(float near, float inEnd, float outStart)
-        => Smooth(near / inEnd) * (1f - Smooth((near - outStart) / (1f - outStart)));
-
     // the tunnel and its atmosphere
 
     void EmitTunnel(EffectScene scene, float spin, float pull)
     {
         ref readonly CastFrame f = ref _f;
         var v = _field;
-        v.Flight = _tunnel; v.Cam = _view.Cam; v.Px = f.Px; v.Short = f.Short; v.Time = f.Time;
+        v.Flight = _drift.Flight; v.Cam = _view.Cam; v.Px = f.Px; v.Short = f.Short; v.Time = f.Time;
         v.Swirl = _hand * _spiral.Pitch * (1f - 0.5f * Smooth(f.Leave)); v.Roll = spin;
         v.Breath = 1f - 0.02f * pull; v.Alpha = f.Alpha * (1f - 0.35f * f.Leave);
         v.Arms = _spiral.Arms; v.Appear = _appear;
@@ -175,7 +160,7 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
 
         // The cast lands as a ring of light racing down the tunnel from its far end.
         float ring = f.Age < 1.6f ? f.Age : -1f;
-        v.Front = VortexField.FarHeight + _tunnel.Length * EaseOutCubic(Saturate(ring / 1.1f));
+        v.Front = VortexField.FarHeight + _drift.Flight.Length * EaseOutCubic(Saturate(ring / 1.1f));
         v.FrontGain = ring >= 0f && ring < 1.6f ? 0.9f * Exp(-ring / 0.8f) : 0f;
 
         // The spiral, then the fog over it (the whispers are drawn between the two).
@@ -194,23 +179,19 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
 
     // things that drift down the tunnel
 
-    void AddThing(float height, in ParticlePrimitive particle) => _things.Add(new() { Height = height, Particle = particle });
-
     /// Billows of milky fog along the walls, swelling as they pass the lens.
     void CollectFog()
     {
         ref readonly CastFrame f = ref _f;
         for (int i = 0; i < Billows; i++)
         {
-            float hu = _tunnel.HeightOf(_fogAt[i], out int lap);
-            float near = _tunnel.Near(hu);
-            int s = _seed + 7000 + i * 7919 + lap * 104729;
+            _drift.Ride(_fogAt, i, _seed + 7000, out float hu, out float near, out int s);
             Vector2 at = _field.At(Hash01(s + 2) * Tau, hu, HashRange(s + 1, 0.25f, 1.0f), out float scale);
 
-            float k = f.Alpha * _appear * DepthFade(near, 0.20f, 0.85f) * 0.55f * (1f - 0.6f * f.Leave) * Smooth(0.22f, 0.57f, (at - f.Center).Length() / f.Short);
+            float k = f.Alpha * _appear * TunnelDrift.DepthFade(near, 0.20f, 0.85f) * 0.55f * (1f - 0.6f * f.Leave) * Smooth(0.22f, 0.57f, (at - f.Center).Length() / f.Short);
             if (k < 0.02f) continue;
 
-            AddThing(hu, new ParticlePrimitive
+            _drift.Add(hu, new ParticlePrimitive
             {
                 Position = at, Size = HashRange(s + 3, 240f, 440f) * f.Px * scale * 0.75f, AgeRatio = 0.45f, Brightness = k,
                 Seed = s, Role = PrimitiveRole.Mist, Rotation = Hash01(s + 4) * Tau, Variant = 60, ColorOverride = f.Color, Volume = _vol,
@@ -224,15 +205,13 @@ public sealed class AmnesiaEffect : SceneEffect, IHasSwappableSlots
         ref readonly CastFrame f = ref _f;
         for (int i = 0; i < Specks; i++)
         {
-            float hu = _tunnel.HeightOf(_speckAt[i], out int lap);
-            float near = _tunnel.Near(hu);
-            int s = _seed + 8000 + i * 7919 + lap * 104729;
+            _drift.Ride(_speckAt, i, _seed + 8000, out float hu, out float near, out int s);
             Vector2 at = _field.At(Hash01(s + 2) * Tau, hu, HashRange(s + 1, 0.10f, 1.0f), out float scale);
 
-            float k = f.Alpha * _appear * DepthFade(near, 0.10f, 0.92f) * HashRange(s + 3, 0.35f, 0.90f) * (1f - f.Leave) * Smooth(0.22f, 0.52f, (at - f.Center).Length() / f.Short);
+            float k = f.Alpha * _appear * TunnelDrift.DepthFade(near, 0.10f, 0.92f) * HashRange(s + 3, 0.35f, 0.90f) * (1f - f.Leave) * Smooth(0.22f, 0.52f, (at - f.Center).Length() / f.Short);
             if (k < 0.02f) continue;
 
-            AddThing(hu, new ParticlePrimitive
+            _drift.Add(hu, new ParticlePrimitive
             {
                 Position = at, Size = HashRange(s + 5, 2.5f, 7f) * f.Px * scale, AgeRatio = 0.5f, Brightness = k,
                 Seed = s, Role = PrimitiveRole.Mote, ColorOverride = f.Color,
@@ -389,9 +368,9 @@ internal sealed class RegionVortex : RegionMaterial<VortexField>
         return t;
     }
 
-    protected override void DrawWithoutState(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx) => FlatFill(dl, in r, in ctx);
+    protected override void DrawWithoutState(in RegionPrimitive r, in MaterialContext ctx) => FlatFill(in r, in ctx);
 
-    protected override void Draw(ImDrawListPtr dl, VortexField f, in RegionPrimitive r, in MaterialContext ctx)
+    protected override void Draw(VortexField f, in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha * f.Alpha;
         if (a <= 0.003f) return;
@@ -407,12 +386,13 @@ internal sealed class RegionVortex : RegionMaterial<VortexField>
         }
 
         // The Veil is a separate world-space scene component, not a screen-space fallback.
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
+        if (ctx.Gpu is not { Ready: true } gpu) return;
         f.Wall.Ensure(f.Seed);
-        DrawWall(dl, f, a, uv, (r.Min + r.Max) * 0.5f);
+        DrawWall(f, a, (r.Min + r.Max) * 0.5f);
+        MeshBuilder.Scratch.Flush(gpu.Under);
     }
 
-    static void DrawWall(ImDrawListPtr dl, VortexField f, float a, Vector2 uv, Vector2 centre)
+    static void DrawWall(VortexField f, float a, Vector2 centre)
     {
         var fl = f.Flight;
         float px = f.Px, depth = f.Cam.Distance / px;
@@ -460,6 +440,6 @@ internal sealed class RegionVortex : RegionMaterial<VortexField>
             }
         }
 
-        MeshDraw.SparseGrid(dl, Segs, Rings, Pos, Col, uv);
+        MeshBuilder.Scratch.Grid(Segs, Rings, Pos, Col);
     }
 }

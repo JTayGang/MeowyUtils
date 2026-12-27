@@ -55,7 +55,7 @@ public sealed class ParticleEye : IParticleMaterial
     public static int Held(float open, EyeStyle style = EyeStyle.Watcher, bool mirror = false, float haze = 0f, float forward = 0f)
         => (int)(255f * Saturate(open)) | HeldBit | ((int)style << StyleShift) | (mirror ? MirrorBit : 0) | ((int)(63f * Saturate(haze)) << HazeShift) | ((int)(31f * Saturate(forward)) << ForwardShift);
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         float k = p.Brightness * ctx.Alpha;
@@ -111,12 +111,12 @@ public sealed class ParticleEye : IParticleMaterial
             Vector3 key = Vector3.Normalize(new(-0.35f, -0.55f, 0.76f));
             Vector3 keyEye = new(key.X * cos + key.Y * sin, -key.X * sin + key.Y * cos, key.Z);                                    // the studio key, into the eye's frame
             gpu.AddEyeMesh(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f), w * 1.04f, p.Rotation, mirror, (int)style, open, k, haze, yaw, pitch, orb, light3, keyEye, p.Seed);
-            gpu.PlaceOnce(dl);
+            gpu.PlaceOnce();
             return;
         }
         int group = gpu.SharedGroup(ColorOverrideParams);
         gpu.AddEye(new(p.DrawPos, gpu.TubeCount * GpuBatch.LayerPx + gpu.SolidCount * 2f + gpu.RibbonCount * 0.25f + gpu.EyeDepth), w, p.Rotation, (int)style, open, k, haze, forward, gaze, light3, toward, mirror, p.Seed, time, w / ctx.ScreenScale, ctx.ScreenScale, group);
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
     }
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;

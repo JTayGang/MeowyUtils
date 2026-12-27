@@ -402,7 +402,7 @@ internal static class StrandShading
     public static readonly uint FlareWarm  = Pack(1.00f, 0.80f, 0.52f);
 
     /// A bright pip with a warm halo, for the tip of a strand that is still growing or flying.
-    public static void DrawFlare(ImDrawListPtr dl, Vector2 tip, float bar, float k, in MaterialContext ctx)
+    public static void DrawFlare(Vector2 tip, float bar, float k, in MaterialContext ctx)
     {
         if (k <= 0.004f) return;
         Span<float> rr = stackalloc float[2] { bar * 1.1f, bar * 3.0f };
@@ -411,7 +411,7 @@ internal static class StrandShading
             WithAlpha(FlareWarm, 0.30f * k),
             WithAlpha(FlareWarm, 0f),
         };
-        MeshDraw.Radial(dl, tip, MeshDraw.WhiteUv(ctx.Time), WithAlpha(0xFFFFFFFFu, 0.85f * k),
-                        10, rr, cc, 0f, 1f, 0, 0f);
+        MeshBuilder.Scratch.Radial(tip, WithAlpha(0xFFFFFFFFu, 0.85f * k), 10, rr, cc, 0f, 1f, 0, 0f);
+        MeshBuilder.Scratch.Flush(ctx.Gpu);
     }
 }

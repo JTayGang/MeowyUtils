@@ -20,7 +20,7 @@ public sealed class StrokeLightning : IStrokeMaterial
     static readonly float[] Half = new float[MaxSamples];
     static readonly uint[] Col = new uint[MaxSamples];
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         if (!s.Visible(in ctx, out float alpha, out float reveal)) return;
@@ -298,7 +298,7 @@ public sealed class ParticleArc : IParticleMaterial
     // At or above this one grows side branches.
     const float BranchFrom = 16f;
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
 float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.5f || ctx.Gpu?.Fx is not { } fx) return;
@@ -396,7 +396,7 @@ public sealed class ParticleFlare : IParticleMaterial
     public string Name => "particle.flare";
     public string[] NaturalLanguageWords { get; } = { "flash", "flashes", "glare" };
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 1f) return;

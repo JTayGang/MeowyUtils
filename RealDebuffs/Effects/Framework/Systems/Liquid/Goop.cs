@@ -23,7 +23,7 @@ internal static class GoopDraw
         public int Group;
     }
 
-    public static void Draw(ImDrawListPtr dl, in ParticlePrimitive p, Liquid liquid, in MaterialContext ctx)
+    public static void Draw(in ParticlePrimitive p, Liquid liquid, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         float alpha = p.Brightness * ctx.Alpha;
@@ -41,7 +41,7 @@ internal static class GoopDraw
             Z = gpu.NextZ,   // drawn later is nearer, as the painter's order had it
         };
 
-        if (p.Variant == Speck) { SpeckDraw(gpu, in p, in look); gpu.PlaceOnce(dl); return; }
+        if (p.Variant == Speck) { SpeckDraw(gpu, in p, in look); gpu.PlaceOnce(); return; }
 
         bool threaded = p.Tether > 0.001f;
         bool attached = threaded && Vector2.DistanceSquared(p.ThreadEnd, p.Position) < 0.25f;
@@ -49,14 +49,14 @@ internal static class GoopDraw
         if (attached)
         {
             Pendant(gpu, in p, in look);
-            gpu.PlaceOnce(dl);
+            gpu.PlaceOnce();
             return;
         }
         if (threaded) Stub(gpu, in p, in look);
         if (rb < SpeckBelow) SpeckDraw(gpu, in p, in look);
         else if (p.Variant == Free) FreeDrop(gpu, in p, in look);
         else Bead(gpu, in p, in look);
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
     }
 
     /// A flying droplet at a few pixels: a streak with a pip at its head.

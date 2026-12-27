@@ -80,12 +80,12 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         public float Alpha;
     }
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx) => DrawCore(dl, in s, in ctx, null, 0f);
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx) => DrawCore(in s, in ctx, null, 0f);
 
-    public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha) => DrawCore(dl, in s, in ctx, coat, alpha);
+    public void DrawWithCoat(in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha) => DrawCore(in s, in ctx, coat, alpha);
 
     /// Packs the rope for the GPU: its cross-sections with the lay phase and strand tones, the chart's film, and the knot at a struck tip.
-    void DrawCore(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat? coat, float coatAlpha)
+    void DrawCore(in StrokePrimitive s, in MaterialContext ctx, Coat? coat, float coatAlpha)
     {
         var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
@@ -125,7 +125,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
 
         int tube = gpu.TubeCount;
         if (!gpu.BeginTube(in spec)) return;
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         Span<float> sectors = stackalloc float[Sectors];
         int rr = 0;

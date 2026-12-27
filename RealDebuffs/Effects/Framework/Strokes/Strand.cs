@@ -484,6 +484,7 @@ public abstract class StrandRig
             Strength = Saturate(strength * (1f - 0.4f * Depth)),
             Brightness = alpha,
             Seed = seed,
+            StrokeSeed = Seed,
             ColorOverride = colorOverride,
         });
     }
@@ -555,11 +556,12 @@ internal static class SceneStrokes
 public sealed class StrokeSimple : IStrokeMaterial
 {
     public string Name => "stroke.simple";
+    const int MaxPoints = 512;
 
     static readonly uint Glow = Pack(0.80f, 0.82f, 0.88f);
     static readonly uint Core = Pack(0.94f, 0.96f, 1.00f);
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         float alpha = s.Brightness * ctx.Alpha;
@@ -569,32 +571,29 @@ public sealed class StrokeSimple : IStrokeMaterial
         float reveal = Saturate(s.Reveal);
         if (reveal <= 0.001f) return;
 
-        // Walk visible segments and emit each as a short stroke.
+        // The visible run as one soft strip: a wide faint glow under a solid pale core.
         float total = path.Length;
         float visibleLen = total * reveal;
         float step = Max(2f, width * 0.8f);
-        int steps = Math.Max(2, (int)(visibleLen / step));
-        float lastArc = Min(visibleLen, total);
+        int n = Math.Clamp((int)(visibleLen / step), 2, MaxPoints - 1) + 1;
+        Span<Vector2> pts = stackalloc Vector2[n];
+        Span<Vector2> nrm = stackalloc Vector2[n];
+        Span<float> half = stackalloc float[n];
+        for (int i = 0; i < n; i++) path.SampleAtArc(Min(total, visibleLen * i / (n - 1)), out pts[i], out _);
+        MeshBuilder.MiterNormals(pts, nrm);
 
-        Vector2 prevPos;
-        path.SampleAtArc(0f, out prevPos, out _);
-
-        for (int i = 1; i <= steps; i++)
-        {
-            float arc = visibleLen * i / steps;
-            path.SampleAtArc(arc, out Vector2 pos, out _);
-
-            dl.AddLine(prevPos, pos, WithAlpha(Glow, alpha * 0.35f), width * 3.0f);
-            dl.AddLine(prevPos, pos, WithAlpha(Core, alpha * 0.95f), width);
-            prevPos = pos;
-        }
+        var mb = MeshBuilder.Scratch;
+        half.Fill(width * 1.5f - 0.5f);
+        mb.Ribbon(pts, nrm, half, WithAlpha(Glow, alpha * 0.35f), 1f);
+        half.Fill(Max(0f, width * 0.5f - 0.5f));
+        mb.Ribbon(pts, nrm, half, WithAlpha(Core, alpha * 0.95f), 1f);
 
         if (s.TipFlare > 0.001f)
         {
-            path.SampleAtArc(lastArc, out Vector2 tip, out _);
             float k = Saturate(s.TipFlare);
-            dl.AddCircleFilled(tip, (6f + 10f * k) * ctx.ScreenScale, WithAlpha(Glow, alpha * 0.35f * k));
-            dl.AddCircleFilled(tip, (2f + 3f * k) * ctx.ScreenScale, WithAlpha(Core, alpha * 0.95f * k));
+            mb.Disc(pts[^1], (6f + 10f * k) * ctx.ScreenScale, WithAlpha(Glow, alpha * 0.35f * k));
+            mb.Disc(pts[^1], (2f + 3f * k) * ctx.ScreenScale, WithAlpha(Core, alpha * 0.95f * k));
         }
+        mb.Flush(ctx.Gpu);
     }
 }

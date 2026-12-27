@@ -1798,6 +1798,12 @@ float4 RibbonPixel(V2P i)
         a *= alpha;
         acc = float4(col * a, a);
     }
+    else if (style == 8)   // paint: colour and alpha run from one end of the row to the other, then fade out over the skirt
+    {
+        float t = saturate(x * 0.5 + 0.5);
+        float a = lerp(rowA, i.n.z, t) * alpha * (1.0 - skirt);
+        acc = float4(lerp(i.e.xyz, i.ax, t) * a, a);
+    }
     else if (style == 7)   // a fibre (a frost crystal): the row's own colour, flat across the body and falling to nothing across the skirt
     {
         float a = rowA * alpha * (skirt > 0.0 ? 1.0 - skirt : 1.0);

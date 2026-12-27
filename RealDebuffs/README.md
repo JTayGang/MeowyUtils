@@ -4,20 +4,29 @@ A Dalamud plugin that renders configurable visual effects from FFXIV statuses. E
 
 ## Architecture
 
-- **`EffectManager`** collects active effects and emits them into one `EffectScene` each frame.
-- **`SceneRenderer`** advances shared simulation and draws CPU-side scene work through registered materials.
-- **`GpuBatch` / `GpuRenderer`** pack and render 3D GPU geometry (`Gpu/Gpu3D.hlsl`).
-- **`FxBatch` / `FxRenderer`** pack and render fullscreen/screen-space GPU effects (`Gpu/Fx.hlsl`).
+A frame flows one way, and each step has one owner:
+
+| Step | Owner | Does |
+| --- | --- | --- |
+| Which effects are on | `EffectManager` | Statuses, settings and fades; each active effect emits into one `EffectScene` |
+| Painter's order | `SceneRenderer`, `DrawSchedule` | Vignette, regions, strokes with their coats and particles, free particles |
+| What gets drawn | Materials | Pack `GpuBatch` / `FxBatch`. They never see an ImGui draw list |
+| Reaching the screen | `Gpu/FramePresenter` | The only `IFrameSurface`: GPU capabilities, image placement, both renderers |
+
+- **`GpuBatch` / `GpuRenderer`** (`Gpu/Gpu3D.hlsl`): 3D geometry, ribbons, and *paint* strips. `GpuBatch.Under` is a second picture for what lies below everything.
+- **`FxBatch` / `FxRenderer`** (`Gpu/Fx.hlsl`): sprites, strands and fullscreen styles.
+- **`MeshBuilder`**: flat translucent shapes authored on the CPU (grids, strips, tents, radial pools), flushed as paint.
 - **`CoatSet`** tracks surface films, transfers and mass accounting; **`LiquidField`** handles flowing liquid and Dropsy's reservoir.
 - **`MaterialRegistry`** resolves effect defaults, user overrides and role fallbacks. `DrawGuard` isolates material draw failures.
 
-GPU-only materials do not fall back to CPU meshes when their renderer is unavailable; they skip drawing. Simulation, effect timing, particle emission and other non-rendering work may still run on the CPU.
+All drawing goes through the GPU. Without its renderer a material skips; there is no CPU fallback. Simulation, shape layout and per-vertex colour for paint still run on the CPU.
 
 ## Main code map
 
 | Area | Location |
 | --- | --- |
 | Effect implementations | `Effects/` |
+| Screen afflictions (twelve small effects) | `Effects/Afflictions/` |
 | Shared scene, helpers and registry | `Effects/Framework/Core/`, `Registry/` |
 | Materials and particles | `Effects/Framework/Materials/`, `Particles/` |
 | GPU batch systems | `Effects/Framework/Gpu/` |
@@ -28,11 +37,16 @@ GPU-only materials do not fall back to CPU meshes when their renderer is unavail
 
 ## Adding an effect
 
+A screen-wide look with no simulation: derive an `AfflictionEffect` (status name, vignette, look name) and an `AfflictionLook` that draws as a function of cast age. See `Effects/Afflictions/`.
+
+Anything with simulation or swappable strokes and particles:
+
 1. Derive from `SceneEffect` and register the new `DebuffKind` at the end of the enum.
 2. Override `Emit(EffectScene scene, in CastFrame frame)`; use `frame.Px` for screen-scaled dimensions and handle `Fresh`/`Resized` for screen-anchored layouts.
 3. Add materials through the existing material interfaces and registry. Give each material a public parameterless constructor and unique `NaturalLanguageWords` where applicable.
 4. Expose replaceable slots through `IHasSwappableSlots`; implement `IReceivesStacks` when stack count affects the effect.
-5. Add deterministic harness coverage for simulation, ordering and any new GPU packing format.
+
+Either way: append new material names to `CodeIds`, add the effect to `EFFECTS` in `rd.sh`, and re-record `harness/batch_golden.txt`.
 
 ## Important invariants
 
@@ -41,6 +55,8 @@ GPU-only materials do not fall back to CPU meshes when their renderer is unavail
 - Host geometry is the source of truth for coat charts; do not duplicate host geometry calculations.
 - Resolve override-aware colours during drawing, not in constructors or static initialization.
 - GPU batch order is part of the visual output. Preserve placement of under/main layers and painter-order submissions.
+- Paint under the main picture's solids (a region, a background) goes in `GpuBatch.Under`: main-picture ribbons draw after solids and are depth-tested against them.
+- A look that uses `FxBatch.Drain` rewrites pixels from the game capture, so it must draw first (`DrawOrder` -1).
 
 ## Build and test
 
@@ -57,4 +73,10 @@ bash rd.sh check
 bash gpu_lab/run.sh check
 ```
 
-The harness validates supported CPU paths and GPU packing/shader behavior, but it does not reproduce FFXIV's live camera, depth buffer, UI ordering or target hardware. Verify those in game.
+Host code can be type-checked anywhere against the real Dalamud assemblies (all but the three Vortice files):
+
+```sh
+DALAMUD=/path/to/dalamud-distrib dotnet build hostcheck
+```
+
+The harness validates simulation and GPU packing/shader behavior, but it does not reproduce FFXIV's live camera, depth buffer, UI ordering or target hardware. Verify those in game.

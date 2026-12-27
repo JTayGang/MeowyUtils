@@ -188,6 +188,9 @@ public struct ImpactPrimitive
     public float Brightness;
     public int   Seed;
     public Vector4? ColorOverride;
+
+    /// The struck stroke's own seed, so debris can match its per-stroke look.
+    public int? StrokeSeed;
 }
 
 public struct VignetteRequest
@@ -231,7 +234,7 @@ public interface ICoatLayeredHost : IStrokeMaterial
     bool Layers(Coat coat);
 
     /// Draws the stroke and, at the right points of its own order, the coat.
-    void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha);
+    void DrawWithCoat(in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha);
 
     /// True for a coat that is another chart of the same stroke as layered, read while drawing that one (via Coat.Siblings) and not drawn on its own.
     bool Carries(Coat coat, Coat layered) => false;
@@ -239,7 +242,7 @@ public interface ICoatLayeredHost : IStrokeMaterial
 
 public interface IStrokeMaterial : IMaterial
 {
-    void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx);
+    void Draw(in StrokePrimitive s, in MaterialContext ctx);
 
     /// What it sheds along its strokes: a steady trickle, free-flying or path-following.
     ReadOnlySpan<StrokeEmission> Emissions => ReadOnlySpan<StrokeEmission>.Empty;
@@ -254,12 +257,9 @@ public interface IStrokeMaterial : IMaterial
     bool CanDripAt(in StrokePrimitive s, float arc, float shortSide) => true;
 }
 
-/// A particle material drawing only via MeshDraw mesh primitives, so runs can batch in order; anything else must not carry this.
-public interface IBatchedParticleMaterial { }
-
 public interface IParticleMaterial : IMaterial
 {
-    void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx);
+    void Draw(in ParticlePrimitive p, in MaterialContext ctx);
 
     /// Emissions this material contributes as a stroke emitter; empty means it can't be one.
     ReadOnlySpan<StrokeEmission> Emissions => ReadOnlySpan<StrokeEmission>.Empty;
@@ -270,7 +270,7 @@ public interface IParticleMaterial : IMaterial
 
 public interface IRegionMaterial : IMaterial
 {
-    void Draw(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx);
+    void Draw(in RegionPrimitive r, in MaterialContext ctx);
 }
 
 /// Effect-built data a region material draws from; carried by RegionPrimitive.State.
@@ -281,22 +281,25 @@ public abstract class RegionMaterial<TState> : IRegionMaterial where TState : cl
 {
     public abstract string Name { get; }
 
-    public void Draw(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx)
+    public void Draw(in RegionPrimitive r, in MaterialContext ctx)
     {
-        if (r.State is TState state) Draw(dl, state, in r, in ctx);
-        else DrawWithoutState(dl, in r, in ctx);
+        if (r.State is TState state) Draw(state, in r, in ctx);
+        else DrawWithoutState(in r, in ctx);
     }
 
-    protected abstract void Draw(ImDrawListPtr dl, TState state, in RegionPrimitive r, in MaterialContext ctx);
+    protected abstract void Draw(TState state, in RegionPrimitive r, in MaterialContext ctx);
 
     /// What a region without this state draws; nothing by default.
-    protected virtual void DrawWithoutState(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx) { }
+    protected virtual void DrawWithoutState(in RegionPrimitive r, in MaterialContext ctx) { }
 
     /// The region's rectangle in its tint, for materials that degrade to a plain fill.
-    protected static void FlatFill(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx)
+    protected static void FlatFill(in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha;
-        if (a > 0.001f) dl.AddRectFilled(r.Min, r.Max, WithAlpha(r.Tint, a));
+        if (a <= 0.001f || ctx.Gpu is not { Ready: true } gpu) return;
+        uint c = WithAlpha(r.Tint, a);
+        MeshBuilder.Scratch.Grid(1, 1, [r.Min, new(r.Max.X, r.Min.Y), new(r.Min.X, r.Max.Y), r.Max], [c, c, c, c]);
+        MeshBuilder.Scratch.Flush(gpu.Under);
     }
 }
 

@@ -266,6 +266,7 @@ public sealed class BindEffect : SceneEffect, IHasSwappableSlots
                 Strength = 0.30f,
                 Brightness = alpha,
                 Seed = unchecked(rig.Seed + 7919 * k),
+                StrokeSeed = rig.Seed,
                 ColorOverride = colorOverride,
             });
         }

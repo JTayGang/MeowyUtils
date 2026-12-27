@@ -25,7 +25,7 @@ public sealed class StrokeBlood : IStrokeMaterial
     public float RadiusAt(in StrokePrimitive s, float arc, float shortSide) =>
         Max(1f, 0.5f * Max(3f, s.WidthHint) * (1f - 0.12f * Saturate(s.Depth)) * WidthScale(arc, s.Seed, s.Path.Length, s.Closed));
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         if (gpu is not { Ready: true } || !s.Visible(in ctx, out float alpha, out float reveal)) return;
@@ -54,7 +54,7 @@ public sealed class StrokeBlood : IStrokeMaterial
             Diameter = width, Fog = 0.50f * depth, Agit = agit, Seed = s.Seed & 0xFFFF, Px = px, Recolour = ColorOverrideParams, Kind = GpuBatch.KindPaint,  // and hazier
         };
         if (!gpu.BeginTube(in spec)) return;
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         var pts = st.Pts; var nrm = st.Nrm; var arc = st.Arc; var lum = st.Lum;
         float half0 = width * 0.5f;
@@ -88,7 +88,7 @@ public sealed class StrokeBlood : IStrokeMaterial
 
         // The pen: a bead of fresh blood on a hot point, where the line is still being laid.
         if (reveal < 0.999f && s.TipFlare > 0.001f)
-            DrawTip(dl, pts[n - 1], width, Saturate(s.TipFlare) * alpha, in ctx);
+            DrawTip(pts[n - 1], width, Saturate(s.TipFlare) * alpha, in ctx);
     }
 
     /// Round end: the half-width falls away like a circle's over the last capLen px.
@@ -100,19 +100,20 @@ public sealed class StrokeBlood : IStrokeMaterial
     }
 
     /// A bright pip in a pool of ember light: the hot point of the pen that lays the paint down.
-    static void DrawTip(ImDrawListPtr dl, Vector2 tip, float width, float k, in MaterialContext ctx)
+    static void DrawTip(Vector2 tip, float width, float k, in MaterialContext ctx)
     {
         if (k <= 0.004f) return;
-        Vector2 uv = MeshDraw.WhiteUv(ctx.Time);
         Span<float> rr = stackalloc float[2] { width * 0.55f, width * 1.9f };
         Span<uint> cc = stackalloc uint[2]
         {
             WithAlpha(HellColor.Glow.Sample(0.62f), 0.38f * k),
             WithAlpha(HellColor.Glow.Sample(0.30f), 0f),
         };
-        MeshDraw.Radial(dl, tip, uv, WithAlpha(HellColor.Glow.Sample(1f), 0.95f * k), 12, rr, cc, 0f, 1f, 0, 0f);
-        dl.AddCircleFilled(tip, Max(1.2f, width * 0.30f), WithAlpha(HellColor.Glow.Sample(0.55f), 0.95f * k));
-        dl.AddCircleFilled(tip, Max(0.8f, width * 0.12f), WithAlpha(HellColor.Glow.Sample(1f), 0.95f * k));
+        var mb = MeshBuilder.Scratch;
+        mb.Radial(tip, WithAlpha(HellColor.Glow.Sample(1f), 0.95f * k), 12, rr, cc, 0f, 1f, 0, 0f);
+        mb.Disc(tip, Max(1.2f, width * 0.30f), WithAlpha(HellColor.Glow.Sample(0.55f), 0.95f * k));
+        mb.Disc(tip, Max(0.8f, width * 0.12f), WithAlpha(HellColor.Glow.Sample(1f), 0.95f * k));
+        mb.Flush(ctx.Gpu);
     }
 
     // what it sheds, and what happens when it is hit
@@ -146,7 +147,7 @@ public sealed class ParticleCandle : IParticleMaterial
 
     const float Lean = 0.347f;  // radians the pillar leans toward the viewer, so the melt on top shows as the 0.34-aspect ellipse it is seen as
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         FxNow = gpu?.Fx;
@@ -157,7 +158,7 @@ public sealed class ParticleCandle : IParticleMaterial
         float px = ctx.ScreenScale;
         float time = ctx.Time;
         bool overridden = ColorOverrideActive;
-        Vector2 uv = MeshDraw.WhiteUv(time);
+        var mb = MeshBuilder.Scratch;
 
         int seed = p.Seed;
         float H = R * (5.4f + 3.4f * Hash01(seed + 1));
@@ -179,7 +180,7 @@ public sealed class ParticleCandle : IParticleMaterial
         // The pillar and its melt are the GPU's; everything drawn below lands over it, as the pool of light, wax runs, wick and flame should.
         int group = gpu.SharedGroup(ColorOverrideParams);
         gpu.AddCandle(new(b, gpu.TubeCount * GpuBatch.LayerPx), R, new(up.X * Cos(Lean), up.Y * Cos(Lean), Sin(Lean)), new(right, 0f), H / Cos(Lean) / R, H / R, glow, k, seed, group);
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         // The pool of light round a burning candle, over whatever is behind it.
         if (glow > 0.01f)
@@ -192,7 +193,7 @@ public sealed class ParticleCandle : IParticleMaterial
                 WithAlpha(HellColor.Glow.Sample(0.62f), 0.11f * glow * k),
                 WithAlpha(HellColor.Glow.Sample(0.45f), 0f),
             };
-            MeshDraw.Radial(dl, fc, uv, WithAlpha(HellColor.Glow.Sample(0.92f), 0.55f * glow * k), 16, rr, rc, 0f, 1f, 0, 0f);
+            mb.Radial(fc, WithAlpha(HellColor.Glow.Sample(0.92f), 0.55f * glow * k), 16, rr, rc, 0f, 1f, 0, 0f);
         }
 
         // Wax run down the side: a thin pale rope ending in a bead, set hard.
@@ -206,26 +207,28 @@ public sealed class ParticleCandle : IParticleMaterial
             Vector3 wc = new Vector3(0.95f, 0.88f, 0.74f) * (1.04f - 0.10f * Abs(u0));
             wc += new Vector3(1.00f, 0.50f, 0.15f) * (glow * 0.28f);
             uint wcol = Tint(Pack(wc), 0.95f * k, overridden);
-            dl.AddLine(s0, s1, wcol, Max(1.2f * px, R * 0.20f));
-            dl.AddCircleFilled(s1, Max(1.0f * px, R * 0.17f), wcol);
+            mb.Line(s0, s1, wcol, Max(1.2f * px, R * 0.20f));
+            mb.Disc(s1, Max(1.0f * px, R * 0.17f), wcol);
         }
 
         // The wick: dark, and curled a little toward the draught.
         Vector2 wickTop = top + up * (R * 0.34f) + right * (R * 0.05f * slow);
-        dl.AddLine(top, wickTop, Tint(Pack(0.06f, 0.05f, 0.045f), 0.95f * k, overridden), Max(1.1f * px, R * 0.13f));
+        mb.Line(top, wickTop, Tint(Pack(0.06f, 0.05f, 0.045f), 0.95f * k, overridden), Max(1.1f * px, R * 0.13f));
         if (burn <= 0.01f)
         {
             // Unlit but not cold: a bead of red where it has just gone out, or is about to catch.
             if (lit > 0.0f)
-                dl.AddCircleFilled(wickTop, Max(1.0f * px, R * 0.12f), WithAlpha(HellColor.Glow.Sample(0.70f), 0.9f * k));
+                mb.Disc(wickTop, Max(1.0f * px, R * 0.12f), WithAlpha(HellColor.Glow.Sample(0.70f), 0.9f * k));
+            mb.Flush(gpu);
             return;
         }
+        mb.Flush(gpu);
 
-        DrawFlame(dl, uv, wickTop, up, right, R, burn, lit, flick, slow, p.Sway, k);
+        DrawFlame(wickTop, up, right, R, burn, lit, flick, slow, p.Sway, k);
     }
 
     /// The flame: a teardrop cooling from a pale core to an orange skirt, with a blue cone at its foot.
-    static void DrawFlame(ImDrawListPtr dl, Vector2 uv, Vector2 foot, Vector2 up, Vector2 right, float R,
+    static void DrawFlame(Vector2 foot, Vector2 up, Vector2 right, float R,
                                   float burn, float lit, float flick, float slow, float sway, float k)
     {
         if (FxNow is not { } fx) return;
@@ -276,7 +279,7 @@ public sealed class StrokeHorn : IStrokeMaterial
         return Max(0.6f, Radius(arc / total, 0.5f * Max(6f, s.WidthHint)));
     }
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         if (gpu is not { Ready: true } || !s.Visible(in ctx, out float alpha, out float reveal)) return;
@@ -301,7 +304,7 @@ public sealed class StrokeHorn : IStrokeMaterial
             Seed = s.Seed & 0xFFFF, Px = px, Recolour = ColorOverrideParams, Material = GpuMaterials.Horn, Kind = GpuBatch.KindHorn,
         };
         if (!gpu.BeginTube(in spec)) return;
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         var pts = st.Pts; var nrm = st.Nrm; var arc = st.Arc;
         for (int i = 0; i < n; i++)
@@ -369,7 +372,7 @@ public sealed class StrokeMagma : IStrokeMaterial
     static readonly LightStrand Strand = new();
     static readonly MeshBuilder Mb = new();
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         if (!s.Visible(in ctx, out float alpha, out float reveal)) return;
@@ -455,14 +458,14 @@ public sealed class StrokeMagma : IStrokeMaterial
             }
         }
         Mb.StitchGrid(first, heat.Length, Cols);
-        Mb.Flush(dl, MeshDraw.WhiteUv(time));
+        Mb.Flush(ctx.Gpu);
 
         // The pen: where it is still being laid, the metal is white-hot.
         if (reveal < 0.999f && s.TipFlare > 0.001f)
-            DrawTip(dl, pts[heat.Length - 1], width, Saturate(s.TipFlare) * alpha * near, in ctx, overridden);
+            DrawTip(pts[heat.Length - 1], width, Saturate(s.TipFlare) * alpha * near, in ctx, overridden);
     }
 
-    void DrawTip(ImDrawListPtr dl, Vector2 tip, float width, float k, in MaterialContext ctx, bool overridden)
+    void DrawTip(Vector2 tip, float width, float k, in MaterialContext ctx, bool overridden)
     {
         if (k <= 0.004f) return;
         Span<float> rr = stackalloc float[2] { width * 0.9f, width * 2.8f };
@@ -471,8 +474,10 @@ public sealed class StrokeMagma : IStrokeMaterial
             WithAlpha(_palette.Sample(0.70f), 0.40f * k),
             WithAlpha(_palette.Sample(0.30f), 0f),
         };
-        MeshDraw.Radial(dl, tip, MeshDraw.WhiteUv(ctx.Time), WithAlpha(_palette.Sample(1f), 0.95f * k), 12, rr, cc, 0f, 1f, 0, 0f);
-        dl.AddCircleFilled(tip, Max(1.4f, width * 0.36f), Tint(_palette.Sample(1f), 0.95f * k, overridden));
+        var mb = MeshBuilder.Scratch;
+        mb.Radial(tip, WithAlpha(_palette.Sample(1f), 0.95f * k), 12, rr, cc, 0f, 1f, 0, 0f);
+        mb.Disc(tip, Max(1.4f, width * 0.36f), Tint(_palette.Sample(1f), 0.95f * k, overridden));
+        mb.Flush(ctx.Gpu);
     }
 
     public ReadOnlySpan<StrokeEmission> Emissions => Shed;

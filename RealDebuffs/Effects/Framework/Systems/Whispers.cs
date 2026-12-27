@@ -388,7 +388,7 @@ public sealed class ParticleWhisper : IParticleMaterial
 
     }
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 2f) return;

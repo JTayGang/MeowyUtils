@@ -1,37 +1,30 @@
-using System.Runtime.CompilerServices;
-
 namespace RealDebuffs.Effects.Framework;
 
-/// Collects triangles managed-side and hands them to ImGui in one go: Clear, add, Flush when Full and at the end.
+/// Flat translucent geometry authored on the CPU: strips, tents, vertex grids, triangles and radial pools, each vertex with its own colour.
+/// Clear, add, then Flush into a GPU batch; nothing here touches the ImGui draw list. Everything becomes paint rows (see GpuBatch.Paint).
 internal sealed class MeshBuilder
 {
-    /// Flush point. Well under MeshDraw.MaxMeshVerts so one primitive can always finish.
-    const int FlushAt = 48000;
-
     Vector2[] _pos = new Vector2[4096];
     uint[]    _col = new uint[4096];
-    ushort[]  _idx = new ushort[16384];
-    int _vn, _in;
+    int _vn;
+    GpuBatch.PaintRow[] _rows = new GpuBatch.PaintRow[4096];
+    int _rn;
 
-    public bool Full => _vn >= FlushAt;
+    /// For one-off shapes built and flushed in the same call.
+    public static readonly MeshBuilder Scratch = new();
 
     /// Vertices so far: the index the next vertex gets.
     public int Vertices => _vn;
 
-    public void Clear() { _vn = 0; _in = 0; }
+    public void Clear() { _vn = 0; _rn = 0; }
 
-    void Room(int verts, int idx)
+    /// Makes room for this many more vertices, so VertexReserved (no capacity test) is safe.
+    public void Reserve(int verts, int indices = 0)
     {
-        if (_vn + verts > _pos.Length)
-        {
-            int n = Math.Max(_pos.Length * 2, _vn + verts);
-            Array.Resize(ref _pos, n); Array.Resize(ref _col, n);
-        }
-        if (_in + idx > _idx.Length) Array.Resize(ref _idx, Math.Max(_idx.Length * 2, _in + idx));
+        if (_vn + verts <= _pos.Length) return;
+        int n = Math.Max(_pos.Length * 2, _vn + verts);
+        Array.Resize(ref _pos, n); Array.Resize(ref _col, n);
     }
-
-    /// Makes room for this many more vertices and indices, so the *Reserved calls (no capacity test) are safe.
-    public void Reserve(int verts, int idx) => Room(verts, idx);
 
     public int VertexReserved(Vector2 p, uint color)
     {
@@ -39,36 +32,138 @@ internal sealed class MeshBuilder
         return _vn++;
     }
 
-    /// One triangle. No capacity test: Reserve first.
-    public void TriReserved(int a, int b, int c)
+    void Row(Vector2 p, Vector2 d, float half, float skirt, uint c0, uint c1, bool gap)
     {
-        _idx[_in] = (ushort)a; _idx[_in + 1] = (ushort)b; _idx[_in + 2] = (ushort)c;
-        _in += 3;
+        if (_rn == _rows.Length) Array.Resize(ref _rows, _rn * 2);
+        _rows[_rn++] = new() { P = p, D = d, Half = half, Skirt = skirt, C0 = c0, C1 = c1, Gap = gap };
     }
 
-    /// Stitches rows x cols of reserved vertices (row-major from first) into quads. Reserve first.
+    void Segment(Vector2 a, uint ca, Vector2 b, uint cb, bool gap)
+    {
+        Vector2 d = b - a;
+        float len = d.Length();
+        Row((a + b) * 0.5f, len > 1e-4f ? d / len : Vector2.UnitX, len * 0.5f, 0f, ca, cb, gap);
+    }
+
+    /// One triangle of reserved vertices.
+    public void TriReserved(int a, int b, int c)
+    {
+        Segment(_pos[a], _col[a], _pos[b], _col[b], false);
+        Segment(_pos[c], _col[c], _pos[c], _col[c], true);
+    }
+
+    /// Stitches rows x cols of reserved vertices (row-major from first) into a sheet: one strip between each pair of rows.
     public void StitchGrid(int first, int rows, int cols)
     {
         for (int i = 0; i + 1 < rows; i++)
         {
-            int a0 = first + i * cols, b0 = a0 + cols;
-            for (int c = 0; c + 1 < cols; c++)
-                QuadReserved(a0 + c, a0 + c + 1, b0 + c, b0 + c + 1);
+            int a = first + i * cols, b = a + cols;
+            for (int c = 0; c < cols; c++) Segment(_pos[a + c], _col[a + c], _pos[b + c], _col[b + c], c == cols - 1);
         }
     }
 
-    /// The quad a b / c d as the two triangles (a, b, d) and (a, d, c). No capacity test: Reserve first.
-    public void QuadReserved(int a, int b, int c, int d)
+    /// A vertex grid given whole, (cols+1) x (rows+1) row-major; cells with no visible corner are skipped by the batch.
+    public void Grid(int cols, int rows, ReadOnlySpan<Vector2> pos, ReadOnlySpan<uint> col)
     {
-        ushort[] idx = _idx; int i = _in;
-        idx[i] = (ushort)a; idx[i + 1] = (ushort)b; idx[i + 2] = (ushort)d;
-        idx[i + 3] = (ushort)a; idx[i + 4] = (ushort)d; idx[i + 5] = (ushort)c;
-        _in = i + 6;
+        int stride = cols + 1;
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < stride; c++)
+            {
+                int a = r * stride + c, b = a + stride;
+                Segment(pos[a], col[a], pos[b], col[b], c == cols);
+            }
     }
 
-    public void Flush(ImDrawListPtr dl, Vector2 uv)
+    /// Soft-edged strip: a solid core (per-point half-width) fading to transparent over feather px.
+    public void Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> halfWidth, uint color, float feather)
     {
-        MeshDraw.Mesh(dl, _pos, _col, _idx, _vn, _in, uv);
+        if (normals.Length < pts.Length || halfWidth.Length < pts.Length || (color >> 24) == 0) return;
+        for (int k = 0; k < pts.Length; k++) Cross(pts[k], normals[k], Max(0f, halfWidth[k]), feather, color, k == pts.Length - 1);
+    }
+
+    /// Ribbon with a colour (so an alpha) per point, for light that varies along a strand.
+    public void Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> halfWidth, ReadOnlySpan<uint> colors, float feather)
+    {
+        if (normals.Length < pts.Length || halfWidth.Length < pts.Length || colors.Length < pts.Length) return;
+        for (int k = 0; k < pts.Length; k++) Cross(pts[k], normals[k], Max(0f, halfWidth[k]), feather, colors[k], k == pts.Length - 1);
+    }
+
+    /// No core: the colour on the line, falling linearly to nothing reach px either side.
+    public void Tent(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> reach, uint color)
+    {
+        if (normals.Length < pts.Length || reach.Length < pts.Length || (color >> 24) == 0) return;
+        for (int k = 0; k < pts.Length; k++) Cross(pts[k], normals[k], 0f, Max(0f, reach[k]), color, k == pts.Length - 1);
+    }
+
+    /// Tent with a colour and a reach per point.
+    public void Tent(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> reach, ReadOnlySpan<uint> colors)
+    {
+        if (normals.Length < pts.Length || reach.Length < pts.Length || colors.Length < pts.Length) return;
+        for (int k = 0; k < pts.Length; k++) Cross(pts[k], normals[k], 0f, Max(0f, reach[k]), colors[k], k == pts.Length - 1);
+    }
+
+    // normals may be longer than one (mitres), and stretch the core and the skirt alike
+    void Cross(Vector2 p, Vector2 normal, float half, float skirt, uint color, bool gap)
+    {
+        float len = normal.Length();
+        Row(p, len > 1e-4f ? normal / len : Vector2.UnitY, half * len, skirt * len, color, color, gap);
+    }
+
+    /// A straight line with a soft edge, as ImGui's AddLine drew it.
+    public void Line(Vector2 a, Vector2 b, uint color, float width)
+    {
+        Vector2 d = Dir(b - a);
+        Vector2 n = new(-d.Y, d.X);
+        float half = Max(0f, width * 0.5f - 0.5f);
+        Row(a, n, half, 1f, color, color, false);
+        Row(b, n, half, 1f, color, color, true);
+    }
+
+    /// A filled circle with a one-pixel soft edge.
+    public void Disc(Vector2 centre, float radius, uint color)
+    {
+        Span<float> rr = stackalloc float[1] { Max(0f, radius - 0.5f) };
+        Span<uint> cc = stackalloc uint[1] { color };
+        Radial(centre, color, Math.Clamp((int)radius + 8, 8, 24), rr, cc, 0f, 1f, 0, 0f);
+        Span<float> edge = stackalloc float[2] { Max(0f, radius - 0.5f), radius + 0.5f };
+        Span<uint> ec = stackalloc uint[2] { color, color & 0x00FFFFFFu };
+        Rings(centre, Math.Clamp((int)radius + 8, 8, 24), edge, ec, 0f, 1f, 0, 0f);
+    }
+
+    /// Soft radial blob: a centre plus one ring per ringRadius (innermost first); irregular wobbles slices.
+    public void Radial(Vector2 centre, uint centreCol, int segs, ReadOnlySpan<float> ringRadius, ReadOnlySpan<uint> ringColor,
+                       float rotation, float squashY, int seed, float irregular)
+    {
+        if (ringRadius.Length < 1 || segs < 3) return;
+        for (int j = 0; j <= segs; j++)
+            Segment(centre, centreCol, Rim(centre, j % segs, segs, ringRadius[0], rotation, squashY, seed, irregular), ringColor[0], j == segs);
+        Rings(centre, segs, ringRadius, ringColor, rotation, squashY, seed, irregular);
+    }
+
+    void Rings(Vector2 centre, int segs, ReadOnlySpan<float> ringRadius, ReadOnlySpan<uint> ringColor,
+               float rotation, float squashY, int seed, float irregular)
+    {
+        for (int r = 0; r + 1 < ringRadius.Length; r++)
+            for (int j = 0; j <= segs; j++)
+                Segment(Rim(centre, j % segs, segs, ringRadius[r], rotation, squashY, seed, irregular), ringColor[r],
+                        Rim(centre, j % segs, segs, ringRadius[r + 1], rotation, squashY, seed, irregular), ringColor[r + 1], j == segs);
+    }
+
+    static Vector2 Rim(Vector2 centre, int j, int segs, float radius, float rotation, float squashY, int seed, float irregular)
+    {
+        float wob = 1f + irregular * (Hash01(seed + j * 7919) * 2f - 1f) * 0.5f;
+        float a = rotation + Tau * j / segs, r = radius * wob;
+        return new(centre.X + Cos(a) * r, centre.Y + Sin(a) * r * squashY);
+    }
+
+    /// Hands everything collected to the batch, in the order it was added, and clears. A null or unready batch draws nothing.
+    public void Flush(GpuBatch? gpu)
+    {
+        if (gpu is { Ready: true } && _rn > 1)
+        {
+            gpu.Paint(_rows.AsSpan(0, _rn));
+            gpu.PlaceOnce();
+        }
         Clear();
     }
 
@@ -109,433 +204,10 @@ internal sealed class MeshBuilder
         }
     }
 
-    /// Soft-edged strip: a solid core (per-point half-width) fading to transparent over feather px.
-    public void Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> halfWidth, uint color, float feather)
-    {
-        int n = pts.Length;
-        if (n < 2 || normals.Length < n || halfWidth.Length < n || (color >> 24) == 0) return;
-        Ribbon(pts, normals, halfWidth, color, default, feather);
-    }
-
-    /// Ribbon with a colour (so an alpha) per point, for light that varies along a strand.
-    public void Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> halfWidth, ReadOnlySpan<uint> colors, float feather)
-    {
-        int n = pts.Length;
-        if (n < 2 || normals.Length < n || halfWidth.Length < n || colors.Length < n) return;
-        Ribbon(pts, normals, halfWidth, 0u, colors, feather);
-    }
-
-    // colors empty = every point takes color; clear spans between per-point colours draw nothing
-    void Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> halfWidth, uint color, ReadOnlySpan<uint> colors, float feather)
-    {
-        int n = pts.Length;
-        bool per = !colors.IsEmpty;
-        Room(n * 4, (n - 1) * 18);
-        int first = _vn, v = _vn;
-        Vector2[] P = _pos; uint[] C = _col;
-        for (int k = 0; k < n; k++)
-        {
-            Vector2 p = pts[k], nm = normals[k];
-            float hw = Max(0f, halfWidth[k]);
-            uint c = per ? colors[k] : color, edge = c & 0x00FFFFFFu;
-            P[v] = p - nm * (hw + feather); C[v] = edge; v++;
-            P[v] = p - nm * hw;             C[v] = c;    v++;
-            P[v] = p + nm * hw;             C[v] = c;    v++;
-            P[v] = p + nm * (hw + feather); C[v] = edge; v++;
-        }
-        _vn = v;
-
-        ushort[] I = _idx; int w = _in;
-        for (int k = 0; k + 1 < n; k++)
-        {
-            if (per && ((colors[k] | colors[k + 1]) >> 24) == 0) continue;
-            int a = first + k * 4, b = a + 4;
-            for (int q = 0; q < 3; q++)
-            {
-                I[w++] = (ushort)(a + q); I[w++] = (ushort)(a + q + 1); I[w++] = (ushort)(b + q + 1);
-                I[w++] = (ushort)(a + q); I[w++] = (ushort)(b + q + 1); I[w++] = (ushort)(b + q);
-            }
-        }
-        _in = w;
-    }
-
-    /// Cheaper strip: three vertices per point, alpha falling linearly to reach px either side.
-    public void Tent(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> reach, uint color)
-    {
-        int n = pts.Length;
-        if (n < 2 || normals.Length < n || reach.Length < n || (color >> 24) == 0) return;
-        Tent(pts, normals, reach, color, default);
-    }
-
-    /// Tent with a colour and a reach per point: a soft underlay whose strength follows the strand's own light.
-    public void Tent(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> reach, ReadOnlySpan<uint> colors)
-    {
-        int n = pts.Length;
-        if (n < 2 || normals.Length < n || reach.Length < n || colors.Length < n) return;
-        Tent(pts, normals, reach, 0u, colors);
-    }
-
-    void Tent(ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<float> reach, uint color, ReadOnlySpan<uint> colors)
-    {
-        int n = pts.Length;
-        bool per = !colors.IsEmpty;
-        Room(n * 3, (n - 1) * 12);
-        int first = _vn, v = _vn;
-        Vector2[] P = _pos; uint[] C = _col;
-        for (int k = 0; k < n; k++)
-        {
-            Vector2 p = pts[k];
-            Vector2 off = normals[k] * Max(0f, reach[k]);
-            uint c = per ? colors[k] : color, edge = c & 0x00FFFFFFu;
-            P[v] = p - off; C[v] = edge; v++;
-            P[v] = p;       C[v] = c;    v++;
-            P[v] = p + off; C[v] = edge; v++;
-        }
-        _vn = v;
-
-        ushort[] I = _idx; int w = _in;
-        for (int k = 0; k + 1 < n; k++)
-        {
-            if (per && ((colors[k] | colors[k + 1]) >> 24) == 0) continue;
-            int a = first + k * 3, b = a + 3;
-            I[w++] = (ushort)a;       I[w++] = (ushort)(a + 1); I[w++] = (ushort)(b + 1);
-            I[w++] = (ushort)a;       I[w++] = (ushort)(b + 1); I[w++] = (ushort)b;
-            I[w++] = (ushort)(a + 1); I[w++] = (ushort)(a + 2); I[w++] = (ushort)(b + 2);
-            I[w++] = (ushort)(a + 1); I[w++] = (ushort)(b + 2); I[w++] = (ushort)(b + 1);
-        }
-        _in = w;
-    }
-
     static Vector2 Dir(Vector2 d)
     {
         float l2 = d.LengthSquared();
         return l2 > 1e-8f ? d / Sqrt(l2) : default;
-    }
-}
-
-/// After PrimReserve, write exactly that many vertices and indices and advance the cursors.
-internal static unsafe partial class MeshDraw
-{
-    public const int MaxVerts = 512;
-    public static readonly Vector2[] P = new Vector2[MaxVerts];
-    public static readonly uint[]    C = new uint[MaxVerts];
-
-    static Vector2 _whiteUv;
-    static float   _whiteStamp = float.NaN;
-
-    /// UV of the font atlas' white pixel, refreshed each frame (the atlas can be rebuilt).
-    public static Vector2 WhiteUv(float frameTime)
-    {
-        if (frameTime != _whiteStamp)
-        {
-            _whiteUv = ImGui.GetFontTexUvWhitePixel();
-            // Nudge half a texel in so bilinear sampling sees only the 2x2 white block.
-            _whiteUv += ImGui.GetIO().Fonts.TexUvScale * 0.5f;
-            _whiteStamp = frameTime;
-        }
-        return _whiteUv;
-    }
-
-    // Batching: small draws in a run are staged and handed over in one ordered reservation; only mesh primitives between BeginBatch and EndBatch.
-    const int BatchVerts = 12_000, BatchIdx = 48_000;
-    static bool _batching;
-    static ImDrawVert* _bv;
-    static ushort* _bi;
-    static int _bn, _bin;
-
-    public static void BeginBatch()
-    {
-        if (_batching) return;
-        if (_bv == null)
-        {
-            _bv = (ImDrawVert*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(BatchVerts * sizeof(ImDrawVert)));
-            _bi = (ushort*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(BatchIdx * sizeof(ushort)));
-        }
-        _bn = _bin = 0; _batching = true;
-    }
-
-    /// Drops anything staged without drawing it (a frame that was cut short).
-    public static void AbortBatch() { _batching = false; _bn = _bin = 0; }
-
-    /// Hands everything staged to the draw list and goes back to drawing directly.
-    public static void EndBatch(ImDrawListPtr dl)
-    {
-        if (!_batching) return;
-        FlushBatch(dl);
-        _batching = false;
-    }
-
-    static void FlushBatch(ImDrawListPtr dl)
-    {
-        if (_bn == 0) return;
-        int probe = FrameProbe.Enter();
-        int vn = _bn, inn = _bin;
-        _bn = _bin = 0;
-        bool was = _batching; _batching = false;
-        Begin(dl, inn, vn, out ImDrawVert* v, out ushort* ix, out uint b);
-        Buffer.MemoryCopy(_bv, v, (long)vn * sizeof(ImDrawVert), (long)vn * sizeof(ImDrawVert));
-        AddDelta(_bi, ix, inn, unchecked((ushort)b));
-        End(dl, v, ix, vn, inn, b);
-        _batching = was;
-        FrameProbe.Leave(probe);
-    }
-
-    static bool Staged(ImDrawVert* v) => _bv != null && v >= _bv && v < _bv + BatchVerts;
-
-    static void Begin(ImDrawListPtr dl, int idxCount, int vtxCount,
-                              out ImDrawVert* v, out ushort* ix, out uint b)
-    {
-        if (_batching)
-        {
-            if (_bn + vtxCount > BatchVerts || _bin + idxCount > BatchIdx) FlushBatch(dl);
-            if (vtxCount <= BatchVerts && idxCount <= BatchIdx)
-            {
-                v = _bv + _bn; ix = _bi + _bin; b = (uint)_bn;
-                return;
-            }
-            // larger than the staging area: after the flush above, it goes straight to the draw list, still in order
-        }
-        FrameProbe.Reserve(vtxCount, idxCount);
-        dl.PrimReserve(idxCount, vtxCount);
-        ImDrawList* h = dl.Handle;
-        v = h->VtxWritePtr;
-        ix = h->IdxWritePtr;
-        b = h->VtxCurrentIdx;
-    }
-
-    static void End(ImDrawListPtr dl, ImDrawVert* v, ushort* ix, int vtxCount, int idxCount, uint b)
-    {
-        if (_batching && Staged(v))
-        {
-            _bn += vtxCount; _bin += idxCount;
-            return;
-        }
-        ImDrawList* h = dl.Handle;
-        h->VtxWritePtr = v + vtxCount;
-        h->IdxWritePtr = ix + idxCount;
-        h->VtxCurrentIdx = b + (uint)vtxCount;
-    }
-
-    /// dst[k] = src[k] + delta (16-bit wrap), a vector at a time.
-    static void AddDelta(ushort* src, ushort* dst, int n, ushort delta)
-    {
-        int k = 0;
-        if (Vector.IsHardwareAccelerated)
-        {
-            int w = Vector<ushort>.Count;
-            var d = new Vector<ushort>(delta);
-            for (; k <= n - w; k += w)
-                Unsafe.WriteUnaligned(dst + k, Unsafe.ReadUnaligned<Vector<ushort>>(src + k) + d);
-        }
-        for (; k < n; k++) dst[k] = unchecked((ushort)(src[k] + delta));
-    }
-
-    /// Draws the (cols+1) x (rows+1) vertex grid currently in P/C (row-major) as 2*cols*rows triangles.
-    public static void Grid(ImDrawListPtr dl, int cols, int rows, Vector2 uv)
-    {
-        int stride = cols + 1;
-        int vtx = stride * (rows + 1);
-        if (vtx > MaxVerts || cols < 1 || rows < 1) return;
-
-        int idxCount = cols * rows * 6;
-        Begin(dl, idxCount, vtx, out ImDrawVert* v, out ushort* ix, out uint b);
-
-        fixed (Vector2* p = P)
-        fixed (uint* c = C)
-        {
-            for (int i = 0; i < vtx; i++)
-            {
-                v[i].Pos = p[i];
-                v[i].Uv = uv;
-                v[i].Col = c[i];
-            }
-        }
-
-        ushort* w = ix;
-        for (int r = 0; r < rows; r++)
-        {
-            for (int c = 0; c < cols; c++)
-            {
-                ushort i0 = unchecked((ushort)(b + (uint)(r * stride + c)));
-                ushort i1 = unchecked((ushort)(i0 + 1));
-                ushort i2 = unchecked((ushort)(i0 + stride));
-                ushort i3 = unchecked((ushort)(i2 + 1));
-                w[0] = i0; w[1] = i1; w[2] = i3;
-                w[3] = i0; w[4] = i3; w[5] = i2;
-                w += 6;
-            }
-        }
-
-        End(dl, v, ix, vtx, idxCount, b);
-    }
-
-    /// Soft radial blob: a centre plus one ring per ringRadius (innermost first); irregular wobbles slices.
-    public static void Radial(ImDrawListPtr dl, Vector2 center, Vector2 uv, uint centerCol,
-                              int segs, ReadOnlySpan<float> ringRadius, ReadOnlySpan<uint> ringColor,
-                              float rotation, float squashY, int seed, float irregular)
-    {
-        int rings = ringRadius.Length;
-        int vtx = 1 + rings * segs;
-        if (rings < 1 || segs < 3 || vtx > MaxVerts) return;
-
-        int idxCount = segs * 3 + (rings - 1) * segs * 6;
-        Begin(dl, idxCount, vtx, out ImDrawVert* v, out ushort* ix, out uint b);
-
-        v[0].Pos = center; v[0].Uv = uv; v[0].Col = centerCol;
-        int n = 1;
-        for (int r = 0; r < rings; r++)
-        {
-            for (int j = 0; j < segs; j++)
-            {
-                float wob = 1f + irregular * (Hash01(seed + j * 7919) * 2f - 1f) * 0.5f;
-                float ang = rotation + Tau * j / segs;
-                float rad = ringRadius[r] * wob;
-                v[n].Pos = new(center.X + Cos(ang) * rad, center.Y + Sin(ang) * rad * squashY);
-                v[n].Uv = uv;
-                v[n].Col = ringColor[r];
-                n++;
-            }
-        }
-
-        ushort* w = ix;
-        // center fan into ring 0
-        for (int j = 0; j < segs; j++)
-        {
-            w[0] = unchecked((ushort)b);
-            w[1] = unchecked((ushort)(b + 1u + (uint)j));
-            w[2] = unchecked((ushort)(b + 1u + (uint)((j + 1) % segs)));
-            w += 3;
-        }
-        // ring k -> ring k+1 quads
-        for (int r = 0; r < rings - 1; r++)
-        {
-            uint a0 = b + 1u + (uint)(r * segs);
-            uint a1 = a0 + (uint)segs;
-            for (int j = 0; j < segs; j++)
-            {
-                int jn = (j + 1) % segs;
-                ushort p0 = unchecked((ushort)(a0 + (uint)j));
-                ushort p1 = unchecked((ushort)(a0 + (uint)jn));
-                ushort p2 = unchecked((ushort)(a1 + (uint)j));
-                ushort p3 = unchecked((ushort)(a1 + (uint)jn));
-                w[0] = p0; w[1] = p1; w[2] = p3;
-                w[3] = p0; w[4] = p3; w[5] = p2;
-                w += 6;
-            }
-        }
-
-        End(dl, v, ix, vtx, idxCount, b);
-    }
-
-    /// One quad with a color per corner (a-b-c-d in winding order).
-    public static void Quad(ImDrawListPtr dl, Vector2 uv,
-                            Vector2 a, uint ca, Vector2 b, uint cb, Vector2 c, uint cc, Vector2 d, uint cd)
-    {
-        Begin(dl, 6, 4, out ImDrawVert* v, out ushort* ix, out uint i);
-        v[0].Pos = a; v[0].Uv = uv; v[0].Col = ca;
-        v[1].Pos = b; v[1].Uv = uv; v[1].Col = cb;
-        v[2].Pos = c; v[2].Uv = uv; v[2].Col = cc;
-        v[3].Pos = d; v[3].Uv = uv; v[3].Col = cd;
-
-        ushort i0 = unchecked((ushort)i), i1 = unchecked((ushort)(i + 1)),
-               i2 = unchecked((ushort)(i + 2)), i3 = unchecked((ushort)(i + 3));
-        ix[0] = i0; ix[1] = i1; ix[2] = i2;
-        ix[3] = i0; ix[4] = i2; ix[5] = i3;
-        End(dl, v, ix, 4, 6, i);
-    }
-
-    /// One mesh must fit in a single draw command, whose indices are 16-bit.
-    public const int MaxMeshVerts = 60000;
-
-    static int[] _sparseMap   = new int[4096];
-    static int[] _sparseCells = new int[4096];
-
-    /// Draws only the visible cells of a vertex grid (all-transparent cells and untouched vertices are skipped).
-    public static void SparseGrid(ImDrawListPtr dl, int cols, int rows, Vector2[] pos, uint[] col, Vector2 uv)
-    {
-        int stride = cols + 1;
-        int nv = stride * (rows + 1);
-        if (cols < 1 || rows < 1 || nv > MaxMeshVerts || pos.Length < nv || col.Length < nv) return;
-
-        if (_sparseMap.Length < nv) _sparseMap = new int[nv];
-        if (_sparseCells.Length < cols * rows) _sparseCells = new int[cols * rows];
-        int[] map = _sparseMap, list = _sparseCells;
-        Array.Clear(map, 0, nv);  // 0 = unused, later the 1-based new index
-
-        // Pass 1: find the visible cells and mark (and count) the corners they touch.
-        int cells = 0, used = 0;
-        for (int r = 0; r < rows; r++)
-        {
-            for (int c = 0; c < cols; c++)
-            {
-                int i = r * stride + c;
-                if (((col[i] | col[i + 1] | col[i + stride] | col[i + stride + 1]) >> 24) == 0) continue;
-                list[cells++] = (i << 1) | ((r + c) & 1);
-                if (map[i] == 0)              { map[i] = 1;              used++; }
-                if (map[i + 1] == 0)          { map[i + 1] = 1;          used++; }
-                if (map[i + stride] == 0)     { map[i + stride] = 1;     used++; }
-                if (map[i + stride + 1] == 0) { map[i + stride + 1] = 1; used++; }
-            }
-        }
-        if (cells == 0) return;
-
-        Begin(dl, cells * 6, used, out ImDrawVert* v, out ushort* ix, out uint b);
-
-        // Pass 2: number the used vertices in order and write them.
-        fixed (Vector2* pp = pos)
-        fixed (uint* cp = col)
-        {
-            int n = 0;
-            for (int i = 0; i < nv; i++)
-            {
-                if (map[i] == 0) continue;
-                map[i] = ++n;
-                v->Pos = pp[i]; v->Uv = uv; v->Col = cp[i];
-                v++;
-            }
-        }
-        v -= used;
-
-        // Pass 3: two triangles per visible cell.
-        ushort* w = ix;
-        for (int k = 0; k < cells; k++)
-        {
-            int packed = list[k];
-            int i = packed >> 1;
-            ushort i0 = unchecked((ushort)(b + (uint)(map[i] - 1)));
-            ushort i1 = unchecked((ushort)(b + (uint)(map[i + 1] - 1)));
-            ushort i2 = unchecked((ushort)(b + (uint)(map[i + stride] - 1)));
-            ushort i3 = unchecked((ushort)(b + (uint)(map[i + stride + 1] - 1)));
-            if ((packed & 1) == 0) { w[0] = i0; w[1] = i1; w[2] = i3; w[3] = i0; w[4] = i3; w[5] = i2; }
-            else                   { w[0] = i0; w[1] = i1; w[2] = i2; w[3] = i1; w[4] = i3; w[5] = i2; }
-            w += 6;
-        }
-
-        End(dl, v, ix, used, cells * 6, b);
-    }
-
-    /// Draws a caller-built indexed triangle list (see MeshBuilder) with one reserve; keep it under MaxMeshVerts.
-    public static void Mesh(ImDrawListPtr dl, Vector2[] pos, uint[] col, ushort[] idx,
-                            int vtxCount, int idxCount, Vector2 uv)
-    {
-        if (vtxCount < 3 || idxCount < 3 || vtxCount > MaxMeshVerts
-            || pos.Length < vtxCount || col.Length < vtxCount || idx.Length < idxCount) return;
-
-        Begin(dl, idxCount, vtxCount, out ImDrawVert* v, out ushort* ix, out uint b);
-
-        fixed (Vector2* pp = pos)
-        fixed (uint* cp = col)
-        fixed (ushort* ip = idx)
-        {
-            for (int i = 0; i < vtxCount; i++)
-            {
-                v[i].Pos = pp[i]; v[i].Uv = uv; v[i].Col = cp[i];
-            }
-            for (int k = 0; k < idxCount; k++)
-                ix[k] = unchecked((ushort)(b + ip[k]));
-        }
-
-        End(dl, v, ix, vtxCount, idxCount, b);
     }
 }
 

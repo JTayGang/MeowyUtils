@@ -74,16 +74,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         public EyeStyle Style;
     }
 
-    /// Something drawn at some height down the tunnel: collected, sorted far to near, then drawn.
-    struct Thing
-    {
-        public float Height;
-        public ParticlePrimitive Particle;
-    }
-
-    static readonly Comparison<Thing> FarToNear = (a, b) => a.Height.CompareTo(b.Height);
-
-    readonly TunnelFlight _tunnel = new(FarHeight, NearHeight);
+    readonly TunnelDrift _drift = new(FarHeight, NearHeight, capacity: 256);
     readonly StrandPath[] _streamer = new StrandPath[StreamerCount];
     readonly StrandPath[] _ring = new StrandPath[RingCount], _ringA = new StrandPath[RingCount], _ringB = new StrandPath[RingCount];
     readonly StrandPath[] _gate = new StrandPath[GateRings];
@@ -97,7 +88,6 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
 
     readonly Sprite[] _stare = new Sprite[MaxStare];
     int _stareCount;
-    readonly List<Thing> _things = new(256);
 
     Vision _v;
     VisionKind _lastKind;
@@ -163,7 +153,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         // After the flash and the dark, the tunnel materializes out of nothing.
         _appear = Smooth((tq - 0.15f) / 0.70f);
         float speed = SpeedNow(in f);
-        _tunnel.Advance(Max(0f, step), CruiseSpeed * _cruise * speed);
+        _drift.Flight.Advance(Max(0f, step), CruiseSpeed * _cruise * speed);
         _roll = _baseAngle + _spin * f.Age + _jump * _rollKick + _twistCarry + _twistNow;
         float lenMul = Math.Clamp(0.55f + 0.45f * Pow(Max(speed, 0.01f), 0.6f), 0.5f, 3f);
 
@@ -180,12 +170,11 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         EmitShock(scene);
         EmitGate(scene);
 
-        _things.Clear();
+        _drift.Clear();
         CollectGloom();
         CollectSpecks();
         CollectEyes(tq);
-        _things.Sort(FarToNear);
-        foreach (var t in _things) scene.AddParticle(t.Particle);
+        _drift.Submit(scene);
 
         EmitVisionEyes(scene);
     }
@@ -202,11 +191,11 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         _twistCarry = _twistNow = 0f; _slips = 0;
 
         // Where each thing starts along the tunnel, evenly spread; laps then re-roll their lanes.
-        Spread(_streamerAt, seed + 100); Spread(_ringAt, seed + 200); Spread(_eyeAt, seed + 300);
-        Spread(_orbAt, seed + 400); Spread(_clusterAt, seed + 500); Spread(_specAt, seed + 600); Spread(_gloomAt, seed + 700);
-        _tunnel.Travel = Hash01(seed + 12) * _tunnel.Length;
+        _drift.Spread(_streamerAt, seed + 100); _drift.Spread(_ringAt, seed + 200); _drift.Spread(_eyeAt, seed + 300);
+        _drift.Spread(_orbAt, seed + 400); _drift.Spread(_clusterAt, seed + 500); _drift.Spread(_specAt, seed + 600); _drift.Spread(_gloomAt, seed + 700);
+        _drift.Flight.Travel = Hash01(seed + 12) * _drift.Flight.Length;
 
-        _field.Begin(seed, _tunnel.Length);
+        _field.Begin(seed, _drift.Flight.Length);
         _field.RibAt = _ringAt;
         _flashes.Begin(seed, HashRange(seed + 6, FirstVisionMin, FirstVisionMax));
         _heart.Begin(seed, 0.32f);
@@ -215,12 +204,6 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         _vEnded = _resumeAt = -100f;
         _tqPrev = 0f;
         _stress = 0.12f;
-    }
-
-    void Spread(float[] offsets, int seed)
-    {
-        for (int i = 0; i < offsets.Length; i++)
-            offsets[i] = _tunnel.Length * (i + Hash01(seed + i * 17)) / offsets.Length;
     }
 
     /// The fall in multiples of cruising speed: the cast rushes in and slows; an apparition can stop it or tear it forward.
@@ -437,7 +420,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
     {
         ref readonly CastFrame f = ref _f;
         var t = _field;
-        t.Flight = _tunnel; t.Cam = _view.Cam; t.Size = f.Size; t.Px = f.Px; t.Short = f.Short; t.Time = f.Time; t.Age = f.Age;
+        t.Flight = _drift.Flight; t.Cam = _view.Cam; t.Size = f.Size; t.Px = f.Px; t.Short = f.Short; t.Time = f.Time; t.Age = f.Age;
         t.Swirl = _swirl; t.Roll = _roll; t.FlightSpeed = CruiseSpeed * _cruise * speed;
         // The walls breathe with the pulse, flinch at a lurch, and draw one slow breath in when the fall stops.
         float inhale = _v.Kind is VisionKind.Stare or VisionKind.GreatEye ? 0.022f * _env * (0.5f + 0.5f * Sin((f.Age - _v.Start) * 2.1f - 1.57f)) : 0f;
@@ -458,8 +441,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
     }
 
     /// Fades a thing in out of the far dark and out again before it passes the lens.
-    static float DepthFade(float near, float inEnd = 0.18f, float outStart = 0.84f)
-        => Smooth(near / inEnd) * (1f - Smooth((near - outStart) / (1f - outStart)));
+    static float DepthFade(float near, float inEnd = 0.18f, float outStart = 0.84f) => TunnelDrift.DepthFade(near, inEnd, outStart);
 
     /// Keeps the middle of the screen, where you are playing, clear.
     float CenterFade(Vector2 at, float inner = 0.20f, float span = 0.16f)
@@ -481,8 +463,8 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         for (int i = 0; i < StreamerCount; i++)
         {
             bool hero = i < HeroStreamers;
-            float hu = _tunnel.HeightOf(_streamerAt[i], out int lap);
-            float near = _tunnel.Near(hu);
+            float hu = _drift.Flight.HeightOf(_streamerAt[i], out int lap);
+            float near = _drift.Flight.Near(hu);
             int s = _seed + 1000 + i * 7919 + lap * 104729;
 
             float fade = DepthFade(near, 0.14f, 0.80f);
@@ -529,8 +511,8 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
 
         for (int r = 0; r < RingCount; r += 2)  // the tunnel already lips every rib; glow on every other ring is plenty
         {
-            float hu = _tunnel.HeightOf(_ringAt[r], out int lap);
-            float near = _tunnel.Near(hu);
+            float hu = _drift.Flight.HeightOf(_ringAt[r], out int lap);
+            float near = _drift.Flight.Near(hu);
             int s = _seed + 2000 + r * 7919 + lap * 104729;
             float appear = Smooth((tq - 0.30f - 0.18f * r) / 0.70f);
             float fade = DepthFade(near, 0.18f, 0.80f) * appear;
@@ -614,15 +596,13 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         ref readonly CastFrame f = ref _f;
         for (int i = 0; i < GloomCount; i++)
         {
-            float hu = _tunnel.HeightOf(_gloomAt[i], out int lap);
-            float near = _tunnel.Near(hu);
-            int s = _seed + 7000 + i * 7919 + lap * 104729;
+            _drift.Ride(_gloomAt, i, _seed + 7000, out float hu, out float near, out int s);
             Vector2 at = Place(HashRange(s + 1, 520f, 900f) * f.Px, Hash01(s + 2) * Tau, hu * f.Px, out float scale);
 
             float k = f.Alpha * _appear * DepthFade(near, 0.25f, 0.85f) * CenterFade(at, 0.25f, 0.20f) * 0.55f;
             if (k < 0.02f) continue;
 
-            AddThing(hu, new ParticlePrimitive
+            _drift.Add(hu, new ParticlePrimitive
             {
                 Position = at, Size = HashRange(s + 3, 150f, 280f) * f.Px * scale * 0.6f, AgeRatio = 0.45f, Brightness = k,
                 Seed = s, Role = PrimitiveRole.Miasma, Rotation = Hash01(s + 4) * Tau, ColorOverride = f.Color,
@@ -636,15 +616,13 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         ref readonly CastFrame f = ref _f;
         for (int i = 0; i < SpeckCount; i++)
         {
-            float hu = _tunnel.HeightOf(_specAt[i], out int lap);
-            float near = _tunnel.Near(hu);
-            int s = _seed + 8000 + i * 7919 + lap * 104729;
+            _drift.Ride(_specAt, i, _seed + 8000, out float hu, out float near, out int s);
             Vector2 at = Place(HashRange(s + 1, 120f, 900f) * f.Px, Hash01(s + 2) * Tau, hu * f.Px, out float scale);
 
             float k = f.Alpha * _appear * DepthFade(near, 0.10f, 0.90f) * CenterFade(at, 0.16f, 0.14f) * HashRange(s + 3, 0.30f, 0.80f) * Fog(near);
             if (k < 0.02f) continue;
 
-            AddThing(hu, new ParticlePrimitive
+            _drift.Add(hu, new ParticlePrimitive
             {
                 Position = at, Size = HashRange(s + 5, 1.8f, 4.2f) * f.Px * scale, AgeRatio = 0.5f, Brightness = k,
                 Seed = s, Role = PrimitiveRole.Mote, ColorOverride = f.Color,
@@ -663,8 +641,8 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
     void LaneEye(int lane, bool orb, float tq)
     {
         ref readonly CastFrame f = ref _f;
-        float hu = _tunnel.HeightOf(orb ? _orbAt[lane] : _eyeAt[lane], out int lap);
-        float near = _tunnel.Near(hu);
+        float hu = _drift.Flight.HeightOf(orb ? _orbAt[lane] : _eyeAt[lane], out int lap);
+        float near = _drift.Flight.Near(hu);
         if (near < 0.04f || near > 0.98f) return;
 
         int s = _seed + (orb ? 9000 : 4000) + lane * 7919 + lap * 104729;
@@ -684,7 +662,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         // Turned along the way round the tunnel, never upside down, rocking a little.
         float roll = orb ? 0f : WallTilt(at, AxisAt(hu), 0.40f) + 0.2f * Sin(f.Age * 0.6f + lane);
 
-        AddThing(hu, new ParticlePrimitive
+        _drift.Add(hu, new ParticlePrimitive
         {
             Position = at, Size = size, AgeRatio = 0.5f, Brightness = k, Seed = s, Role = PrimitiveRole.Eye,
             Variant = ParticleEye.Held(open, style, Hash01(s + 12) < 0.5f, Haze(near), _env), Rotation = roll, ColorOverride = f.Color,
@@ -695,8 +673,8 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
     void LaneCluster(int lane, float tq)
     {
         ref readonly CastFrame f = ref _f;
-        float hu0 = _tunnel.HeightOf(_clusterAt[lane], out int lap);
-        if (_tunnel.Near(hu0) < 0.04f) return;
+        float hu0 = _drift.Flight.HeightOf(_clusterAt[lane], out int lap);
+        if (_drift.Flight.Near(hu0) < 0.04f) return;
 
         int s = _seed + 11000 + lane * 7919 + lap * 104729;
         float radial = HashRange(s + 1, 300f, 560f) * f.Px, theta = Hash01(s + 2) * Tau;
@@ -707,7 +685,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         {
             int ms = s + 100 + m * 53;
             float hu = hu0 + HashRange(ms + 1, -90f, 90f);
-            float near = _tunnel.Near(hu);
+            float near = _drift.Flight.Near(hu);
             if (near < 0.04f || near > 0.98f) continue;
 
             // Spread across the clump evenly (a jittered golden-angle spiral) so they clump but don't stack.
@@ -722,7 +700,7 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
             // They wake one after another as the clump comes on.
             float open = Smooth((near - 0.30f - 0.05f * m) / 0.08f) * (1f - SyncBlink(f.Age));
             open = Max(open * (1f - Blink(f.Age, ms)), _staring * 0.95f);
-            AddThing(hu, new ParticlePrimitive
+            _drift.Add(hu, new ParticlePrimitive
             {
                 Position = at, Size = size, AgeRatio = 0.5f, Brightness = k, Seed = ms, Role = PrimitiveRole.Eye,
                 Variant = ParticleEye.Held(open, Hash01(ms + 5) < 0.3f ? EyeStyle.Bloodshot : EyeStyle.Watcher, Hash01(ms + 7) < 0.5f, Haze(near), _env),
@@ -770,9 +748,6 @@ public sealed class HysteriaEffect : SceneEffect, IHasSwappableSlots
         float l2 = r.LengthSquared();
         return l2 < 1f ? 0f : -max * 2f * r.X * r.Y / l2;
     }
-
-    void AddThing(float height, in ParticlePrimitive p) => _things.Add(new() { Height = height, Particle = p });
-
 
     void EmitAtmosphere(EffectScene scene, float beat)
     {
@@ -954,7 +929,7 @@ public sealed class StrokeWisp : IStrokeMaterial
     static readonly LightStrand Strand = new();
     static readonly MeshBuilder Mb = new();
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         float alpha = s.Brightness * ctx.Alpha;
@@ -1038,7 +1013,7 @@ public sealed class StrokeWisp : IStrokeMaterial
             Mb.Ribbon(pts, nrm, half, col, 0.8f * px);
         }
 
-        Mb.Flush(dl, MeshDraw.WhiteUv(ctx.Time));
+        Mb.Flush(ctx.Gpu);
     }
 
     static readonly Vector2[] TwinPts = new Vector2[LightStrand.MaxSamples];

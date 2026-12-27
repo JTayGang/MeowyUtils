@@ -20,7 +20,7 @@ public abstract class CoatMatter
     internal virtual void Seed(Coat c) { }
     internal virtual void Tick(Coat c, float h) { }
     internal virtual void Emit(EffectScene scene, Coat c, float time) { }
-    internal abstract void Draw(ImDrawListPtr dl, Coat c, float alpha, in MaterialContext ctx);
+    internal abstract void Draw(Coat c, float alpha, in MaterialContext ctx);
 }
 
 /// Water, blood, slime: a film that clings, runs, pools, hangs as a drop on a thinning neck and lets go.
@@ -193,7 +193,7 @@ public sealed class LiquidMatter : CoatMatter
     }
 
     /// A string between two hosts: a lit tube along a drooping curve, thinnest in the middle where it is stretched.
-    internal void DrawFilament(ImDrawListPtr dl, in CoatSet.Bridge br, Vector2[] pts, float alpha, in MaterialContext ctx)
+    internal void DrawFilament(in CoatSet.Bridge br, Vector2[] pts, float alpha, in MaterialContext ctx)
     {
         const int N = 14;
         Vector2 mid = (br.Pa + br.Pb) * 0.5f + new Vector2(0f, br.Sag * 2f);  // a quadratic curve peaks halfway to its control point
@@ -214,7 +214,7 @@ public sealed class LiquidMatter : CoatMatter
             gpu.AddRibbonRow(new GpuBatch.RibbonRow { P = pts[i], D = n, Wl = r, Wr = r, Alpha = alpha, Dark = 1f });
         }
         gpu.EndRibbon();
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
     }
 
     /// True if a pendant of this chart or of charts a few places either side in the stroke hangs within r of the point.
@@ -261,14 +261,14 @@ public sealed class LiquidMatter : CoatMatter
         }
     }
 
-    internal override void Draw(ImDrawListPtr dl, Coat c, float alpha, in MaterialContext ctx)
+    internal override void Draw(Coat c, float alpha, in MaterialContext ctx)
     {
         if (c.V > 1) return;  // a chart is drawn by its host, in the host's own passes
         float a = Min(1f, alpha * ctx.Alpha);
         var skin = new Skin { L = _liq, Alpha = a * c.Opt.Skin };
-        CoatDraw.Band(dl, c, ref skin, in ctx);
+        CoatDraw.Band(c, ref skin, in ctx);
         var film = new Film { L = _liq, Alpha = a };
-        CoatDraw.Band(dl, c, ref film, in ctx);
+        CoatDraw.Band(c, ref film, in ctx);
     }
 
     // A thin glossy layer over the whole strand, whichever way it faces: what makes it read as wet.
@@ -408,13 +408,13 @@ public sealed class FlameMatter : CoatMatter
         }
     }
 
-    internal override void Draw(ImDrawListPtr dl, Coat c, float alpha, in MaterialContext ctx)
+    internal override void Draw(Coat c, float alpha, in MaterialContext ctx)
     {
         float a = Min(1f, alpha * ctx.Alpha);
         var soot = new Soot { Alpha = a };
-        CoatDraw.Band(dl, c, ref soot, in ctx);
+        CoatDraw.Band(c, ref soot, in ctx);
         var glow = new Glow { Alpha = a, Ramp = _ramp };
-        CoatDraw.Band(dl, c, ref glow, in ctx);
+        CoatDraw.Band(c, ref glow, in ctx);
     }
 
     struct Soot : IBand
@@ -477,10 +477,10 @@ public sealed class GranularMatter : CoatMatter
         }
     }
 
-    internal override void Draw(ImDrawListPtr dl, Coat c, float alpha, in MaterialContext ctx)
+    internal override void Draw(Coat c, float alpha, in MaterialContext ctx)
     {
         var band = new Bank { Alpha = Min(1f, alpha * ctx.Alpha) };
-        CoatDraw.Band(dl, c, ref band, in ctx);
+        CoatDraw.Band(c, ref band, in ctx);
     }
 
     struct Bank : IBand

@@ -178,10 +178,10 @@ public sealed class Coat
         return Face[i];
     }
 
-    public void Draw(ImDrawListPtr dl, float alpha, in MaterialContext ctx)
+    public void Draw(float alpha, in MaterialContext ctx)
     {
-        Matter.Draw(dl, this, alpha, in ctx);
-        Set.DrawBridges(this, dl, alpha, in ctx);
+        Matter.Draw(this, alpha, in ctx);
+        Set.DrawBridges(this, alpha, in ctx);
     }
 
     /// Mean film thickness (px) over the stretch of a strand from arcFrom to arcTo (a one-sector coat).
@@ -819,12 +819,12 @@ internal sealed class CoatSet
 
     static readonly Vector2[] Pts = new Vector2[16];
 
-    internal void DrawBridges(Coat a, ImDrawListPtr dl, float alpha, in MaterialContext ctx)
+    internal void DrawBridges(Coat a, float alpha, in MaterialContext ctx)
     {
         for (int s = 0; s < MaxBridges; s++)
         {
             ref readonly var br = ref Br[s];
-            if (br.Live && br.A == a) ((LiquidMatter)a.Matter).DrawFilament(dl, in br, Pts, Min(1f, alpha * ctx.Alpha), in ctx);
+            if (br.Live && br.A == a) ((LiquidMatter)a.Matter).DrawFilament(in br, Pts, Min(1f, alpha * ctx.Alpha), in ctx);
         }
     }
 

@@ -463,7 +463,7 @@ public sealed class StrokeSigil : IStrokeMaterial
     public string[] NaturalLanguageWords { get; }
 
     static readonly LightStrand Strand = new();
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         if (!s.Visible(in ctx, out float alpha, out float reveal)) return;
@@ -542,7 +542,7 @@ public sealed class StrokeGlow : IStrokeMaterial
     public string[] NaturalLanguageWords { get; }
 
     static readonly LightStrand Strand = new();
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var path = s.Path;
         float alpha = s.Brightness * ctx.Alpha;

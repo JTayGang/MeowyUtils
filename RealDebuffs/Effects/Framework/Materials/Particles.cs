@@ -24,7 +24,7 @@ public sealed class ParticleFlake : IParticleMaterial
     static readonly uint Scale = Pack(0.16f, 0.15f, 0.16f);
     static readonly uint Metal = Pack(0.78f, 0.74f, 0.68f);
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.3f || ctx.Gpu?.Fx is not { } fx) return;
@@ -78,7 +78,7 @@ public sealed class ParticleFibre : IParticleMaterial
 
     const int Segments = 3;
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.5f || ctx.Gpu?.Fx is not { } fx) return;
@@ -141,7 +141,7 @@ public sealed class ParticleFibre : IParticleMaterial
 }
 
 /// Base for liquid particles (water, blood, slime): a GoopDraw drop shaded by its LiquidSpec, dripping as its viscosity dictates.
-public abstract class ParticleGoop : IParticleMaterial, ICoatMatter, IBatchedParticleMaterial
+public abstract class ParticleGoop : IParticleMaterial, ICoatMatter
 {
     static readonly StrokeEmission[] Coat = { StrokeEmission.Coated(PrimitiveRole.Goop) };
     LiquidMatter? _matter;
@@ -156,8 +156,8 @@ public abstract class ParticleGoop : IParticleMaterial, ICoatMatter, IBatchedPar
 
     public Liquid Liquid { get; }
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx) =>
-        GoopDraw.Draw(dl, in p, Liquid, in ctx);
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx) =>
+        GoopDraw.Draw(in p, Liquid, in ctx);
 
     public ReadOnlySpan<StrokeEmission> Emissions => Coat;
 
@@ -217,7 +217,7 @@ public sealed class ParticleEmber : IParticleMaterial, ICoatMatter
     public string Name => _name;
     public string[] NaturalLanguageWords { get; }
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.5f) return;
@@ -255,7 +255,7 @@ public sealed class ParticleCinder : IParticleMaterial
     public string Name => "particle.cinder";
     public string[] NaturalLanguageWords { get; } = { "cinder", "cinders", "ash", "ashes" };
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.2f) return;
@@ -291,7 +291,7 @@ public sealed class ParticleSpark : IParticleMaterial
 
     static readonly uint Gold  = Pack(1.00f, 0.78f, 0.32f);
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         if (p.Brightness <= 0.005f || p.Size <= 0.3f) return;
 
@@ -432,7 +432,7 @@ public sealed class ParticlePuff : IParticleMaterial
             && float.IsFinite(quadPx) && quadPx > 0f && float.IsFinite(p.Rotation);
     }
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         ref readonly Look L = ref _look;
@@ -447,10 +447,13 @@ public sealed class ParticlePuff : IParticleMaterial
 
         if (L.Ramp is { } ramp)
         {
-            if (p.Volume != null && ctx.Gpu is { FogVolReady: true } gv && DrawFogVolume(dl, gv, p.Volume, ramp)) return;
+            if (p.Volume != null && ctx.Gpu is { FogVolReady: true } gv && DrawFogVolume(gv, p.Volume, ramp)) return;
             float squash = p.Variant > 0 ? p.Variant * 0.01f : L.Squash;
             // The volume and atlas are both GPU paths. Atlas exhaustion or device loss skips this billow rather than drawing it on CPU.
-            TryDrawFogTile(dl, in p, in ctx, ramp, radius, alpha, squash, L.Irregular, ctx.Time, L.FogStyle);
+            if (FogPlan.UsesAtlas(p.Owner)) { TryDrawFogTile(in p, in ctx, ramp, radius, alpha, squash, L.Irregular, ctx.Time, L.FogStyle); return; }
+            // Every other owner's ramp billow is a smoke sprite in the Fx layer, coloured along the ramp as it ages.
+            ctx.Gpu?.Fx?.Sprite(FxSprite.Smoke, p.DrawPos, new(radius * 1.35f, radius * 1.35f * squash), WithAlpha(ramp.Sample(Lerp(0.80f, 0.20f, Smooth(age))), Saturate(alpha * 1.5f)), p.Seed,
+                                rotation: (Hash01(p.Seed + 9) - 0.5f) * 1.2f);
             return;
         }
 
@@ -462,7 +465,7 @@ public sealed class ParticlePuff : IParticleMaterial
     }
 
     /// Registers the billow's slab with the batch (the ramp's four stops become its colours) and, for the first billow of the frame, puts the slab's image in the draw list. If the volume path cannot be used, Draw tries the GPU fog atlas.
-    static bool DrawFogVolume(ImDrawListPtr dl, GpuBatch gpu, FogVolumeParams vol, Palette ramp)
+    static bool DrawFogVolume(GpuBatch gpu, FogVolumeParams vol, Palette ramp)
     {
         int slot = gpu.FogSlabSlot(vol);
         if (slot < 0)
@@ -474,21 +477,21 @@ public sealed class ParticlePuff : IParticleMaterial
             slot = gpu.AddFogSlab(vol);
             if (slot < 0) return false;
         }
-        if (gpu.TakeFogSlabPlace(slot)) gpu.PlaceFogSlab?.Invoke(dl, slot);
+        if (gpu.TakeFogSlabPlace(slot)) gpu.Surface?.FogSlab(slot);
         return true;
     }
 
-    static bool TryDrawFogTile(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx, Palette ramp,
+    static bool TryDrawFogTile(in ParticlePrimitive p, in MaterialContext ctx, Palette ramp,
                                float radius, float alpha, float squash, float irregular, float time, int fogStyle)
     {
         // The detailed atlas is scoped to the built-in Amnesia and Charm fog materials.
-        if (p.Owner is not (DebuffKind.Amnesia or DebuffKind.Charm)) return false;
+        if (!FogPlan.UsesAtlas(p.Owner)) return false;
         var gpu = ctx.Gpu;
-        if (gpu is not { Ready: true, FogReady: true } || gpu.PlaceFogTile is not { } place) return false;
+        if (gpu is not { Ready: true, FogReady: true, Surface: { } surface }) return false;
         if (!(alpha > 0f) || !(radius > 0f) || !float.IsFinite(alpha) || !float.IsFinite(radius)
             || !float.IsFinite(squash) || squash < 0.01f || !float.IsFinite(irregular) || !float.IsFinite(time) || !float.IsFinite(p.Rotation))
             return false;
-        if (gpu.EnsureFog is not { } ensure || !ensure()) return false;
+        if (!surface.EnsureFogAtlas()) return false;
 
         float cosR = Cos(p.Rotation), sinR = Sin(p.Rotation);
         // Bounded per-billow offsets keep float32 precision intact at arbitrarily large session times.
@@ -547,7 +550,7 @@ public sealed class ParticlePuff : IParticleMaterial
             Vector2 p2 = center + rx * patch.Z + ry * patch.Y;
             Vector2 p3 = center + rx * patch.Z + ry * patch.W;
             Vector2 p4 = center + rx * patch.X + ry * patch.W;
-            place(dl, slot, p1, p2, p3, p4, col);
+            surface.FogTile(slot, p1, p2, p3, p4, col);
         }
         return true;
     }
@@ -586,7 +589,7 @@ public sealed class ParticleRune : IParticleMaterial
     const int MaxPts = 24;
     static readonly Vector2[] Pts = new Vector2[MaxPts];
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 2f) return;
@@ -673,7 +676,7 @@ public sealed class ParticleMote : IParticleMaterial
     // Past this radius (at 1080p) a mote is drawn as a soft disc instead of a point of light.
     const float BokehFrom = 11f;
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.004f || p.Size <= 0.4f) return;

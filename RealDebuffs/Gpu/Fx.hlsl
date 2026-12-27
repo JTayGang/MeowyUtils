@@ -605,6 +605,110 @@ float4 PSShard(V i) : SV_Target
 
 // ---------------------------------------------------------------- full-screen styles
 
+// ---- afflictions ----
+
+float SMin(float a, float b, float k) { float h = saturate(0.5 + 0.5 * (b - a) / k); return lerp(b, a, h) - k * h * (1.0 - h); }
+// 1 over the hotbar (bottom middle), which whatever covers the screen has to leave readable
+float Hotbar(float2 px) { return smoothstep(0.80, 0.90, px.y * Screen.w) * smoothstep(0.32, 0.22, abs(px.x * Screen.z - 0.5)); }
+
+float4 StoneSkin(float2 px, float grow, float seed, float3 tint, float alpha)
+{
+    float s = min(Screen.x, Screen.y);
+    float e = min(min(px.x, Screen.x - px.x), min(px.y, Screen.y - px.y)) / s;
+    float2 uv = px / s + seed * 0.0371;
+    float4 n = Noise4(uv * 0.8), f = Noise4(uv * 3.3);
+    float reach = e + (n.r - 0.5) * 0.15 + (f.g - 0.5) * 0.08;
+    float front = grow * 0.20 - 0.03;
+    float cover = smoothstep(front + 0.004, front - 0.004, reach);
+    float dust = smoothstep(front + 0.07, front, reach) * (1.0 - cover) * (0.4 + 0.6 * f.r) * saturate(grow * 6.0);
+    float2 warp = (f.rg - 0.5) * 0.045;                                   // ragged facets, not round pebbles
+    float c = Noise4(uv * 0.85 + warp).b;
+    float2 grad = float2(Noise4((px + float2(4, 0)) / s * 0.85 + seed * 0.0315 + warp).b - c, Noise4((px + float2(0, 4)) / s * 0.85 + seed * 0.0315 + warp).b - c);
+    float relief = saturate(0.55 + dot(grad, float2(-3.6, -5.0)) + (f.r - 0.5) * 0.60 + (n.g - 0.5) * 0.70);
+    float crack = smoothstep(0.72, 0.95, c + (f.g - 0.5) * 0.14);
+    float fresh = smoothstep(front - 0.035, front, reach);                 // the newest stone is pale
+    float3 rock = tint * (0.16 + 0.95 * relief * relief) * (1.0 - 0.72 * crack) * (1.0 + 0.9 * fresh);
+    rock *= 0.40 + 0.60 * smoothstep(0.0, 0.11, e);
+    float k = cover * alpha * 0.97 * (1.0 - 0.75 * Hotbar(px));
+    float kd = dust * alpha * 0.30;
+    return float4(rock * k + tint * 0.55 * kd, k + kd * (1.0 - k));
+}
+
+float4 Drained(float2 px, float amount, float sag, float alpha)
+{
+    float2 q = (px - Screen.xy * 0.5) / (Screen.xy * 0.5);
+    float edge = saturate(length(q) * 0.90 - 0.22);
+    edge *= 1.0 - 0.8 * Hotbar(px);
+    float k = alpha * saturate(amount * (0.55 + 0.45 * edge));
+    if (Misc.y < 0.5) return float4(float3(0.012, 0.012, 0.014) * k * edge, k * edge);
+    float drag = sag * 34.0 * edge * Screen.y / 1080.0;
+    float lod = 0.2 + 2.6 * edge;
+    float3 s = Scene(px, lod) * 0.50 + Scene(px - float2(0, drag), lod + 0.6) * 0.30 + Scene(px - float2(0, drag * 2.3), lod + 1.2) * 0.20;
+    float l = Luma(s);
+    s = lerp(s, l * float3(0.90, 0.93, 0.99), 0.92);
+    s *= 1.0 - edge * 0.55;
+    return float4(s * k, k);
+}
+
+// signed distance (px, negative inside) to the liquid: a sheet along the top, its drips, and the standing pool
+float GooField(float2 px, float grow, float pool)
+{
+    float unit = Screen.y / 1080.0, t = Misc.x;
+    float x = px.x / unit;
+    float base = Screen.y * 0.040 * grow * saturate(0.25 + 1.6 * Noise4(float2(x / 610.0, 0.37)).r);
+    float d = px.y - base;
+    float cell = 118.0;
+    float first = floor(x / cell);
+    for (int k = -1; k <= 1; k++)
+    {
+        float id = first + k;
+        float h = Hash(float2(id, 3.0));
+        if (h < 0.34) continue;
+        float cx = (id + 0.25 + 0.5 * Hash(float2(id, 11.0))) * cell * unit;
+        float r = (6.0 + 13.0 * Hash(float2(id, 17.0))) * unit;
+        float len = Screen.y * (0.025 + 0.22 * pow(Hash(float2(id, 23.0)), 2.0)) * grow * (0.88 + 0.12 * sin(t * 0.45 + id * 2.1));
+        float tip = base + len;
+        float along = clamp(px.y, 0.0, tip);
+        float neck = r * lerp(0.95, 0.42, saturate(along / max(tip, 1.0)));      // thins as it stretches
+        float drip = length(px - float2(cx, along)) - neck;
+        float bead = length(px - float2(cx, tip)) - r * 0.82;
+        d = SMin(d, SMin(drip, bead, 7.0 * unit), 18.0 * unit);
+    }
+    if (pool > 0.001)
+    {
+        float surf = Screen.y * (1.0 - pool * grow) + (9.0 * sin(x / 150.0 + t * 0.7) + 5.0 * sin(x / 61.0 - t * 1.1) + 26.0 * (Noise4(float2(x / 900.0 + t * 0.006, 0.71)).r - 0.5)) * unit;
+        d = SMin(d, surf - px.y, 24.0 * unit);
+    }
+    return d;
+}
+
+float4 ThickLiquid(float2 px, float grow, float pool, float opacity, float gloss, float3 tint, float alpha)
+{
+    float unit = Screen.y / 1080.0;
+    float d = GooField(px, grow, pool);
+    if (d > 2.0) return 0;
+    float2 g = float2(GooField(px + float2(2, 0), grow, pool) - d, GooField(px + float2(0, 2), grow, pool) - d);
+    float2 n = g / max(length(g), 1e-3);                                            // out of the liquid
+    float thick = saturate(-d / (26.0 * unit));
+    float lip = exp(-abs(d + 6.0 * unit) / (4.0 * unit));
+    float spec = pow(saturate(dot(n, normalize(float2(-0.45, -0.9)))), 3.0) * lip * gloss;
+    float4 v = Noise4(float2(px.x / 190.0, px.y / 520.0 - Misc.x * 0.018) / unit);
+    float3 body = tint * (0.45 + 0.55 * thick + 0.55 * (v.r - 0.5)) * (1.0 - 0.35 * lip);
+    float cover = smoothstep(1.5, -1.5, d);
+    float3 rgb = body;
+    float a = opacity;
+    if (Misc.y > 0.5 && opacity < 0.95)
+    {
+        float2 bend = n * (1.0 - thick) * 26.0 * unit + (v.gb - 0.5) * 12.0 * unit;
+        float3 seen = Scene(px + bend, 0.4 + 1.6 * thick) * lerp(float3(1, 1, 1), saturate(tint * 1.7), 0.75);
+        rgb = lerp(seen, body, opacity);
+        a = 1.0;
+    }
+    a = max(a, spec);
+    float k = cover * alpha * (1.0 - 0.72 * Hotbar(px));
+    return float4((rgb * a + spec * (tint * 0.6 + 0.4)) * k, a * k);
+}
+
 float4 PSScreenFx(V i) : SV_Target
 {
     float2 px = i.pos.xy * Misc.w;
@@ -794,6 +898,13 @@ float4 PSScreenFx(V i) : SV_Target
             float k = alpha * soft * 0.85;
             o = float4(near_ * k + (glow * 0.75 + col * 0.018) * alpha * p0 * breathe * keep, k);
         }
+    }
+    else if (style == 8)   // afflictions, by mode (p1): 0 stone creeping in, 1 strength draining, 2 a thick liquid
+    {
+        int mode = int(p1 + 0.5);
+        if (mode == 0) return StoneSkin(px, p0, i.b.x, col, alpha * i.c.a);
+        if (mode == 1) return Drained(px, p0, i.b.w, alpha);
+        return ThickLiquid(px, p0, i.b.x, i.b.y, i.b.z, col, alpha * i.c.a);
     }
     else                    // heat haze above a fire: rising cells of thinner air
     {

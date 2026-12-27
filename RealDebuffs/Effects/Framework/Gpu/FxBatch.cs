@@ -10,7 +10,7 @@ public enum FxStrip { Glow, Fracture, Wound, Shade }
 public enum FxSprite { Orb, Crush, Flake, Star, Streak, Flame, Smoke, Bokeh }
 
 /// Full-screen styles of the Screen pipe.
-public enum FxScreen { Wash, Vignette, Shock, Vision, Haze, Edge, Lens, Water }
+public enum FxScreen { Wash, Vignette, Shock, Vision, Haze, Edge, Lens, Water, Affliction }
 
 /// One frame of the Fx layer: instances of six float4 each, in two layers (under the strokes, over everything), each drawn in three
 /// steps: the backdrop (washes, vignettes, haze), then soft matter at half resolution (fire, smoke), then the sharp geometry. Harness-safe: the host renderer and gpu_lab both read exactly this.
@@ -207,12 +207,24 @@ public sealed class FxBatch
         _backdrop = style != FxScreen.Shock;   // a pressure wave bends what is already drawn; the others lie beneath
         var d = Add(FxPipe.Screen, over: over);
         if (d.IsEmpty) return;
-        if (style is FxScreen.Shock or FxScreen.Vision or FxScreen.Haze or FxScreen.Lens or FxScreen.Water) NeedsScene = true;
+        if (style is FxScreen.Shock or FxScreen.Vision or FxScreen.Haze or FxScreen.Lens or FxScreen.Water
+            || (style is FxScreen.Affliction && p1 > 0.5f)) NeedsScene = true;   // stone is opaque and needs no capture
         d[0] = new((int)style, alpha, p0, p1);
         d[1] = new(center.X, center.Y, radius, width);
         d[2] = Col(color);
         d[3] = default; d[4] = default; d[5] = default;
     }
+
+    /// Petrified stone creeping in from the edges; grow 0..1 is how far it has come (never past the middle third).
+    public void Stone(uint color, float alpha, float grow, int seed) => Full(FxScreen.Affliction, color, alpha, grow, 0f, new(seed & 255, 0f));
+
+    /// The colour and strength draining out of the picture, more toward the edges; sag drags it downward.
+    public void Drain(float alpha, float amount, float sag) => Full(FxScreen.Affliction, 0xFFFFFFFF, alpha, amount, 1f, default, 0f, sag);
+
+    /// A thick liquid running down from the top and standing at the bottom. grow 0..1 lets it arrive; pool is the standing depth as a
+    /// fraction of the screen; opacity 1 is tar, low is honey that bends what is behind it.
+    public void Goo(uint color, float alpha, float grow, float pool, float opacity, float gloss) =>
+        Full(FxScreen.Affliction, color, alpha, grow, 2f, new(pool, opacity), gloss);
 
     /// Light or gloom leaning in from the chosen edges of a rectangle (flags: 1 top, 2 bottom, 4 left, 8 right).
     public void EdgeLight(Vector2 min, Vector2 max, int flags, uint color, float alpha, float flicker = 0f)
@@ -225,8 +237,6 @@ public sealed class FxBatch
         d[3] = default; d[4] = default; d[5] = default;
     }
 
-    /// Set by the host: puts a finished layer's picture into the draw list at this point.
-    public Action<ImDrawListPtr, bool>? Place;
     /// Harness: build baked textures on the spot instead of on a worker.
     public bool BakeNow;
 

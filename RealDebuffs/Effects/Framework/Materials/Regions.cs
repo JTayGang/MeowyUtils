@@ -5,7 +5,7 @@ public sealed class RegionFlatFill : IRegionMaterial
 {
     public string Name => "region.flat-fill";
 
-    public void Draw(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx)
+    public void Draw(in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha;
         if (a <= 0.001f) return;
@@ -20,7 +20,7 @@ public sealed class RegionEdgeGlow : IRegionMaterial
 {
     public string Name => "region.edge-glow";
 
-    public void Draw(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx)
+    public void Draw(in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha;
         if (a <= 0.001f) return;
@@ -47,7 +47,7 @@ public sealed class RegionFirelight : IRegionMaterial
 
     public string Name => _name;
 
-    public void Draw(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx)
+    public void Draw(in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha;
         if (a <= 0.002f || ctx.Gpu?.Fx is not { } fx) return;

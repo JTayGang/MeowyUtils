@@ -194,7 +194,7 @@ internal interface IBand
 internal static class CoatDraw
 {
     /// Lays a band along the cells as one ribbon: a half-cylinder across it, lit per pixel by the GPU. Cells where it does not show are skipped.
-    public static void Band<T>(ImDrawListPtr dl, Coat c, ref T band, in MaterialContext ctx) where T : struct, IBand
+    public static void Band<T>(Coat c, ref T band, in MaterialContext ctx) where T : struct, IBand
     {
         var gpu = ctx.Gpu;
         int n = c.Live;
@@ -220,7 +220,7 @@ internal static class CoatDraw
             gpu.AddRibbonRow(row);
         }
         gpu.EndRibbon();
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
     }
 
     /// Smooths the drawn strand (positions, then side and underside) so bands don't show polyline corners; the simulation keeps the host's samples.

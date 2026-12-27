@@ -5,22 +5,23 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
 {
     public override string Name => "region.haunt-tunnel";
 
-    protected override void DrawWithoutState(ImDrawListPtr dl, in RegionPrimitive r, in MaterialContext ctx) => FlatFill(dl, in r, in ctx);
+    protected override void DrawWithoutState(in RegionPrimitive r, in MaterialContext ctx) => FlatFill(in r, in ctx);
 
-    protected override void Draw(ImDrawListPtr dl, TunnelField f, in RegionPrimitive r, in MaterialContext ctx)
+    protected override void Draw(TunnelField f, in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha * f.Alpha;
         if (a <= 0.003f) return;
 
+        if (ctx.Gpu is not { Ready: true } gpu) return;
         f.Wall.Ensure(f.Seed);
-        var env = new Env(f, a, ColorOverrideActive, MeshDraw.WhiteUv(ctx.Time));
-        DrawGlow(dl, f, in env);
-        DrawWalls(dl, f, in env);
-        DrawGrit(dl, f, in env);
-        DrawHaze(dl, f, in env);
-        DrawShafts(dl, f, in env);
-        DrawDust(dl, f, in env);
-        DrawShudder(dl, f, in env);
+        var env = new Env(f, a, ColorOverrideActive, gpu.Under);
+        DrawGlow(f, in env);
+        DrawWalls(f, in env);
+        DrawGrit(f, in env);
+        DrawHaze(f, in env);
+        DrawShafts(f, in env);
+        DrawDust(f, in env);
+        DrawShudder(f, in env);
     }
 
     // The frame's shared numbers
@@ -29,11 +30,12 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
     {
         public readonly float A, Light, Dusty;
         public readonly bool Override;
-        public readonly Vector2 Uv, VanishingPoint;
+        public readonly GpuBatch Under;
+        public readonly Vector2 VanishingPoint;
 
-        public Env(TunnelField f, float a, bool overridden, Vector2 uv)
+        public Env(TunnelField f, float a, bool overridden, GpuBatch under)
         {
-            A = a * f.Appear; Override = overridden; Uv = uv;
+            A = a * f.Appear; Override = overridden; Under = under;
 
             // A shudder fills the air with dust: more of it, bigger, and thicker haze.
             Dusty = f.Vision == 5 ? f.Env : 0f;
@@ -107,7 +109,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
 
     // The glow at the far end
 
-    static void DrawGlow(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawGlow(TunnelField f, in Env e)
     {
         float s = f.Short, k = e.A * e.Light;
         Span<float> rr = stackalloc float[3] { 0.06f * s, 0.20f * s, 0.46f * s };
@@ -117,7 +119,8 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             Col(new(0.34f, 0.52f, 0.60f), 0.040f * k, e.Override),
             Col(new(0.20f, 0.32f, 0.40f), 0f, e.Override),
         };
-        MeshDraw.Radial(dl, e.VanishingPoint, e.Uv, Col(new(0.62f, 0.86f, 0.90f), 0.10f * k, e.Override), 36, rr, rc, 0f, 1f, 0, 0f);
+        Mb.Radial(e.VanishingPoint, Col(new(0.62f, 0.86f, 0.90f), 0.10f * k, e.Override), 36, rr, rc, 0f, 1f, 0, 0f);
+        Mb.Flush(e.Under);
     }
 
     // The wall
@@ -132,7 +135,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
     static readonly float[] LipHalf = new float[MaxCols + 1];
     static readonly uint[] LipCol = new uint[MaxCols + 1];
 
-    static void DrawWalls(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawWalls(TunnelField f, in Env e)
     {
         var fl = f.Flight;
         int n = 0;
@@ -183,7 +186,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             Lip(f, in e, rib.H);
         }
         Cracks(f, in e);
-        Mb.Flush(dl, e.Uv);
+        Mb.Flush(e.Under);
     }
 
     readonly struct Row
@@ -347,7 +350,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
     }
 
     /// Grit on the wall: dark pits and pale mineral flecks, the finest surface scale.
-    static void DrawGrit(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawGrit(TunnelField f, in Env e)
     {
         var fl = f.Flight;
         float px = f.Px, s = f.Short;
@@ -394,9 +397,8 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             Mb.VertexReserved(at + Dir(rot + 2.2f) * size * 0.9f, col);
             Mb.VertexReserved(at + Dir(rot + 4.2f) * size * 1.1f, col);
             Mb.TriReserved(v0, v0 + 1, v0 + 2);
-            if (Mb.Full) Mb.Flush(dl, e.Uv);
         }
-        Mb.Flush(dl, e.Uv);
+        Mb.Flush(e.Under);
     }
 
     /// The bright lip along a rib's inside edge, with a lens's red and cyan fringes at the frame edges.
@@ -463,7 +465,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
         return x;
     }
 
-    static void DrawShafts(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawShafts(TunnelField f, in Env e)
     {
         const int Spokes = 144, Rows = 6;
         float s = f.Short, k = e.A * e.Light;
@@ -490,12 +492,12 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             }
         }
         Mb.StitchGrid(first, Rows, Spokes + 1);
-        Mb.Flush(dl, e.Uv);
+        Mb.Flush(e.Under);
     }
 
     // Haze
 
-    static void DrawHaze(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawHaze(TunnelField f, in Env e)
     {
         float s = f.Short;
         Span<float> rr = stackalloc float[2];  // outside the loop: stackalloc in a loop grows the stack
@@ -517,8 +519,9 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
 
             rr[0] = radius * 0.5f; rr[1] = radius;
             rc[0] = Col(DustTint * 0.62f, 0.060f * k, e.Override); rc[1] = Col(DustTint * 0.5f, 0f, e.Override);
-            MeshDraw.Radial(dl, at, e.Uv, Col(DustTint * 0.70f, 0.085f * k, e.Override), 14, rr, rc, Hash01(sd + 5) * Tau, 0.82f, sd, 0.5f);
+            Mb.Radial(at, Col(DustTint * 0.70f, 0.085f * k, e.Override), 14, rr, rc, Hash01(sd + 5) * Tau, 0.82f, sd, 0.5f);
         }
+        Mb.Flush(e.Under);
     }
 
     // Shudder
@@ -526,7 +529,7 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
     static readonly Vector3 FallingDust = new(0.74f, 0.72f, 0.64f);
 
     /// The shudder: a warm dust curtain from the screen top and streaked grit (a pure function of shudder age).
-    static void DrawShudder(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawShudder(TunnelField f, in Env e)
     {
         if (f.Vision != 5 || f.Env < 0.01f) return;
         float k = e.A * f.Env;
@@ -577,14 +580,13 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             Mb.VertexReserved(new(x - sz * 1.2f, y - len * 0.45f), edge); Mb.VertexReserved(new(x, y - len * 0.45f), core); Mb.VertexReserved(new(x + sz * 1.2f, y - len * 0.45f), edge);
             Mb.VertexReserved(new(x - sz, y), edge); Mb.VertexReserved(new(x, y + sz * 0.5f), core); Mb.VertexReserved(new(x + sz, y), edge);
             Mb.StitchGrid(v0, 3, 3);
-            if (Mb.Full) Mb.Flush(dl, e.Uv);
         }
-        Mb.Flush(dl, e.Uv);
+        Mb.Flush(e.Under);
     }
 
     // Dust
 
-    static void DrawDust(ImDrawListPtr dl, TunnelField f, in Env e)
+    static void DrawDust(TunnelField f, in Env e)
     {
         var fl = f.Flight;
         float px = f.Px, s = f.Short;
@@ -635,9 +637,8 @@ internal sealed class RegionTunnel : RegionMaterial<TunnelField>
             Mb.VertexReserved(mid - side * 1.15f, edge); Mb.VertexReserved(mid, core); Mb.VertexReserved(mid + side * 1.15f, edge);
             Mb.VertexReserved(head - side * 0.9f, edge); Mb.VertexReserved(head + dir * (size * 0.5f), core); Mb.VertexReserved(head + side * 0.9f, edge);
             Mb.StitchGrid(v0, 3, 3);
-            if (Mb.Full) Mb.Flush(dl, e.Uv);
         }
-        Mb.Flush(dl, e.Uv);
+        Mb.Flush(e.Under);
     }
 }
 
@@ -667,10 +668,10 @@ internal sealed class TunnelField : IRegionState
         Seed = seed;
         _bendPhase = Hash01(seed + 14) * Tau;
         _bendDir = Sign(seed + 15);
-        for (int i = 0; i < DustCount; i++) DustAt[i] = tunnelLength * (i + Hash01(seed + 600 + i * 17)) / DustCount;
-        for (int i = 0; i < BillowCount; i++) BillowAt[i] = tunnelLength * (i + Hash01(seed + 700 + i * 17)) / BillowCount;
-        for (int i = 0; i < GritCount; i++) GritAt[i] = tunnelLength * (i + Hash01(seed + 800 + i * 17)) / GritCount;
-        for (int i = 0; i < CrackCount; i++) CrackAt[i] = tunnelLength * (i + Hash01(seed + 900 + i * 17)) / CrackCount;
+        TunnelFlight.Spread(DustAt, seed + 600, tunnelLength);
+        TunnelFlight.Spread(BillowAt, seed + 700, tunnelLength);
+        TunnelFlight.Spread(GritAt, seed + 800, tunnelLength);
+        TunnelFlight.Spread(CrackAt, seed + 900, tunnelLength);
     }
 
     /// Where each rib starts along the tunnel (TunnelFlight offsets); the effect's rings ride the same ones.
@@ -795,35 +796,4 @@ internal sealed class TunnelField : IRegionState
             return sum / norm;
         }
     }
-}
-
-/// Faux-3D flight down a tunnel: a thing's height (px, as in LayerCamera) is its offset plus distance flown, wrapped.
-internal sealed class TunnelFlight
-{
-    public readonly float FarHeight, NearHeight;
-
-    /// Distance flown so far, px. Advance it each frame.
-    public float Travel;
-
-    public TunnelFlight(float farHeight, float nearHeight)
-    {
-        FarHeight = farHeight;
-        NearHeight = nearHeight;
-    }
-
-    public float Length => NearHeight - FarHeight;
-
-    public void Advance(float dt, float speed) => Travel += speed * dt;
-
-    /// Where a thing at this offset is now, and which lap it is on (changes each time it comes round).
-    public float HeightOf(float offset, out int lap)
-    {
-        float p = (offset + Travel) / Length;
-        float whole = Floor(p);
-        lap = (int)whole;
-        return FarHeight + (p - whole) * Length;
-    }
-
-    /// 0 at the far end of the tunnel, 1 at the lens.
-    public float Near(float height) => Saturate((height - FarHeight) / Length);
 }

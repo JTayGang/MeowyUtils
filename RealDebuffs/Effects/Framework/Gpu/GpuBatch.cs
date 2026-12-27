@@ -1,5 +1,19 @@
 namespace RealDebuffs.Effects.Framework;
 
+/// Where finished GPU pictures go in the frame's draw order. The host implements it over the ImGui draw list; materials never see one.
+public interface IFrameSurface
+{
+    void Main();                 // the 3D picture
+    void Under();                // what a region puts below everything else
+    void Fx(bool over);          // the Fx layer's two pictures
+    bool EnsureFogAtlas();
+    void FogTile(int slot, Vector2 p1, Vector2 p2, Vector2 p3, Vector2 p4, uint col);
+    void FogSlab(int slot);
+}
+
+/// Which GPU features this frame's host can draw; everything off means GPU materials pack nothing.
+public readonly record struct GpuFrameCaps(bool Ready, bool Fog = false, bool EyeMesh = false, bool FogVolume = false, FogCamera Camera = default);
+
 /// What the GPU draws this frame, packed flat for upload: swept tubes with their cups and slime film, solids (drops, chain links), and the liquid layer (ribbons, quads, the pool). A region that lies below everything else packs into Under, its own picture. Layout is shared with Gpu3D.hlsl.
 public sealed class GpuBatch
 {
@@ -30,7 +44,7 @@ public sealed class GpuBatch
     public const int StripField = 0, FieldFloats = 12, StripSurf = 1024, StripLux = 2048, MaxPoolCols = 1024, LuxPlanes = 8;
     public const int StripQuads = 4096, QuadFloats = 8, MaxQuads = 640;
     public const int StripHeads = 9216, HeadFloats = 12, MaxRibbons = 80;
-    public const int StripRows = 10240, RibbonRowFloats = 6, MaxRibbonRows = 32768;
+    public const int StripRows = 10240, RibbonRowFloats = 6, MaxRibbonRows = 65536;
     public const int StripTexels = StripRows + MaxRibbonRows * RibbonRowFloats;  // 202 rows of 1024
     public readonly Vector4[] Strips = new Vector4[StripTexels];
 
@@ -43,25 +57,34 @@ public sealed class GpuBatch
     public readonly Vector4[] FogTiles = new Vector4[1024];
     public int FogCount, FogPaletteCount;
     public bool FogReady;
-    public Func<bool>? EnsureFog;
-    public Action<ImDrawListPtr, int, Vector2, Vector2, Vector2, Vector2, uint>? PlaceFogTile;
 
     public int RowCount, TubeCount, CupCount, SolidCount, DropCount, LiquidCount, LinkFilmCount;
     public int QuadCount, RibbonCount, RibbonRowCount, PoolCols;
 
-    /// Set by the host each frame once the GPU renderer is ready; without it GPU materials draw nothing.
+    /// Set by BeginFrame once the GPU renderer is ready; without it GPU materials draw nothing.
     public bool Ready;
     /// The screen-space GPU layer (Fx.hlsl). The host binds it even while unavailable; affected GPU-only materials then skip drawing.
     public FxBatch? Fx;
 
-    /// Set by the host each frame: draws the GPU picture into the draw list at the point the first GPU stroke is drawn.
-    public Action<ImDrawListPtr>? Place;
-    bool _placed;
+    /// Where the pictures are placed; set by BeginFrame.
+    public IFrameSurface? Surface;   // a host sets this through BeginFrame; tests may set it alone
+    bool _placed, _isUnder;
+
+    /// The one place a host says what it can draw this frame and where pictures go. Call after Clear, before rendering.
+    public void BeginFrame(IFrameSurface surface, in GpuFrameCaps caps)
+    {
+        Surface = surface;
+        Ready = caps.Ready;
+        FogReady = caps.Ready && caps.Fog;
+        EyeMeshReady = caps.Ready && caps.EyeMesh;
+        FogVolReady = caps.Ready && caps.FogVolume;
+        FogCam = caps.Camera;
+    }
 
     public void Clear()
     {
         RowCount = TubeCount = CupCount = SolidCount = DropCount = LiquidCount = LinkFilmCount = QuadCount = RibbonCount = RibbonRowCount = PoolCols = FogCount = FogPaletteCount = EyeMeshCount = FogSlabCount = 0;
-        EyeDepth = 0f;
+        EyeDepth = 0f; _paintRibbon = -1;
         _placed = false; _shared.Clear(); _open = -1; Array.Clear(_slabPlaced);
         _under?.Clear();
         Fx?.Clear();
@@ -74,7 +97,7 @@ public sealed class GpuBatch
     public bool HasStrips => PoolCols > 0 || QuadCount > 0 || RibbonCount > 0;
 
     /// A second picture drawn first, for what a region puts below everything else (Dropsy's water): it keeps the order the CPU draw list gave it, and has its own placement.
-    public GpuBatch Under { get { _under ??= new GpuBatch(); _under.Ready = Ready; return _under; } }
+    public GpuBatch Under { get { _under ??= new GpuBatch { _isUnder = true }; _under.Ready = Ready; _under.Surface = Surface; return _under; } }
     GpuBatch? _under;
 
     /// True if the main picture has something to draw (a coat's bands count; a region's water is in the under picture).
@@ -87,12 +110,12 @@ public sealed class GpuBatch
     public bool HasUnder => _under != null && _under.HasStrips;
 
     /// Puts the under picture into the draw list, once per frame, where the calling region sits in the draw order.
-    public void PlaceUnderOnce(ImDrawListPtr dl) => Under.PlaceOnce(dl);
+    public void PlaceUnderOnce() => Under.PlaceOnce();
 
     readonly List<(Vector4 Recolour, int Group)> _shared = new();
 
     /// Puts the picture into the draw list, once per frame, where the first GPU stroke sits in the draw order.
-    public void PlaceOnce(ImDrawListPtr dl) { if (_placed) return; _placed = true; Place?.Invoke(dl); }
+    public void PlaceOnce() { if (_placed) return; _placed = true; if (_isUnder) Surface?.Under(); else Surface?.Main(); }
 
     /// Slot of a 1-4 stop palette, or -1 if the ramp cannot be represented or the table is full.
     internal int FogPalette(Palette ramp)
@@ -421,7 +444,6 @@ public sealed class GpuBatch
     public bool FogVolReady;
     public FogCamera FogCam;
     /// Set by the host: puts slab `slot`'s image in the draw list over the whole screen.
-    public Action<ImDrawListPtr, int>? PlaceFogSlab;
 
     readonly bool[] _slabPlaced = new bool[MaxFogSlabs];
 
@@ -473,7 +495,7 @@ public sealed class GpuBatch
     // Ribbons are a half-cylinder swept along a polyline, lit per pixel: a stream, a wet trail, a coat's film or snow bank, a filament. Quads are one-pixel-exact sprites (radial gradients, the air under a stream, a splash sheet).
     // The pool is a pair of column strips (what is under the streams, and the waterline over them) read from a height table. All three live in Strips (t6): field header + height + light tables, quads, ribbon headers, ribbon rows.
 
-    public const int RibbonStream = 0, RibbonLiquid = 1, RibbonPowder = 2, RibbonFlat = 3, RibbonTrail = 4, RibbonGlow = 5, RibbonGash = 6, RibbonFibre = 7;
+    public const int RibbonStream = 0, RibbonLiquid = 1, RibbonPowder = 2, RibbonFlat = 3, RibbonTrail = 4, RibbonGlow = 5, RibbonGash = 6, RibbonFibre = 7, RibbonPaint = 8;
     public const int QuadRadial = 0, QuadPlunge = 1, QuadSheet = 2;  // quad kinds
     public const int QuadVerts = 6, RibbonVertsPerRow = 24;           // a quad is two triangles; a ribbon row pair is four quads (skirt, left, right, skirt)
 
@@ -525,7 +547,7 @@ public sealed class GpuBatch
         Strips[i + 1] = new(w.Wl, w.Wr, w.Skirt, w.Slope);
         Strips[i + 2] = new(w.Alpha, w.Halo, w.Born, _open);
         Strips[i + 3] = new(w.Gain, w.Gap ? 0f : 1f, w.Dark, w.Gate);
-        if (_openStyle == RibbonGlow || _openStyle == RibbonFibre) { Strips[i + 4] = new(w.C0, 0f); Strips[i + 5] = new(w.C1, 0f); }
+        if (_openStyle is RibbonGlow or RibbonFibre or RibbonPaint) { Strips[i + 4] = new(w.C0, 0f); Strips[i + 5] = new(w.C1, 0f); }
         else { Strips[i + 4] = new(w.Key, w.Fill.X); Strips[i + 5] = new(w.Fill.Y, w.Fill.Z, 0f, 0f); }
         return true;
     }
@@ -538,6 +560,59 @@ public sealed class GpuBatch
         if (rows < 2) { RibbonRowCount = _openRow0; _open = -1; return; }
         Strips[StripHeads + _open * HeadFloats + 9].Y = rows;
         RibbonCount++; _open = -1;
+    }
+
+    // ---- paint: flat translucent shapes authored on the CPU (tunnel walls, vortex, smoke strands, light pools) ----
+
+    /// One cross-section of a paint strip: from P - D*Half (colour C0) to P + D*Half (colour C1), then fading out over Skirt px on both sides. Colours are ImGui-packed, straight alpha.
+    public struct PaintRow
+    {
+        public Vector2 P, D;
+        public float Half, Skirt;
+        public uint C0, C1;
+        public bool Gap;   // the strip ends here
+    }
+
+    int _paintRibbon = -1, _paintEndRow, _paintSolids;
+
+    /// Appends strips in painter order. Consecutive calls with nothing else packed between them share one ribbon header, so MaxRibbons does not limit how much is painted.
+    public void Paint(ReadOnlySpan<PaintRow> rows)
+    {
+        if (rows.Length < 2 || _open >= 0) return;
+        bool append = _paintRibbon >= 0 && _paintRibbon == RibbonCount - 1 && _paintEndRow == RibbonRowCount
+            && _paintSolids == TubeCount + SolidCount + DropCount + EyeMeshCount;
+        if (!append)
+        {
+            if (RibbonCount >= MaxRibbons) return;
+            BeginRibbon(new RibbonSpec { Style = RibbonPaint, Group = -1, Alpha = 1f, Z = NextZ });
+        }
+        else { _open = _paintRibbon; _openRow0 = (int)Strips[StripHeads + _open * HeadFloats + 9].X; _openStyle = RibbonPaint; RibbonCount--; }
+
+        for (int i = 0; i < rows.Length; i++)
+        {
+            ref readonly PaintRow w = ref rows[i];
+            // a row joined to nothing visible on either side costs vertices and draws nothing
+            bool seenNext = !w.Gap && i + 1 < rows.Length && Seen(in w, in rows[i + 1]);
+            bool seenPrev = i > 0 && !rows[i - 1].Gap && Seen(in rows[i - 1], in w);
+            if (!seenNext && !seenPrev) continue;
+            if (RibbonRowCount >= MaxRibbonRows) break;
+            int at = StripRows + RibbonRowCount++ * RibbonRowFloats;
+            Vector4 c0 = FxBatch.Col(w.C0), c1 = FxBatch.Col(w.C1);
+            Strips[at] = new(w.P.X, w.P.Y, w.D.X, w.D.Y);
+            Strips[at + 1] = new(w.Half, w.Half, w.Skirt, c1.W);
+            Strips[at + 2] = new(c0.W, 0f, 0f, _open);
+            Strips[at + 3] = new(0f, seenNext ? 1f : 0f, 1f, 0f);
+            Strips[at + 4] = c0;
+            Strips[at + 5] = c1;
+        }
+
+        int count = RibbonRowCount - _openRow0;
+        if (count < 2) { RibbonRowCount = _openRow0; _open = -1; _paintRibbon = -1; return; }
+        Strips[StripHeads + _open * HeadFloats + 9].Y = count;
+        _paintRibbon = _open; _paintEndRow = RibbonRowCount; _paintSolids = TubeCount + SolidCount + DropCount + EyeMeshCount;
+        RibbonCount++; _open = -1;
+
+        static bool Seen(in PaintRow a, in PaintRow b) => ((a.C0 | a.C1 | b.C0 | b.C1) >> 24) != 0;
     }
 
     /// A quad record: bounds, kind and layer (0 under the streams, 1 over them), recolour group, then up to five float4 of its own. Returns its slot to fill (or -1 if full).

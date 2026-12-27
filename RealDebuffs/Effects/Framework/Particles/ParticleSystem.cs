@@ -329,9 +329,7 @@ public sealed class StrokeShed
             : new Vector2(0f, -1f);
 
         var route = scene.Materials.Stroke(hit.Owner, hit.StrokeRole);
-        int fibreVariant = route.Material is RealDebuffs.Effects.Framework.Materials.StrokeRope
-            ? RealDebuffs.Effects.Framework.Materials.StrokeRope.FibreVariant(hit.Seed)
-            : 0;
+        int fibreVariant = route.Material is Materials.StrokeRope ? Materials.StrokeRope.FibreVariant(hit.StrokeSeed ?? hit.Seed) : 0;
 
         if (route.EmitName is { } emitName)
         {
@@ -398,7 +396,7 @@ public sealed class StrokeShed
                 Material = e.RenderMaterial,
                 Owner = hit.Owner,
                 Color = hit.ColorOverride,
-                Variant = fibreVariant,
+                Variant = e.Role == PrimitiveRole.Fibre ? fibreVariant : 0,
             });
         }
     }

@@ -156,7 +156,6 @@ public sealed class FrostEffect : SceneEffect, IHasSwappableSlots
 internal sealed class FrostField : IRegionState
 {
     public readonly ScreenGrowth Growth = new();
-    public readonly Dendrite Ferns = new();
 
     // per-cast layout of the things that sit on the frost, all placed from the arrival field
 
@@ -214,7 +213,6 @@ internal sealed class FrostField : IRegionState
         Growth.Build(seed, size, new ScreenGrowth.Settings(Depth: 0.30f, SpreadRate: 0.55f, DepthWeight: 0.75f, Warp: 0.85f, Sites: 8));
 
         float ss = Max(1f, Min(size.X, size.Y));
-        BuildFerns(seed, size, ss);
         BuildDecor(seed, size, ss);
     }
 
@@ -258,93 +256,6 @@ internal sealed class FrostField : IRegionState
             if (a >= 0.35f && a <= 0.95f) mist.Add(at);
         }
         MistSpots = mist.ToArray();
-    }
-
-    void BuildFerns(int seed, Vector2 size, float ss)
-    {
-        float px = ss / 1080f;
-        Ferns.Clear(size);
-
-        // Three scales of the same shape. Frost is overlapping crystals of every size, not a few big ferns.
-        var big   = new Dendrite.FernStyle(StemPieces: 6, Pairs: 12, BranchAngle: 0.85f, BranchLength: 0.22f, Twigs: 2, TwigLength: 0.36f, Curl: 0.55f, Duration: 1.7f);
-        var mid   = new Dendrite.FernStyle(StemPieces: 4, Pairs: 8, BranchAngle: 0.85f, BranchLength: 0.24f, Twigs: 2, TwigLength: 0.36f, Curl: 0.65f, Duration: 1.1f);
-        var small = new Dendrite.FernStyle(StemPieces: 3, Pairs: 6, BranchAngle: 0.90f, BranchLength: 0.26f, Twigs: 1, TwigLength: 0.34f, Curl: 0.70f, Duration: 0.8f);
-
-        // Big ferns: one fanning in from each nucleation point, plus some along the border.
-        int n = 0;
-        foreach (var site in Growth.Sites)
-        {
-            float baseAng = Atan2(site.Inward.Y, site.Inward.X);
-            GrowFrom(site.Pos, baseAng + (Hash01(seed + 600 + n) - 0.5f) * 0.9f, seed + 700 + n * 31, big, px, ss, 1f);
-            n++;
-        }
-
-        BorderRoots(seed + 1000, size, 520f * px, big, px, ss, 1f);
-        BorderRoots(seed + 3000, size, 190f * px, mid, px, ss, 0.42f);
-
-        // Small ferns nucleate wherever the ice has reached and grow away from the border, filling gaps.
-        int placed = 0;
-        for (int i = 0; i < 700 && placed < 60; i++)
-        {
-            float x = Hash01(seed + 5000 + i * 3) * size.X;
-            float y = Hash01(seed + 5001 + i * 3) * size.Y;
-            float a = Growth.ArrivalAt(x, y);
-            if (a < 0.04f || a > 0.95f) continue;
-            if (Hash01(seed + 5002 + i * 3) > Pow(1f - a, 1.1f)) continue;
-
-            float gx = Growth.ArrivalAt(x + 8f, y) - Growth.ArrivalAt(x - 8f, y);
-            float gy = Growth.ArrivalAt(x, y + 8f) - Growth.ArrivalAt(x, y - 8f);
-            float ang = Atan2(gy, gx) + (Hash01(seed + 5003 + i) - 0.5f) * 2.2f;
-            float len = (0.045f + 0.075f * Hash01(seed + 5004 + i)) * ss;
-            Ferns.AddFern(new(x, y), ang, len, AgeFor(a * 0.85f) + 0.25f * Hash01(seed + 5005 + i), 1.3f * px, seed + 6000 + i * 41, small);
-            placed++;
-        }
-
-        // Fine hairs between everything: texture, not structure.
-        int needles = 0;
-        for (int i = 0; i < 2400 && needles < 700; i++)
-        {
-            float x = Hash01(seed + 9000 + i * 3) * size.X;
-            float y = Hash01(seed + 9001 + i * 3) * size.Y;
-            float a = Growth.ArrivalAt(x, y);
-            if (a > 1.0f || Hash01(seed + 9002 + i * 3) > Pow(1.02f - a, 1.4f)) continue;
-            Ferns.AddNeedle(new(x, y), Hash01(seed + 9003 + i) * 6.28f, (4f + 9f * Hash01(seed + 9004 + i)) * px,
-                            AgeFor(a * 0.9f) + 0.5f * Hash01(seed + 9005 + i), 1f * px, Hash01(seed + 9006 + i) * 6.28f);
-            needles++;
-        }
-    }
-
-    /// Roots spaced about spacing pixels apart along every screen edge, pointing inward.
-    void BorderRoots(int seed, Vector2 size, float spacing, in Dendrite.FernStyle style, float px, float ss, float maxLenFrac)
-    {
-        for (int e = 0; e < 4; e++)
-        {
-            var edge = (ScreenEdge)e;
-            float length = edge is ScreenEdge.Top or ScreenEdge.Bottom ? size.X : size.Y;
-            int count = Math.Max(2, (int)Round(length / spacing));
-            Vector2 inward = ScreenEdges.Inward(edge);
-            float inwardAng = Atan2(inward.Y, inward.X);
-
-            for (int i = 0; i < count; i++)
-            {
-                int k = e * 64 + i;
-                Vector2 pos = ScreenEdges.Anchor(size, edge, (i + Hash01(seed + k)) / count, 0f);
-                float jitter = (Hash01(seed + 300 + k) - 0.5f) * 0.9f;
-                GrowFrom(pos, inwardAng + jitter, seed + 600 + k * 37, style, px, ss, maxLenFrac);
-            }
-        }
-    }
-
-    void GrowFrom(Vector2 root, float angle, int seed, in Dendrite.FernStyle style, float px, float ss, float maxLenFrac)
-    {
-        // Run the fern inward until it reaches the final extent of the ice, so its tips meet the front.
-        var dir = Dir(angle);
-        float len = 0f, max = 0.5f * ss * maxLenFrac;
-        while (len < max && Growth.ArrivalAt(root.X + dir.X * len, root.Y + dir.Y * len) < 1.05f) len += 12f * px;
-        len = Math.Clamp(len * 1.05f, Min(0.08f * ss, max), max);
-
-        float start = AgeFor(Growth.ArrivalAt(root.X + dir.X * 24f * px, root.Y + dir.Y * 24f * px) * 0.8f);
-        Ferns.AddFern(root, angle, len, start, 1.7f * px, seed, style);
     }
 }
 
@@ -448,349 +359,12 @@ internal sealed class WindField
     }
 }
 
-/// Branching growing lines (frost fern, lightning, roots): built once, Draw(age) shows what has grown.
-internal sealed class Dendrite
-{
-    /// Shape and pace of one fern.
-    public readonly record struct FernStyle(
-        int StemPieces,  // line pieces the stem is split into (more = smoother curve)
-        int Pairs,  // side-branch pairs along the stem
-        float BranchAngle,  // radians between stem and branch
-        float BranchLength,  // branch length as a fraction of stem length (at its fullest)
-        int Twigs,  // twigs per branch
-        float TwigLength,  // twig length as a fraction of its branch
-        float Curl,  // random bend per stem piece, radians
-        float Duration);  // seconds for the stem to reach full length
-
-    const int MaxChainPoints = 8;
-
-    /// Number of chains (polylines).
-    public int Count { get; private set; }
-
-    /// Total line segments across all chains: the number that drives draw cost.
-
-    // Flat arrays: points (x, y, arrival time, strip normal) and per-chain metadata
-    float[] _px = new float[4096], _py = new float[4096], _pt = new float[4096];
-    Vector2[] _nm = new Vector2[4096];
-    int _pn;
-    int[] _start = new int[1024];
-    byte[] _len = new byte[1024], _gen = new byte[1024];
-    float[] _width = new float[1024], _sinP = new float[1024], _cosP = new float[1024];
-    Vector2 _min, _max;
-
-    public void Clear(Vector2 bounds)
-    {
-        Count = 0;
-        _pn = 0;
-        _min = new(-48f, -48f);
-        _max = bounds + new Vector2(48f, 48f);
-    }
-
-    static Vector2 Dir(float a) => new(Cos(a), Sin(a));
-
-    /// Adds a polyline that starts growing at t0 and extends at speed px/s.
-    public void AddChain(ReadOnlySpan<Vector2> pts, float t0, float speed, float width, byte gen, float phase)
-    {
-        int n = Math.Min(pts.Length, MaxChainPoints);
-        if (n < 2) return;
-
-        // Anything that never comes near the screen would only cost draw calls.
-        bool left = true, right = true, above = true, below = true;
-        for (int i = 0; i < n; i++)
-        {
-            left &= pts[i].X < _min.X; right &= pts[i].X > _max.X;
-            above &= pts[i].Y < _min.Y; below &= pts[i].Y > _max.Y;
-        }
-        if (left || right || above || below) return;
-
-        if (Count == _start.Length)
-        {
-            int c = Count * 2;
-            Array.Resize(ref _start, c); Array.Resize(ref _len, c); Array.Resize(ref _gen, c);
-            Array.Resize(ref _width, c); Array.Resize(ref _sinP, c); Array.Resize(ref _cosP, c);
-        }
-        if (_pn + n > _px.Length)
-        {
-            int c = _px.Length * 2;
-            Array.Resize(ref _px, c); Array.Resize(ref _py, c); Array.Resize(ref _pt, c); Array.Resize(ref _nm, c);
-        }
-
-        int k = Count++;
-        _start[k] = _pn; _len[k] = (byte)n; _gen[k] = gen; _width[k] = width;
-        _sinP[k] = Sin(phase); _cosP[k] = Cos(phase);
-        Span<Vector2> nrm = stackalloc Vector2[MaxChainPoints];
-        MeshBuilder.MiterNormals(pts[..n], nrm);
-        float t = t0, invSpeed = 1f / Max(1f, speed);
-        for (int i = 0; i < n; i++)
-        {
-            if (i > 0) t += Vector2.Distance(pts[i], pts[i - 1]) * invSpeed;
-            _px[_pn] = pts[i].X; _py[_pn] = pts[i].Y; _pt[_pn] = t; _nm[_pn] = nrm[i];
-            _pn++;
-        }
-    }
-
-    /// A single short hair at at; cheap texture for the area between the ferns.
-    public void AddNeedle(Vector2 at, float angle, float length, float t0, float width, float phase)
-    {
-        Span<Vector2> p = stackalloc Vector2[2];
-        p[0] = at;
-        p[1] = at + Dir(angle) * length;
-        AddChain(p, t0, length / 0.25f, width, 3, phase);
-    }
-
-    /// Grows a fern from root heading along angle for length pixels, starting at t0 seconds.
-    public void AddFern(Vector2 root, float angle, float length, float t0, float width, int seed, in FernStyle st)
-    {
-        int pieces = Math.Clamp(st.StemPieces, 2, MaxChainPoints - 1);
-        Span<Vector2> p = stackalloc Vector2[pieces + 1];
-        Span<float> tt = stackalloc float[pieces + 1];
-        Span<float> ang = stackalloc float[pieces];
-
-        float speed = length / Max(0.1f, st.Duration);
-        float pieceLen = length / pieces;
-        p[0] = root;
-        tt[0] = t0;
-        float a = angle;
-        for (int i = 0; i < pieces; i++)
-        {
-            a += (Hash01(seed + i * 3) - 0.5f) * st.Curl;
-            ang[i] = a;
-            float len = pieceLen * (0.9f + 0.2f * Hash01(seed + i * 3 + 1));
-            p[i + 1] = p[i] + Dir(a) * len;
-            tt[i + 1] = tt[i] + len / speed;
-        }
-        AddChain(p, t0, speed, width, 0, Hash01(seed) * 6.28f);
-
-        // Side branches in pairs along the stem, longest around the lower-middle and tapering to the tip.
-        for (int k = 0; k < st.Pairs; k++)
-        {
-            float s = (k + 0.7f) / (st.Pairs + 0.4f);  // 0..1 along the stem
-            float f = s * pieces;
-            int pi = Math.Min(pieces - 1, (int)f);
-            float u = f - pi;
-            Vector2 pos = p[pi] + (p[pi + 1] - p[pi]) * u;
-            float tAttach = Lerp(tt[pi], tt[pi + 1], u);
-            float stemAng = ang[pi];
-
-            float profile = Pow(1f - s, 0.85f) * (0.55f + 0.45f * Sin(Min(1f, s * 2.4f) * 1.5708f));
-            for (int side = -1; side <= 1; side += 2)
-            {
-                int bs = seed + 1000 + k * 17 + (side + 1) * 5;
-                float blen = length * st.BranchLength * profile * (0.75f + 0.5f * Hash01(bs));
-                if (blen < 6f) continue;
-                float bang = stemAng + side * st.BranchAngle * (0.9f + 0.2f * Hash01(bs + 1));
-                AddBranch(pos, bang, blen, tAttach + 0.04f, width * 0.62f, side, bs, st, speed * 0.85f);
-            }
-        }
-    }
-
-    void AddBranch(Vector2 start, float angle, float length, float t0, float width, int side, int seed, in FernStyle st, float speed)
-    {
-        const int Pieces = 2;
-        Span<Vector2> p = stackalloc Vector2[Pieces + 1];
-        Span<float> tt = stackalloc float[Pieces + 1];
-        float pieceLen = length / Pieces;
-        p[0] = start;
-        tt[0] = t0;
-        float a = angle;
-        Span<float> ang = stackalloc float[Pieces];
-        for (int i = 0; i < Pieces; i++)
-        {
-            // Branches curve back toward the direction the stem is growing: the feathery look.
-            a -= side * 0.26f;
-            ang[i] = a;
-            p[i + 1] = p[i] + Dir(a) * pieceLen;
-            tt[i + 1] = tt[i] + pieceLen / speed;
-        }
-        AddChain(p, t0, speed, width, 1, Hash01(seed) * 6.28f);
-
-        // Twigs, alternating sides, spread along the branch and shortening toward its tip.
-        Span<Vector2> tw = stackalloc Vector2[2];
-        for (int k = 0; k < st.Twigs; k++)
-        {
-            float s = (k + 0.5f) / st.Twigs;
-            float f = s * Pieces;
-            int pi = Math.Min(Pieces - 1, (int)f);
-            float u = f - pi;
-            Vector2 tp = p[pi] + (p[pi + 1] - p[pi]) * u;
-            float tlen = length * st.TwigLength * (1f - 0.55f * s) * (0.7f + 0.6f * Hash01(seed + 50 + k));
-            if (tlen < 3f) continue;
-            int ts = seed + 70 + k * 3;
-            float tdir = (k & 1) == 0 ? 1f : -1f;
-            float tang = ang[pi] + tdir * (0.85f + 0.3f * Hash01(ts)) - side * 0.12f;
-            tw[0] = tp;
-            tw[1] = tp + Dir(tang) * tlen;
-            AddChain(tw, Lerp(tt[pi], tt[pi + 1], u) + 0.02f, speed * 0.8f, width * 0.6f, 2, Hash01(ts + 2) * 6.28f);
-        }
-    }
-
-    /// Chain drawing: shifted shadow, wide faint Body, bright core (colours via WithAlpha, so overrides apply).
-    public readonly record struct DrawStyle(
-        Palette Core, uint Shadow, Vector2 ShadowOffset, float ShadowAlpha,
-        uint Body, float BodyAlpha, float WidthScale, float Alpha, float Time);
-
-    /// Deepest generation that gets a shadow underlay (0 = stems, 1 = branches); 0 saves about a fifth of the geometry.
-    const int ShadowMaxGen = 1;
-
-    const int ShimmerSteps = 16;
-    static readonly Vector3[] CoreRgb = new Vector3[4 * (ShimmerSteps + 1)];
-
-    /// Packs everything grown by age seconds as three GPU ribbons (shadow, body, crystal) of fibres in the batch's under picture, in the layer order the mesh had; a null or not-ready batch draws nothing.
-    public void Draw(ImDrawListPtr dl, GpuBatch? gpu, float age, in DrawStyle st)
-    {
-        if (st.Alpha <= 0.002f || gpu is not { Ready: true }) return;
-
-        var b = gpu.Under;
-        var spec = new GpuBatch.RibbonSpec { Style = GpuBatch.RibbonFibre, Group = -1, Alpha = 1f };  // the ice's own tint is applied here, not by the GPU's recolour
-        static Vector3 Rgb(uint c) => CoatDraw.Rgb(WithAlpha(c, 1f));
-        Span<Vector2> buf = stackalloc Vector2[MaxChainPoints];
-        Span<Vector2> nrm = stackalloc Vector2[MaxChainPoints];
-        Span<float> hw = stackalloc float[MaxChainPoints];
-        float px = st.WidthScale;
-        bool any = false;
-
-        // Layer 1: shadow under stems and branches gives the crystals relief.
-        if (st.ShadowAlpha > 0.002f && b.BeginRibbon(spec))
-        {
-            float a = st.ShadowAlpha * st.Alpha; Vector3 shadow = Rgb(st.Shadow);
-            for (int c = 0; c < Count; c++)
-            {
-                if (_gen[c] > ShadowMaxGen) continue;
-                int n = Visible(c, age, buf, nrm, out _);
-                if (n < 2) continue;
-                for (int i = 0; i < n; i++) buf[i] += st.ShadowOffset;
-                Taper(hw, n, _width[c] * px * 0.95f + 1.3f * px, 0.55f);
-                Tent(b, buf, nrm, hw, n, shadow, a);
-            }
-            b.EndRibbon(); any = true;
-        }
-
-        // Layer 2: the milky body around stems and branches.
-        if (st.BodyAlpha > 0.002f && b.BeginRibbon(spec))
-        {
-            float a0 = st.BodyAlpha * st.Alpha, a1 = st.BodyAlpha * 0.8f * st.Alpha; Vector3 body = Rgb(st.Body);
-            for (int c = 0; c < Count; c++)
-            {
-                if (_gen[c] > 1) continue;
-                int n = Visible(c, age, buf, nrm, out _);
-                if (n < 2) continue;
-                float w = _width[c] * px;
-                Taper(hw, n, Max(1.1f * px, w * 1.5f) + (1.4f + w * 0.8f) * px, 0.45f);
-                Tent(b, buf, nrm, hw, n, body, _gen[c] == 0 ? a0 : a1);
-            }
-            b.EndRibbon(); any = true;
-        }
-
-        // Layer 3: the crystal itself - bright and thin, brightest while it is still growing.
-        for (int g = 0; g < 4; g++)
-            for (int k = 0; k <= ShimmerSteps; k++)
-                CoreRgb[g * (ShimmerSteps + 1) + k] = Rgb(st.Core.Sample(0.55f + 0.45f * (0.6f + 0.4f * k / ShimmerSteps)));
-        // sin(t*1.3 + phase) from the chain's stored sin/cos: two multiplies instead of a sin per chain.
-        float sinT = Sin(st.Time * 1.3f), cosT = Cos(st.Time * 1.3f);
-
-        if (b.BeginRibbon(spec))
-        {
-            for (int c = 0; c < Count; c++)
-            {
-                int n = Visible(c, age, buf, nrm, out bool growing);
-                if (n < 2) continue;
-
-                int step = ShimmerSteps;  // growing chains are at full brightness
-                if (!growing)
-                {
-                    float shimmer = 0.80f + 0.20f * (sinT * _cosP[c] + cosT * _sinP[c]);
-                    step = Math.Clamp((int)((shimmer - 0.6f) * (ShimmerSteps / 0.4f) + 0.5f), 0, ShimmerSteps);
-                }
-                int gen = _gen[c];
-                Vector3 col = CoreRgb[gen * (ShimmerSteps + 1) + step];
-                float a = (gen == 0 ? 0.95f : (gen == 1 ? 0.85f : (gen == 2 ? 0.65f : 0.45f))) * st.Alpha;
-                float half = Max(0.5f, _width[c] * px * 0.5f);
-
-                if (n == 2 && gen >= 2)
-                {
-                    // A twig or needle: one tapering spike.
-                    Vector2 d = buf[1] - buf[0]; float len = d.Length();
-                    if (len < 1e-3f) continue;
-                    Vector2 perp = new Vector2(-d.Y, d.X) / len;
-                    b.AddRibbonRow(new GpuBatch.RibbonRow { P = buf[0], D = perp, Skirt = half + 0.55f, Alpha = a, C0 = col });
-                    b.AddRibbonRow(new GpuBatch.RibbonRow { P = buf[1], D = perp, Alpha = a * 0.6f, C0 = col, Gap = true });
-                }
-                else if (gen == 0)
-                {
-                    Taper(hw, n, half, 0.5f);
-                    Fibre(b, buf, nrm, hw, n, 0.8f, col, a, flat: true);  // the stem is thick enough to need a flat core
-                }
-                else
-                {
-                    Taper(hw, n, half + 0.55f, 0.55f);
-                    Tent(b, buf, nrm, hw, n, col, a);
-                }
-            }
-            b.EndRibbon(); any = true;
-        }
-        if (any) gpu.PlaceUnderOnce(dl);
-    }
-
-    /// A soft strip: alpha falling linearly from the strand to nothing reach px either side.
-    static void Tent(GpuBatch b, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> nrm, ReadOnlySpan<float> reach, int n, Vector3 rgb, float a) => Fibre(b, pts, nrm, reach, n, 0f, rgb, a, flat: false);
-
-    // One chain as rows of a fibre ribbon: a flat core of half-width hw (or none) and a skirt that fades out over `feather` (or over hw, for a tent).
-    static void Fibre(GpuBatch b, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> nrm, ReadOnlySpan<float> hw, int n, float feather, Vector3 rgb, float a, bool flat)
-    {
-        if (a < 0.004f) return;
-        for (int i = 0; i < n; i++)
-        {
-            float nl = nrm[i].Length(), w = Max(0f, hw[i]) * nl;
-            Vector2 d = nl > 1e-6f ? nrm[i] / nl : Vector2.UnitX;
-            b.AddRibbonRow(new GpuBatch.RibbonRow
-            {
-                P = pts[i], D = d, Wl = flat ? w : 0f, Wr = flat ? w : 0f, Skirt = flat ? feather : w,
-                Alpha = a, C0 = rgb, Gap = i == n - 1,   // the chain ends here: no strip to the next chain's first row
-            });
-        }
-    }
-
-    /// Half-widths easing from root at the first point to root * tipFraction at the last.
-    static void Taper(Span<float> hw, int n, float root, float tipFraction)
-    {
-        float inv = n > 1 ? 1f / (n - 1) : 0f;
-        for (int i = 0; i < n; i++) hw[i] = root * (1f - (1f - tipFraction) * (i * inv));
-    }
-
-    /// Copies the grown part of chain c (positions and strip normals) into the buffers; returns the point count.
-    int Visible(int c, float age, Span<Vector2> buf, Span<Vector2> nrm, out bool growing)
-    {
-        growing = false;
-        int off = _start[c], n = _len[c];
-        if (!(age > _pt[off])) return 0;  // also rejects a NaN start time
-
-        int k = 0;
-        while (k < n && age >= _pt[off + k])
-        {
-            buf[k] = new(_px[off + k], _py[off + k]);
-            nrm[k] = _nm[off + k];
-            k++;
-        }
-        if (k < n)
-        {
-            float t0 = _pt[off + k - 1], t1 = _pt[off + k];
-            float u = t1 > t0 ? (age - t0) / (t1 - t0) : 1f;
-            var a = buf[k - 1];
-            buf[k] = a + (new Vector2(_px[off + k], _py[off + k]) - a) * u;
-            nrm[k] = _nm[off + k];
-            growing = true;
-            return k + 1;
-        }
-        return k;
-    }
-}
-
 /// The frost: a GPU-baked milky coating revealed by the edge-growth field.
 internal sealed class RegionFrost : RegionMaterial<FrostField>
 {
     public override string Name => "region.frost-cover";
 
-    protected override void Draw(ImDrawListPtr dl, FrostField f, in RegionPrimitive r, in MaterialContext ctx)
+    protected override void Draw(FrostField f, in RegionPrimitive r, in MaterialContext ctx)
     {
         float a = r.Alpha * ctx.Alpha * f.Alpha;
         if (a <= 0.002f) return;
@@ -814,7 +388,7 @@ public sealed class ParticleSnow : IParticleMaterial, ICoatMatter
     const float StreakSeconds = 0.07f;  // seconds of travel drawn behind a speck
     const float StreakMinSizes = 0.6f;  // streak must be this many specks long before the comet replaces the dot
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         if (p.Brightness <= 0.005f || p.Size <= 0.3f) return;
 
@@ -885,7 +459,7 @@ public sealed class ParticleSnowflake : IParticleMaterial
     // Saturation just above 0.05, so a colour override tints it pale instead of treating it as grey.
     static readonly uint Frosted = Pack(0.94f, 0.98f, 1.00f);
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         if (p.Brightness <= 0.005f || p.Size <= 0.5f) return;
 
@@ -937,7 +511,7 @@ public sealed class ParticleGlint : IParticleMaterial
     public string Name => _name;
     public string[] NaturalLanguageWords { get; }
 
-    public void Draw(ImDrawListPtr dl, in ParticlePrimitive p, in MaterialContext ctx)
+    public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         float k = p.Brightness * ctx.Alpha;
         if (k <= 0.01f || p.Size <= 1f) return;

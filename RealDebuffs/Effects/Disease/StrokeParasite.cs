@@ -80,7 +80,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
     public bool Layers(Coat coat) => true;
 
     /// Charts: the body (chart 1) and one per cup's skirt and rim; the body is the layer, the cups' are read for their film.
-    public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
+    public void DrawWithCoat(in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
     {
         _layerCoat = coat.ChartId >= CupChartBase ? null : coat; _cupCoats.Clear();
         if (coat.Siblings is { } parts)
@@ -89,7 +89,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
                 if (c.ChartId == 1) _layerCoat = c;
                 else if (c.ChartId >= CupChartBase) _cupCoats[c.ChartId - CupChartBase] = c;
             }
-        try { Draw(dl, in s, in ctx); }
+        try { Draw(in s, in ctx); }
         finally { _layerCoat = null; _cupCoats.Clear(); }
     }
 
@@ -99,7 +99,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
 
     const float GpuRowFrac = 0.25f;  // body rows every quarter diameter; everything finer is the shader's
 
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
@@ -135,7 +135,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
             }
         }
         if (!gpu.BeginTube(in spec)) return;
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         Span<float> sectors = stackalloc float[ChartSectors];
         int rr = 0;
@@ -181,7 +181,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         if (s.TipFlare > 0.001f && !rp.Closed)
         {
             s.Path.SampleAtArc(cut.VisibleLen, out Vector2 tip, out _);
-            DrawTip(dl, tip, Max(look.Radius * Taper(cut.Reveal, false), 1.6f * px), Saturate(s.TipFlare), in look, in ctx);
+            DrawTip(tip, Max(look.Radius * Taper(cut.Reveal, false), 1.6f * px), Saturate(s.TipFlare), in look, in ctx);
         }
     }
 
@@ -925,7 +925,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
 
     static readonly uint TipSlime = Pack(0.82f, 0.95f, 0.55f);
 
-    static void DrawTip(ImDrawListPtr dl, Vector2 tip, float bar, float k, in Look look, in MaterialContext ctx)
+    static void DrawTip(Vector2 tip, float bar, float k, in Look look, in MaterialContext ctx)
     {
         if (k <= 0.004f) return;
         // A slime bead on a still-reaching tentacle tip: a hard pinprick glint and the faintest sheen.
@@ -934,7 +934,8 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         uint pip = WithAlpha(Pack(1.00f, 1.00f, 0.92f), 0.90f * k * look.Alpha);
         Span<float> rr = stackalloc float[2] { bar * 0.9f, bar * 2.3f };
         Span<uint> cc = stackalloc uint[2] { halo, clear };
-        MeshDraw.Radial(dl, tip, MeshDraw.WhiteUv(ctx.Time), pip, 10, rr, cc, 0f, 1f, 0, 0f);
+        MeshBuilder.Scratch.Radial(tip, pip, 10, rr, cc, 0f, 1f, 0, 0f);
+        MeshBuilder.Scratch.Flush(ctx.Gpu);
     }
 
     // What a tentacle sheds, and what happens when it is hit

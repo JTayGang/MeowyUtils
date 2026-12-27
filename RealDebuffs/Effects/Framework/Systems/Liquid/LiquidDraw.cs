@@ -18,7 +18,7 @@ internal static class LiquidDraw
     static Vector3 KeyH => Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
     static Vector3 FillH => Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
 
-    public static void Draw(ImDrawListPtr dl, LiquidField f, float alpha, in MaterialContext ctx)
+    public static void Draw(LiquidField f, float alpha, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         if (gpu is not { Ready: true } || alpha <= 0.01f || f.Columns < 3) return;
@@ -37,7 +37,7 @@ internal static class LiquidDraw
         for (int i = 0; i < f.Jets.Count; i++) Stream(f.Jets[i], in k);
         Sheets(f, in k);      // and what lies over them: the waterline and foam come with the pool (layer 1), then these
         FoamBubbles(f, in k);
-        gpu.PlaceUnderOnce(dl);
+        gpu.PlaceUnderOnce();
     }
 
     static Vector4 Rgba(in Look k, Vector3 display, float a) => new(display, a * k.Alpha);

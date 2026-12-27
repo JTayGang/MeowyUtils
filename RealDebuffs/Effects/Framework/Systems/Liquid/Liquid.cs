@@ -359,7 +359,7 @@ public sealed class RegionLiquid : RegionMaterial<LiquidField>
 {
     public override string Name => "region.liquid";
 
-    protected override void Draw(ImDrawListPtr dl, LiquidField f, in RegionPrimitive r, in MaterialContext ctx)
+    protected override void Draw(LiquidField f, in RegionPrimitive r, in MaterialContext ctx)
     {
         // Dropsy's water: everything below the waterline is seen through it (beneath the liquid's own picture)
         if (ctx.Gpu?.Fx is { } fx && r.Owner == DebuffKind.Dropsy && f.Level > 2f)
@@ -369,6 +369,6 @@ public sealed class RegionLiquid : RegionMaterial<LiquidField>
                 fx.Fire[FxBatch.FireTexels + i] = new(f.SurfaceY((i + 0.5f) / FxBatch.WaterTexels * w), 0f, 0f, 0f);
             fx.Full(FxScreen.Water, 0xFFF0D8A0, Saturate(r.Alpha * ctx.Alpha * 1.1f));
         }
-        LiquidDraw.Draw(dl, f, r.Alpha * ctx.Alpha, in ctx);
+        LiquidDraw.Draw(f, r.Alpha * ctx.Alpha, in ctx);
     }
 }

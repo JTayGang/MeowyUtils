@@ -230,7 +230,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     const int HalfCells = GpuBatch.LinkFilmRows * GpuBatch.LinkFilmCols;
 
     /// Packs every link for the GPU (its pose, tone, rust and the film of both halves); the shader draws the lit rings.
-    public void Draw(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx)
+    public void Draw(in StrokePrimitive s, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
@@ -252,7 +252,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
                 }
         int group = gpu.BeginGroup(in spec);
         if (group < 0) return;
-        gpu.PlaceOnce(dl);
+        gpu.PlaceOnce();
 
         Span<float> grid = stackalloc float[GpuBatch.LinkFilmCells];
         for (int i = 0; i < sn.Count; i++)
@@ -274,7 +274,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
         {
             float tipS = sn.FullyRevealed ? sn.Total : sn.VisibleLen;
             s.Path.SampleAtArc(tipS, out Vector2 tip, out _);
-            StrandShading.DrawFlare(dl, tip, sn.Bar, Saturate(s.TipFlare) * alpha, ctx);
+            StrandShading.DrawFlare(tip, sn.Bar, Saturate(s.TipFlare) * alpha, ctx);
         }
     }
 
@@ -477,12 +477,12 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     /// Liquid only: a film on each link's own bar; other matters keep the generic band.
     public bool Layers(Coat coat) => coat.Matter is LiquidMatter && coat.Siblings != null;
 
-    public void DrawWithCoat(ImDrawListPtr dl, in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
+    public void DrawWithCoat(in StrokePrimitive s, in MaterialContext ctx, Coat coat, float alpha)
     {
         _coatAlpha = alpha; _sib = coat.Siblings;
         if (_sib != null) foreach (var c in _sib) if ((uint)c.ChartId < (uint)_byId.Length) _byId[c.ChartId] = c;
         _coatOn = true;
-        try { Draw(dl, in s, in ctx); }
+        try { Draw(in s, in ctx); }
         finally
         {
             _coatOn = false;

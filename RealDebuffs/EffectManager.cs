@@ -40,10 +40,9 @@ public sealed class EffectManager
     private int _seenDebugVersion;
     private Dictionary<DebuffKind, Vector4> _configColors = new();
 
-    /// Per-frame buffer effects emit into, then the shed and renderer work through.
+    /// Per-frame buffer effects emit into, then the shed and presenter work through.
     private readonly EffectScene _scene = new();
     private readonly StrokeShed _shed = new();
-    private readonly SceneRenderer _renderer = new();
 
     private readonly IClientState _clientState;
     private readonly IObjectTable _objectTable;
@@ -55,13 +54,7 @@ public sealed class EffectManager
     private int _seenBlocked;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
-    private readonly GpuRenderer _gpu;
-    private readonly FxRenderer _fx;
-    private bool _fxReady;
-    private readonly Func<bool> _ensureFog;
-    private readonly Action<ImDrawListPtr, int, Vector2, Vector2, Vector2, Vector2, uint> _placeFog;
-    private readonly Action<ImDrawListPtr, int> _placeFogSlab;
-    private Vector2 _gpuSize;
+    private readonly FramePresenter _presenter;
 
     internal EffectManager(
         IReadOnlyList<ISceneEffect> effects,
@@ -69,11 +62,7 @@ public sealed class EffectManager
         StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker,
         CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx)
     {
-        _gpu = gpu;
-        _fx = fx;
-        _ensureFog = _gpu.EnsureFogAtlas;
-        _placeFog = PlaceFog;
-        _placeFogSlab = PlaceFogSlab;
+        _presenter = new FramePresenter(gpu, fx);
         _order = effects.ToArray();
         _clientState = clientState;
         _objectTable = objectTable;
@@ -166,20 +155,7 @@ public sealed class EffectManager
         var screenSize = ImGui.GetIO().DisplaySize;
         if (screenSize.X < 64f || screenSize.Y < 64f) return;
 
-        var dl = ImGui.GetForegroundDrawList();
-        _scene.Clear();
-        _scene.ScreenSize = screenSize;
-        // All screen-space materials are GPU-only. Unbind the batch when preparation fails so
-        // materials can skip their work instead of building geometry that cannot be rendered.
-        _fxReady = _fx.Prepare((int)screenSize.X, (int)screenSize.Y);
-        _scene.Gpu.Fx = _fxReady ? _fx.Batch : null;
-        _fx.Batch.Clear();
-        if (_fxReady)
-        {
-            _fx.Batch.Screen = screenSize;
-            _fx.Batch.Place = _placeFx ??= PlaceFx;
-            _gpuSize = screenSize;
-        }
+        _presenter.Begin(_scene, screenSize);
         _scene.Overrides = materialOverrides;
         _scene.ModifierColors = modifierColors;
 
@@ -221,72 +197,14 @@ public sealed class EffectManager
         }
 
         _shed.Update(_scene, time, dt);
-        _scene.Gpu.Ready = _gpu.Prepare((int)screenSize.X, (int)screenSize.Y);
-        _scene.Gpu.FogReady = _scene.Gpu.Ready && _gpu.FogAvailable;
-        _scene.Gpu.EyeMeshReady = _scene.Gpu.Ready && _gpu.EyeMeshReady;
-        _scene.Gpu.FogVolReady = _scene.Gpu.Ready && _gpu.FogVolAvailable;
-        if (_scene.Gpu.FogVolReady) _scene.Gpu.FogCam = _gpu.CaptureFogCamera(screenSize.X / Math.Max(1f, screenSize.Y));
-        _scene.Gpu.PlaceFogSlab = _placeFogSlab;
-        _scene.Gpu.EnsureFog = _ensureFog;
-        _scene.Gpu.PlaceFogTile = _placeFog;
-        _scene.Gpu.Place = PlaceGpu; _scene.Gpu.Under.Place = PlaceGpuUnder; _gpuSize = screenSize;
-        _renderer.Render(dl, _scene, screenSize, time, _config.GlobalIntensity);
-        bool gpuDrew = _scene.Gpu.Ready && _scene.Gpu.HasContent;
-        if (gpuDrew) _gpu.Render(_scene.Gpu, StudioLighting.Current, time);
-        if (_fxReady)
-        {
-            Span<nint> beneath = stackalloc nint[2];
-            beneath[0] = gpuDrew && _scene.Gpu.HasUnder ? _gpu.UnderView : 0;
-            beneath[1] = gpuDrew && _scene.Gpu.HasMain ? _gpu.MainView : 0;
-            _fx.Render(time, StudioLighting.Key, gpuDrew ? beneath : default);
-        }
+        _presenter.Present(_scene, time, _config.GlobalIntensity);
     }
 
-    Action<ImDrawListPtr, bool>? _placeFx;
-    // The under picture holds everything that stands in for the game's own pixels (lost sight, water, frost, glass), so it goes on the
-    // background list: other Dalamud windows stay on top of it and are never painted over with the captured frame.
-    void PlaceFx(ImDrawListPtr dl, bool over) =>
-        (over ? dl : ImGui.GetBackgroundDrawList()).AddImage(_fx.Texture(over), Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
-
-    void PlaceGpu(ImDrawListPtr dl) => dl.AddImage(_gpu.Texture, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
-    void PlaceGpuUnder(ImDrawListPtr dl) => dl.AddImage(_gpu.TextureUnder, Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
-
-    /// Puts a volumetric fog slab's image over the whole screen, at the point in the draw order where its first billow would have drawn.
-    void PlaceFogSlab(ImDrawListPtr dl, int slot) => dl.AddImage(_gpu.FogSlabTexture(slot), Vector2.Zero, _gpuSize, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
-
-    /// Emits one fog-atlas tile at the original particle draw location with split-alpha tint, preserving local painter order.
-    void PlaceFog(ImDrawListPtr dl, int slot, Vector2 p1, Vector2 p2, Vector2 p3, Vector2 p4, uint col)
-    {
-        var texture = _gpu.FogTexture;
-        int colIdx = slot & (GpuBatch.FogAtlasCols - 1);
-        int row = slot / GpuBatch.FogAtlasCols;
-        const float invAtlas = 1f / GpuBatch.FogAtlasPx;
-        const float pad = GpuBatch.FogTilePad;
-        float x = colIdx * GpuBatch.FogTilePx;
-        float y = row * GpuBatch.FogTilePx;
-        var uv1 = new Vector2((x + pad) * invAtlas, (y + pad) * invAtlas);
-        var uv2 = new Vector2((x + GpuBatch.FogTilePx - pad) * invAtlas, (y + pad) * invAtlas);
-        var uv3 = new Vector2((x + GpuBatch.FogTilePx - pad) * invAtlas, (y + GpuBatch.FogTilePx - pad) * invAtlas);
-        var uv4 = new Vector2((x + pad) * invAtlas, (y + GpuBatch.FogTilePx - pad) * invAtlas);
-        dl.AddImageQuad(texture, p1, p2, p3, p4, uv1, uv2, uv3, uv4, col);
-    }
-
-    /// One line for '/realdebuffs gpu': whether the GPU renderer is running, why not, and its last GPU time and render scale.
-    string FxStatus => _fx.Error != null ? $"; photoreal GPU layer stopped; GPU-only visuals skipped: {_fx.Error}"
-        : !_fxReady ? "; photoreal GPU layer waiting for the graphics device"
-        : $"; photoreal GPU layer on, scene capture {_fx.CaptureStatus}, GPU {_fx.GpuMs:0.00} ms";
-
-    public string GpuStatus => FxStatus + "; " + (
-        _gpu.Error != null ? $"stopped, GPU effects are not drawn: {_gpu.Error}" :
-        $"on, {_scene.Gpu.TubeCount} tubes {_scene.Gpu.CupCount} cups"
-        + (_scene.Gpu.FogCount > 0 ? $", {_scene.Gpu.FogCount} fog tiles" : "")
-        + $", GPU {_gpu.GpuMs:0.00} ms/frame (budget {GpuRenderer.BudgetMs:0.0}), render scale {_gpu.Scale:0.00}"
-        + (_gpu.FogError is { } fe ? $"; fog GPU path unavailable ({fe})" : "")
-        + $"; fog volume {(_gpu.FogVolAvailable ? "on" : "off")} ({_gpu.FogVolStatus}), eye meshes {(_gpu.EyeMeshReady ? "on" : "off")}{(_gpu.EyeMeshError is { } ee ? " (" + ee + ")" : "")}"
-        + (_gpu.SweepProgress is { } sp ? $"; {sp}" : "") + (_gpu.SweepReport is { } sr ? $"; {sr}" : ""));
+    /// One line for '/realdebuffs gpu': whether the GPU renderers are running, why not, and their last GPU times.
+    public string GpuStatus => _presenter.Status(_scene.Gpu);
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.
-    public void StartGpuSweep() => _gpu.StartSweep();
+    public void StartGpuSweep() => _presenter.StartSweep();
 
     /// Call after any settings edit so the next frame re-resolves instead of waiting for the heartbeat.
     public void Invalidate() => _inputsStale = true;

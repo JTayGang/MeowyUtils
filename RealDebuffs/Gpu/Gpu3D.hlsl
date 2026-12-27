@@ -211,7 +211,7 @@ float3 HsvToRgb(float h, float s, float v)
 float3 Recolour(float3 col, float4 ov, bool boost)  // ov: (hue, saturation, valuePower, valueScale); valueScale 0 = no override
 {
     if (ov.w <= 0.0) return col;
-    if (boost && ov.y >= 0.05)  // pull a chromatic override's saturation into the base colour, softly (DrawHelpers.BoostSaturation, SoftDye)
+    if (boost && ov.y >= 0.05)  // pull a chromatic override's saturation into the base colour, softly (DrawHelpers.BoostSaturation / SoftDye)
     {
         float mx = max(col.r, max(col.g, col.b)), mn = min(col.r, min(col.g, col.b)), have = mx > 1e-4 ? (mx - mn) / mx : 0.0;
         if (have >= 1e-3 && ov.y > have) col = mx - (mx - col) * (saturate(lerp(have, ov.y, 0.4)) / have);

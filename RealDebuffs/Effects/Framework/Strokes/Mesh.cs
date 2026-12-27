@@ -33,16 +33,6 @@ internal sealed class MeshBuilder
     /// Makes room for this many more vertices and indices, so the *Reserved calls (no capacity test) are safe.
     public void Reserve(int verts, int idx) => Room(verts, idx);
 
-    /// Appends the first count entries of two parallel arrays as vertices; returns the first index.
-    public int AddBlockReserved(Vector2[] pos, uint[] col, int count)
-    {
-        int first = _vn;
-        Array.Copy(pos, 0, _pos, first, count);
-        Array.Copy(col, 0, _col, first, count);
-        _vn = first + count;
-        return first;
-    }
-
     public int VertexReserved(Vector2 p, uint color)
     {
         _pos[_vn] = p; _col[_vn] = color;
@@ -216,27 +206,6 @@ internal sealed class MeshBuilder
         _in = w;
     }
 
-    /// A single tapering spike: soft root (rootReach px either side) to a point tip, four vertices.
-    public void Sliver(Vector2 root, Vector2 tip, float rootReach, uint rootColor, uint tipColor)
-    {
-        Vector2 d = tip - root;
-        float l2 = d.LengthSquared();
-        if (l2 < 1e-6f || ((rootColor | tipColor) >> 24) == 0) return;
-        Vector2 off = new Vector2(-d.Y, d.X) * (rootReach / Sqrt(l2));
-
-        Room(4, 6);
-        uint edge = rootColor & 0x00FFFFFFu;
-        int a = _vn;
-        _pos[a] = root - off; _col[a] = edge;
-        _pos[a + 1] = root;   _col[a + 1] = rootColor;
-        _pos[a + 2] = root + off; _col[a + 2] = edge;
-        _pos[a + 3] = tip;    _col[a + 3] = tipColor;
-        _vn = a + 4;
-
-        _idx[_in++] = (ushort)a;       _idx[_in++] = (ushort)(a + 1); _idx[_in++] = (ushort)(a + 3);
-        _idx[_in++] = (ushort)(a + 1); _idx[_in++] = (ushort)(a + 2); _idx[_in++] = (ushort)(a + 3);
-    }
-
     static Vector2 Dir(Vector2 d)
     {
         float l2 = d.LengthSquared();
@@ -306,7 +275,7 @@ internal static unsafe partial class MeshDraw
         Begin(dl, inn, vn, out ImDrawVert* v, out ushort* ix, out uint b);
         Buffer.MemoryCopy(_bv, v, (long)vn * sizeof(ImDrawVert), (long)vn * sizeof(ImDrawVert));
         AddDelta(_bi, ix, inn, unchecked((ushort)b));
-        h_End(dl, v, ix, vn, inn, b);
+        End(dl, v, ix, vn, inn, b);
         _batching = was;
         FrameProbe.Leave(probe);
     }
@@ -339,76 +308,8 @@ internal static unsafe partial class MeshDraw
         if (_batching && Staged(v))
         {
             _bn += vtxCount; _bin += idxCount;
-            if (_rec != null) Record(v, ix, vtxCount, idxCount, b);
             return;
         }
-        ImDrawList* h = dl.Handle;
-        h->VtxWritePtr = v + vtxCount;
-        h->IdxWritePtr = ix + idxCount;
-        h->VtxCurrentIdx = b + (uint)vtxCount;
-        if (_rec != null) Record(v, ix, vtxCount, idxCount, b);
-    }
-
-    // Recording and replay: A finished mesh can be copied out of the draw list as it is written
-
-    /// One recorded run of triangles.
-    internal sealed class MeshCache
-    {
-        public ImDrawVert[] V = new ImDrawVert[8192];
-        public ushort[] I = new ushort[32768];
-        public int Vn, In;
-        public bool Valid;
-    }
-
-    static MeshCache? _rec;
-
-    /// Starts copying everything drawn from now on into cache, replacing what it held.
-    public static void BeginRecord(MeshCache cache)
-    {
-        _rec = cache;
-        cache.Vn = 0; cache.In = 0; cache.Valid = true;
-    }
-
-    /// Stops recording. False if nothing was drawn or it didn't fit 16-bit indices (the cache isn't valid for replay).
-    public static bool EndRecord()
-    {
-        MeshCache? c = _rec;
-        _rec = null;
-        if (c == null) return false;
-        if (c.Vn == 0 || c.In == 0) c.Valid = false;
-        return c.Valid;
-    }
-
-    static void Record(ImDrawVert* v, ushort* ix, int vtxCount, int idxCount, uint b)
-    {
-        MeshCache c = _rec!;
-        if (!c.Valid) return;
-        if (c.Vn + vtxCount > 65000) { c.Valid = false; return; }
-        if (c.Vn + vtxCount > c.V.Length) Array.Resize(ref c.V, Math.Max(c.V.Length * 2, c.Vn + vtxCount));
-        if (c.In + idxCount > c.I.Length) Array.Resize(ref c.I, Math.Max(c.I.Length * 2, c.In + idxCount));
-
-        fixed (ImDrawVert* dv = &c.V[c.Vn])
-            Buffer.MemoryCopy(v, dv, (long)vtxCount * sizeof(ImDrawVert), (long)vtxCount * sizeof(ImDrawVert));
-        fixed (ushort* di = &c.I[c.In])
-            AddDelta(ix, di, idxCount, unchecked((ushort)(c.Vn - (int)b)));  // index - b = local to this batch; + Vn = local to the recording
-        c.Vn += vtxCount; c.In += idxCount;
-    }
-
-    /// Writes a recording back into the draw list. Indices are re-based on wherever the draw list is now.
-    public static void Replay(ImDrawListPtr dl, MeshCache c)
-    {
-        if (!c.Valid || c.Vn == 0 || c.In == 0) return;
-        Begin(dl, c.In, c.Vn, out ImDrawVert* v, out ushort* ix, out uint b);
-        fixed (ImDrawVert* sv = c.V)
-            Buffer.MemoryCopy(sv, v, (long)c.Vn * sizeof(ImDrawVert), (long)c.Vn * sizeof(ImDrawVert));
-        fixed (ushort* si = c.I)
-            AddDelta(si, ix, c.In, unchecked((ushort)b));
-        h_End(dl, v, ix, c.Vn, c.In, b);
-    }
-
-    // End without recording (a replay must not record itself if a recording is open).
-    static void h_End(ImDrawListPtr dl, ImDrawVert* v, ushort* ix, int vtxCount, int idxCount, uint b)
-    {
         ImDrawList* h = dl.Handle;
         h->VtxWritePtr = v + vtxCount;
         h->IdxWritePtr = ix + idxCount;
@@ -611,27 +512,6 @@ internal static unsafe partial class MeshDraw
         }
 
         End(dl, v, ix, used, cells * 6, b);
-    }
-
-    /// A closed triangle fan: a centre vertex and a ring of rim vertices with their own colours (stars, flares).
-    public static void Fan(ImDrawListPtr dl, Vector2 uv, Vector2 center, uint centerCol,
-                           ReadOnlySpan<Vector2> rim, ReadOnlySpan<uint> rimCol)
-    {
-        int n = rim.Length;
-        if (n < 3 || rimCol.Length < n || n + 1 > MaxVerts) return;
-
-        Begin(dl, n * 3, n + 1, out ImDrawVert* v, out ushort* ix, out uint b);
-
-        v[0].Pos = center; v[0].Uv = uv; v[0].Col = centerCol;
-        for (int i = 0; i < n; i++)
-        {
-            v[i + 1].Pos = rim[i]; v[i + 1].Uv = uv; v[i + 1].Col = rimCol[i];
-            ix[i * 3]     = unchecked((ushort)b);
-            ix[i * 3 + 1] = unchecked((ushort)(b + 1u + (uint)i));
-            ix[i * 3 + 2] = unchecked((ushort)(b + 1u + (uint)(i + 1 == n ? 0 : i + 1)));
-        }
-
-        End(dl, v, ix, n + 1, n * 3, b);
     }
 
     /// Draws a caller-built indexed triangle list (see MeshBuilder) with one reserve; keep it under MaxMeshVerts.

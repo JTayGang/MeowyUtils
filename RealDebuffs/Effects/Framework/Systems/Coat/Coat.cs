@@ -184,14 +184,6 @@ public sealed class Coat
         Set.DrawBridges(this, dl, alpha, in ctx);
     }
 
-    /// Draws the coat as a layer of its host (the host's own colour override is not the coat's).
-    public void DrawLayer(ImDrawListPtr dl, float alpha, in MaterialContext ctx)
-    {
-        PushColorOverride(Color);
-        try { Draw(dl, alpha, in ctx); }
-        finally { PopColorOverride(); }
-    }
-
     /// Mean film thickness (px) over the stretch of a strand from arcFrom to arcTo (a one-sector coat).
     public float MeanThickness(float arcFrom, float arcTo)
     {

@@ -102,7 +102,7 @@ public struct ParticlePrimitive
     /// Forces this particle to render with a specific material name, bypassing role lookup.
     public string? MaterialName;
 
-    /// Material-defined sub-kind. particle.ember uses it for flame layers (0 body, 1 back, 2 front, 3 bed).
+    /// Material-defined sub-kind. particle.ember uses it for flame layers; particle.fibre uses 1 hemp, 2 manila, 3 tarred (0 keeps its generic palette).
     public int Variant;
 
     /// Render-time SpriteFog subdivision selected by SceneRenderer; 0 means use the material's standalone default.

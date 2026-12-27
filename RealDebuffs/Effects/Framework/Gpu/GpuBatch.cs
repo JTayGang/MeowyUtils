@@ -315,19 +315,6 @@ public sealed class GpuBatch
         TubeCount++;
     }
 
-    /// A revolved solid (drop, eye, candle): centre, outward axis, tangent, size, profile and material.
-    public void AddSolid(Vector3 c, float radius, Vector3 axis, int profile, Vector3 tangent, int material, float stretch, float wet, float tone, float alpha)
-    {
-        if (SolidCount >= MaxSolids) return;
-        int s = SolidCount++ * SolidFloats;
-        Solids[s] = new(c, radius);
-        Solids[s + 1] = new(axis, profile);
-        Solids[s + 2] = new(tangent, material);
-        Solids[s + 3] = new(stretch, wet, tone, alpha);
-        Solids[s + 4] = new(-1f, 0f, 0f, -1f);
-        Solids[s + 5] = Solids[s + 6] = Solids[s + 7] = default;
-    }
-
     /// A rope's monkey's fist: a sphere of three crossing coils; `along` and `normal` are two of the coil axes (the third follows). `group` is the rope's tube, for its colour and fog.
     public void AddFist(Vector3 c, float radius, Vector3 normal, Vector3 along, int material, float alpha, int group)
     {
@@ -603,9 +590,6 @@ public static class GpuMaterials
     /// Where on HauntColor.Glow the five stops sit (the shader's Ramp() interpolates between them, so these are the same numbers as there).
     public static readonly float[] RampAt = { 0f, 0.30f, 0.55f, 0.78f, 1f };
 
-    /// Snow and the like, as a bank of it lies along a strand.
-    public static readonly SurfaceSpec PowderSpec = new(new(0.80f, 0.86f, 0.95f), new(0.04f), 0f, 0.92f, 0.22f, 0.28f, 0.45f, new(0.35f, 0.50f, 0.80f));
-
     static Vector4 Rgb(uint c) => new((c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f, 0f);
 
     static void Put(Vector4[] table, int slot, in SurfaceSpec s)
@@ -620,7 +604,7 @@ public static class GpuMaterials
     {
         for (int k = 0; k < RampAt.Length; k++) table[HauntRamp * 4 + k] = Rgb(HauntColor.Glow.SampleBase(RampAt[k]));
         for (int i = 0; i < Specs.Length; i++) Put(table, i, in Specs[i]);
-        Put(table, Powder, in PowderSpec);
+        Put(table, Powder, in SurfacePresets.Powder);
     }
 }
 

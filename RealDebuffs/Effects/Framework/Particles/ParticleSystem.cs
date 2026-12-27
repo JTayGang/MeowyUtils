@@ -26,6 +26,7 @@ public sealed class ParticleSystem
         public DebuffKind Owner;
         public string? Material;
         public Vector4? Color;
+        public int Variant;
     }
 
     readonly Particle[] _pool;
@@ -155,6 +156,7 @@ public sealed class ParticleSystem
                 Role = p.Role,
                 MaterialName = p.Material,
                 ColorOverride = p.Color,
+                Variant = p.Variant,
             }, p.Owner);
         }
     }
@@ -193,6 +195,7 @@ public sealed class StrokeShed
         public float Born, Lifespan, Size, Brightness;
         public PrimitiveRole Role;
         public Vector4? ColorOverride;
+        public int Variant;
 
         public float Arc, BaseSpeed;
         public bool  FlowToTip;
@@ -242,7 +245,8 @@ public sealed class StrokeShed
                 for (int e = 0; e < specs.Length; e++)
                 {
                     if (specs[e].Coat is not null) _coats.Tend(scene, in s, in specs[e], route.EmitName, route.Material, time, dt);
-                    else SpawnFromStroke(in s, in specs[e], route.EmitName, time, dt);
+                    else SpawnFromStroke(in s, in specs[e], route.EmitName, time, dt,
+                        fibreVariant: route.Material is RealDebuffs.Effects.Framework.Materials.StrokeRope ? RealDebuffs.Effects.Framework.Materials.StrokeRope.FibreVariant(s.Seed) : 0);
                 }
                 continue;
             }
@@ -253,7 +257,8 @@ public sealed class StrokeShed
             for (int e = 0; e < emissions.Length; e++)
             {
                 if (emissions[e].Coat is not null) _coats.Tend(scene, in s, in emissions[e], null, material, time, dt);
-                else SpawnFromStroke(in s, in emissions[e], forcedMaterial: null, time, dt);
+                else SpawnFromStroke(in s, in emissions[e], forcedMaterial: null, time, dt,
+                    fibreVariant: material is RealDebuffs.Effects.Framework.Materials.StrokeRope ? RealDebuffs.Effects.Framework.Materials.StrokeRope.FibreVariant(s.Seed) : 0);
             }
         }
 
@@ -266,7 +271,7 @@ public sealed class StrokeShed
         FrameProbe.Mark(FrameProbe.Phase.Gap);
     }
 
-    void SpawnFromStroke(in StrokePrimitive s, in StrokeEmission e, string? forcedMaterial, float time, float dt)
+    void SpawnFromStroke(in StrokePrimitive s, in StrokeEmission e, string? forcedMaterial, float time, float dt, int fibreVariant = 0)
     {
         float visibleLen = s.Path.Length * s.Reveal;
         if (visibleLen < 8f) return;
@@ -308,9 +313,9 @@ public sealed class StrokeShed
                 && Hash01(seed + 7) < flowOpts.Share;
 
             if (asFlow)
-                SpawnFlow(in s, in e, e.Flow!.Value, particleMaterial, seed, visibleLen, flowToTip, time);
+                SpawnFlow(in s, in e, e.Flow!.Value, particleMaterial, seed, visibleLen, flowToTip, time, fibreVariant);
             else
-                SpawnFreeFly(in s, in e, particleMaterial, seed, visibleLen, time, clusterBaseDir);
+                SpawnFreeFly(in s, in e, particleMaterial, seed, visibleLen, time, clusterBaseDir, fibreVariant);
         }
     }
 
@@ -324,6 +329,9 @@ public sealed class StrokeShed
             : new Vector2(0f, -1f);
 
         var route = scene.Materials.Stroke(hit.Owner, hit.StrokeRole);
+        int fibreVariant = route.Material is RealDebuffs.Effects.Framework.Materials.StrokeRope
+            ? RealDebuffs.Effects.Framework.Materials.StrokeRope.FibreVariant(hit.Seed)
+            : 0;
 
         if (route.EmitName is { } emitName)
         {
@@ -344,7 +352,7 @@ public sealed class StrokeShed
                     ConeRadians: Max(t.SpreadRadians, 0.7f),
                     Gravity: t.Gravity,
                     RenderMaterial: t.RenderMaterial ?? emitName);
-                SpawnBurst(in tinted, dir, in burst, e, time);
+                SpawnBurst(in tinted, dir, in burst, e, time, fibreVariant);
             }
             return;
         }
@@ -353,10 +361,10 @@ public sealed class StrokeShed
 
         var impacts = material.ImpactEmissions;
         for (int e = 0; e < impacts.Length; e++)
-            SpawnBurst(in hit, dir, in impacts[e], e, time);
+            SpawnBurst(in hit, dir, in impacts[e], e, time, fibreVariant);
     }
 
-    void SpawnBurst(in ImpactPrimitive hit, Vector2 dir, in ImpactEmission e, int salt, float time)
+    void SpawnBurst(in ImpactPrimitive hit, Vector2 dir, in ImpactEmission e, int salt, float time, int fibreVariant)
     {
         float k = Saturate(hit.Strength);
 
@@ -390,13 +398,14 @@ public sealed class StrokeShed
                 Material = e.RenderMaterial,
                 Owner = hit.Owner,
                 Color = hit.ColorOverride,
+                Variant = fibreVariant,
             });
         }
     }
 
     void SpawnFreeFly(in StrokePrimitive s, in StrokeEmission e,
                                      string? particleMaterial, int seed, float visibleLen,
-                                     float time, Vector2? clusterBaseDir)
+                                     float time, Vector2? clusterBaseDir, int fibreVariant)
     {
         if (_free.Full) return;
 
@@ -439,6 +448,7 @@ public sealed class StrokeShed
             Material = particleMaterial,
             Owner = s.Owner,
             Color = s.ColorOverride,
+            Variant = e.Role == PrimitiveRole.Fibre ? fibreVariant : 0,
         });
     }
 
@@ -471,7 +481,7 @@ public sealed class StrokeShed
     }
 
     void SpawnFlow(in StrokePrimitive s, in StrokeEmission e, in StrokeFlowOptions f,
-                                  string? particleMaterial, int seed, float visibleLen, bool flowToTip, float time)
+                                  string? particleMaterial, int seed, float visibleLen, bool flowToTip, float time, int fibreVariant)
     {
         if (_flowCount >= FlowCapacity) return;
 
@@ -494,6 +504,7 @@ public sealed class StrokeShed
             Brightness = s.Brightness,
             Role = e.Role,
             ColorOverride = s.ColorOverride,
+            Variant = e.Role == PrimitiveRole.Fibre ? fibreVariant : 0,
 
             Arc = arc,
             BaseSpeed = HashRange(seed + 3, f.SpeedMin, f.SpeedMax),
@@ -568,6 +579,7 @@ public sealed class StrokeShed
                 Role = d.Role,
                 MaterialName = d.MaterialName,
                 ColorOverride = d.ColorOverride,
+                Variant = d.Variant,
             }, d.Owner);
         }
     }

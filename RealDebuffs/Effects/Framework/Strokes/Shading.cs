@@ -194,6 +194,12 @@ public static class SurfacePresets
         Albedo: new(0.110f, 0.044f, 0.020f), F0: new(0.05f, 0.03f, 0.02f),
         Metalness: 0.04f, Roughness: 0.92f, EnvStrength: 0.04f, Ambient: 0.012f);
 
+    /// Snow and similar pale deposits: diffuse, soft, with a cool subsurface tint.
+    public static readonly SurfaceSpec Powder = new(
+        Albedo: new(0.80f, 0.86f, 0.95f), F0: new(0.04f),
+        Metalness: 0.0f, Roughness: 0.92f, EnvStrength: 0.22f, Ambient: 0.28f,
+        Wrap: 0.45f, Scatter: new(0.35f, 0.50f, 0.80f));
+
     /// Horn: near-black keratin with a smooth satin skin
     public static readonly SurfaceSpec Horn = new(
         Albedo: new(0.012f, 0.009f, 0.008f), F0: new(0.050f, 0.046f, 0.042f),
@@ -245,15 +251,6 @@ public abstract class NormalLut
         return Blend(i, tx, ty, StudioLighting.Transition);
     }
 
-    /// Samples two same-size tables at one normal, sharing the coordinate setup.
-    protected static void Sample4Pair(NormalLut a, NormalLut b, float nx, float ny, out Vector4 ca, out Vector4 cb)
-    {
-        a.Locate(nx, ny, out int i, out float tx, out float ty);
-        float blend = StudioLighting.Transition;
-        ca = a.Blend(i, tx, ty, blend);
-        cb = b.Blend(i, tx, ty, blend);
-    }
-
     void Locate(float nx, float ny, out int i, out float tx, out float ty)
     {
         int N = _n;
@@ -300,13 +297,6 @@ public sealed class Matcap : NormalLut
     {
         Vector4 c = Sample4(nx, ny);
         return new(c.X, c.Y, c.Z);
-    }
-
-    public static void SamplePair(Matcap a, Matcap b, float nx, float ny, out Vector3 ca, out Vector3 cb)
-    {
-        Sample4Pair(a, b, nx, ny, out Vector4 va, out Vector4 vb);
-        ca = new(va.X, va.Y, va.Z);
-        cb = new(vb.X, vb.Y, vb.Z);
     }
 
     static Vector3 Shade(Vector3 n, in SurfaceSpec s, in StudioLightRig lights)
@@ -409,60 +399,7 @@ internal static class StrandShading
     /// Colour a strand hazes toward as its Depth approaches 1.
     public static readonly Vector3 DepthFog = new(0.105f, 0.125f, 0.165f);
 
-    public static readonly uint ShadowTint = Pack(0.015f, 0.016f, 0.022f);
     public static readonly uint FlareWarm  = Pack(1.00f, 0.80f, 0.52f);
-
-    /// Soft cast band under the strand, displaced away from the key light.
-    public static void DrawShadow(ImDrawListPtr dl, StrandPath path, float scale, float depth, float alpha,
-                                  in MaterialContext ctx, bool closed, float visibleLen)
-    {
-        float a = alpha * 0.40f * (1f - 0.45f * depth) * StudioLighting.ShadowStrength;
-        if (a <= 0.004f) return;
-
-        float total = path.Length;
-        bool full = closed || visibleLen >= total;
-        float s0 = closed ? 0f : (full ? -scale * 0.5f : 0f);
-        float s1 = closed ? total : (full ? total + scale * 0.5f : visibleLen);
-        int rows = Math.Clamp((int)((s1 - s0) / (scale * 0.5f)), 3, 40);
-        float reach = scale * 0.60f * (1f - 0.55f * depth) * StudioLighting.ShadowStrength;
-        Vector2 offset = StudioLighting.ShadowDirection * reach;
-        float hw = scale * 0.34f;
-        float soft = hw * (0.9f + 1.1f * depth);
-
-        ReadOnlySpan<float> across = stackalloc float[5] { -1f, -0.55f, 0f, 0.55f, 1f };
-        ReadOnlySpan<float> prof = stackalloc float[5] { 0f, 0.62f, 1f, 0.62f, 0f };
-
-        int v = 0;
-        for (int r = 0; r <= rows; r++)
-        {
-            float sArc = s0 + (s1 - s0) * r / rows;
-            Vector2 p, t;
-            if (closed) SampleLoop(path, sArc, total, (s1 - s0) / rows * 0.5f, out p, out t);
-            else        path.SampleAtArc(sArc, out p, out t);
-            Vector2 nrm = new(-t.Y, t.X);
-            float edgeFade = closed ? 1f : Min(1f, Min(r, rows - r) / 1.5f);
-
-            for (int c = 0; c < 5; c++)
-            {
-                float w = across[c];
-                MeshDraw.P[v] = p + offset + nrm * (w * (hw + soft * 0.5f * Abs(w)));
-                MeshDraw.C[v] = WithAlpha(ShadowTint, a * prof[c] * edgeFade);
-                v++;
-            }
-        }
-        MeshDraw.Grid(dl, 4, rows, MeshDraw.WhiteUv(ctx.Time));
-    }
-
-    /// Position and tangent at arc length s on a closed loop; the wrapping central difference hides the seam.
-    static void SampleLoop(StrandPath path, float s, float total, float h, out Vector2 p, out Vector2 t)
-    {
-        path.SampleAtArc(DrawHelpers.Wrap(s, total), out p, out _);
-        path.SampleAtArc(DrawHelpers.Wrap(s + h, total), out Vector2 ahead, out _);
-        path.SampleAtArc(DrawHelpers.Wrap(s - h, total), out Vector2 behind, out _);
-        Vector2 d = ahead - behind;
-        float len = d.Length();
-        t = len > 1e-4f ? d / len : new Vector2(1f, 0f);
-    }
 
     /// A bright pip with a warm halo, for the tip of a strand that is still growing or flying.
     public static void DrawFlare(ImDrawListPtr dl, Vector2 tip, float bar, float k, in MaterialContext ctx)

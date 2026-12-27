@@ -145,8 +145,9 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         // stray hairs standing out of the lay: what tells the eye it is fibre and not plastic (Fx strands, over the tube's edges)
         if (gpu.Fx is { } fx && !film)
         {
-            uint pale = DrawHelpers.Tint(DrawHelpers.Pack(0.56f, 0.45f, 0.29f), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
-            uint dim = DrawHelpers.Tint(DrawHelpers.Pack(0.20f, 0.15f, 0.09f), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
+            Vector3 fibre = FibreColor(FibreVariant(s.Seed));
+            uint pale = DrawHelpers.Tint(DrawHelpers.Pack(Vector3.Min(Vector3.One, fibre * 1.55f)), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
+            uint dim = DrawHelpers.Tint(DrawHelpers.Pack(fibre * 0.62f), Saturate(alpha * (1f - look.Fog)), ColorOverrideActive);
             float gap = Max(7f * px, diameter * 0.34f), next = gap;
             int hair = 0;
             for (int i = 1; i < n && hair < MaxHairs; i++)
@@ -196,6 +197,21 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         public readonly float Arc(int i) => BodyStart + (BodyEnd - BodyStart) * i / BodyRows;
     }
 
+    /// Stable material choice shared by the rope surface and every fibre it sheds: 1 hemp, 2 manila, 3 tarred (0 remains the generic fibre palette).
+    public static int FibreVariant(int seed)
+    {
+        float pick = Hash01(seed + 41);
+        return pick < 0.55f ? 1 : (pick < 0.85f ? 2 : 3);
+    }
+
+    /// Base fibre colour in linear RGB. ParticleFibre derives its lit, dull and glint tones from this palette.
+    public static Vector3 FibreColor(int variant) => variant switch
+    {
+        2 => SurfacePresets.Manila.Albedo,
+        3 => SurfacePresets.Tarred.Albedo,
+        _ => SurfacePresets.Hemp.Albedo,
+    };
+
     /// This rope's character, detail and cut, for drawing and the chart alike (false = nothing to show).
     bool Setup(in StrokePrimitive s, float px, float shortSide, float time, float alpha,
                        out Tier tier, out Look look, out Cut cut)
@@ -222,8 +238,13 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         tier = diameter >= 21f * px ? Full : (diameter >= 15f * px ? Fine : (diameter >= 8f * px ? Medium : Coarse));
 
         // this rope's own character, reseeded from the stroke's seed
-        float pick = Hash01(seed + 41);
-        int material = pick < 0.55f ? GpuMaterials.Hemp : (pick < 0.85f ? GpuMaterials.Manila : GpuMaterials.Tarred);
+        int fibreVariant = FibreVariant(seed);
+        int material = fibreVariant switch
+        {
+            2 => GpuMaterials.Manila,
+            3 => GpuMaterials.Tarred,
+            _ => GpuMaterials.Hemp,
+        };
         float layLen = diameter * LayLength * HashRange(seed + 43, 0.92f, 1.08f);
         float psi0 = Hash01(seed + 44);
         float ph1 = HashRange(seed + 45, 0f, Tau);
@@ -381,7 +402,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         CoatDraw.Slopes(ch, R, V, closed, axis);
     }
 
-    /// Film standoff: th up to 1.5x hold, then eased to maxDraw (deeper is a drop) so the underside throws no fins; shading keeps th.
+    /// CPU reference for the GPU film silhouette profile; kept in sync by the coat regression harness.
     internal static float FilmOffset(float th, float hold, float maxDraw)
     {
         float knee = Min(1.5f * hold, 0.8f * maxDraw);

@@ -13,6 +13,8 @@ internal static class LiquidDraw
         public int Group;
     }
 
+    static readonly Vector3 LiquidWhite = new(0.90f, 0.95f, 0.98f);
+
     static Vector3 KeyH => Vector3.Normalize(StudioLighting.Key + Vector3.UnitZ);
     static Vector3 FillH => Vector3.Normalize(StudioLighting.Fill + Vector3.UnitZ);
 
@@ -134,7 +136,7 @@ internal static class LiquidDraw
         Vector3 sky = Lit(look.Thin * 1.15f + Matcap.EnvAverage * 2f);
         Vector3 key = Lit(StudioLighting.KeyColor * (0.9f + look.Gloss * 0.7f));
         Vector3 under = Lit(Vector3.Lerp(look.Thin, Vector3.One, 0.40f) * (StudioLighting.FillColor * 1.3f + StudioLighting.KeyColor * 0.5f));
-        Vector3 white = Lit(Vector3.Lerp(new(0.90f, 0.95f, 0.98f), look.Thin * 1.6f, Min(0.95f, 0.30f + 1.1f * ph.Viscosity)) * (StudioLighting.FillColor * 1.3f + StudioLighting.KeyColor * 0.55f));
+        Vector3 white = Lit(Vector3.Lerp(LiquidWhite, look.Thin * 1.6f, Min(0.95f, 0.30f + 1.1f * ph.Viscosity)) * (StudioLighting.FillColor * 1.3f + StudioLighting.KeyColor * 0.55f));
         float sheen = 0.45f + 0.5f * look.Gloss;
 
         b.SetField(0, new(b.PoolCols, dx, H, px));
@@ -382,7 +384,7 @@ internal static class LiquidDraw
         if (rows < 2) return;
         var ph = k.L.Phys; var look = k.L.Look; var b = k.B;
         float px = k.Px, seed = j.Seed, gloss = look.Gloss, rough = ph.Churn * j.Churn;
-        Vector3 foam = Lit(Vector3.Lerp(new(0.90f, 0.95f, 0.98f), look.Thin * 1.6f, 0.35f + 0.5f * ph.Viscosity) * (StudioLighting.FillColor * 1.4f + StudioLighting.KeyColor * 0.6f));
+        Vector3 foam = Lit(Vector3.Lerp(LiquidWhite, look.Thin * 1.6f, 0.35f + 0.5f * ph.Viscosity) * (StudioLighting.FillColor * 1.4f + StudioLighting.KeyColor * 0.6f));
         Vector3 spark = Lit(StudioLighting.KeyColor * 2.4f), shade = Lit(look.Deep * 0.45f), white = Lit(StudioLighting.KeyColor * 2.2f);
         if (!b.BeginRibbon(new GpuBatch.RibbonSpec
         {

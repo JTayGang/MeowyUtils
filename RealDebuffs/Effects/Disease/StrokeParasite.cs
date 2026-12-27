@@ -923,12 +923,14 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
 
     // Tip
 
+    static readonly uint TipSlime = Pack(0.82f, 0.95f, 0.55f);
+
     static void DrawTip(ImDrawListPtr dl, Vector2 tip, float bar, float k, in Look look, in MaterialContext ctx)
     {
         if (k <= 0.004f) return;
         // A slime bead on a still-reaching tentacle tip: a hard pinprick glint and the faintest sheen.
-        uint halo = WithAlpha(Pack(0.82f, 0.95f, 0.55f), 0.11f * k * look.Alpha);
-        uint clear = WithAlpha(Pack(0.82f, 0.95f, 0.55f), 0f);
+        uint halo = WithAlpha(TipSlime, 0.11f * k * look.Alpha);
+        uint clear = WithAlpha(TipSlime, 0f);
         uint pip = WithAlpha(Pack(1.00f, 1.00f, 0.92f), 0.90f * k * look.Alpha);
         Span<float> rr = stackalloc float[2] { bar * 0.9f, bar * 2.3f };
         Span<uint> cc = stackalloc uint[2] { halo, clear };

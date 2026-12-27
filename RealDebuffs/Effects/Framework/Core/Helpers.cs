@@ -185,10 +185,10 @@ internal static class DrawHelpers
         return new(mx - (mx - c.X) * k, mx - (mx - c.Y) * k, mx - (mx - c.Z) * k);
     }
 
-    /// How far a recolour pulls a material's own saturation toward the picked colour's
+    /// How far a recolour pulls a material's own saturation toward the picked colour's.
     public const float SoftDye = 0.4f;
 
-    /// Moves c's saturation amount of the way toward target.
+    /// CPU reference used by the regression harness for the matching GPU recolour path.
     public static Vector3 BoostSaturation(Vector3 c, float target, float amount)
     {
         float mx = Max(c.X, Max(c.Y, c.Z));

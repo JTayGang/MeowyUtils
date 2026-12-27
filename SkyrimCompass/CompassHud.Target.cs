@@ -221,7 +221,7 @@ public sealed partial class CompassHud
         if (_cfg.ShowTargetHealthPercent && isChara)
         {
             float taper = MathF.Min(h * 0.9f, w * 0.35f);
-            int pctInt = Math.Clamp((int)MathF.Round(_dispTargetHp * 100f), 0, 100);
+            int pctInt = Math.Clamp((int)MathF.Ceiling(_dispTargetHp * 100f), 0, 100);
             var pctSize = GetPctLabelSize(pctInt, fontHandle);
             float pctX = Math.Clamp(x + taper, x + 2f, MathF.Max(x + 2f, x + w - pctSize.X - 2f));
             DrawPercent(dl, PctLabels[pctInt], pctX, y + h + MathF.Max(4f, fontSize * 0.25f), fontSize, alpha);
@@ -381,7 +381,7 @@ public sealed partial class CompassHud
         {
             float taper = MathF.Min(h * 0.9f, w * 0.35f);
             float size = ImGui.GetFontSize();
-            int pctInt = Math.Clamp((int)MathF.Round(frac * 100f), 0, 100);
+            int pctInt = Math.Clamp((int)MathF.Ceiling(frac * 100f), 0, 100);
             var psz = GetPctLabelSize(pctInt, totFontHandle);
             float pctX = Math.Clamp(x + w - taper - psz.X, x + 2f, MathF.Max(x + 2f, x + w - psz.X - 2f));
             DrawPercent(dl, PctLabels[pctInt], pctX, y + h + MathF.Max(4f, size * 0.25f), size, alpha);

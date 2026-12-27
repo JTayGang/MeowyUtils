@@ -105,6 +105,24 @@ static class DriverTests
     {
         T.Section("S. Grab driver: the real strand hugging a limb that is lifted and turned over");
 
+        var distanceProbe = new GrabTentacleDriver();
+        Vector3 distanceAnchor = new(1.25f, -0.4f, 2.1f);
+        distanceProbe.Start(distanceAnchor, 0f, 0f, 0f);
+        bool squaredDistanceMatches = true;
+        foreach (Vector3 point in new[]
+        {
+            Vector3.Zero,
+            new Vector3(-3.5f, 1.2f, 0.75f),
+            new Vector3(1.25f, 2.3f, -4f),
+        })
+        {
+            float distance = distanceProbe.DistanceToAnchor(point);
+            float squared = distanceProbe.DistanceSquaredToAnchor(point);
+            if (MathF.Abs(squared - distance * distance) > 1e-5f)
+                squaredDistanceMatches = false;
+        }
+        T.Check("squared anchor distances preserve the linear-distance result", squaredDistanceMatches);
+
         Result skin = Simulate(invert: true);
         T.Check("the tentacle reaches the limb and keeps holding it through a lift + inversion", skin.Held);
         T.Check("the coil stays on the skin the whole time (within 12 cm of the bone, never inside it)", skin.WorstBandDistance < 0.12f && skin.MinBandDistance > 0.02f,

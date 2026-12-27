@@ -7,6 +7,27 @@
 #define GROUPS 4          // shadow culling: each strand is four groups of four capsules
 static const float TAU = 6.283185307f;
 
+// Fixed angular samples used by the tube and sucker meshes. Looking these up avoids repeated sin/cos
+// evaluations for vertices whose angles are identical on every strand and every frame.
+static const float2 RingDirections[RING] = {
+    float2( 1.0000000,  0.0000000), float2( 0.8660254,  0.5000000),
+    float2( 0.5000000,  0.8660254), float2( 0.0000000,  1.0000000),
+    float2(-0.5000000,  0.8660254), float2(-0.8660254,  0.5000000),
+    float2(-1.0000000,  0.0000000), float2(-0.8660254, -0.5000000),
+    float2(-0.5000000, -0.8660254), float2( 0.0000000, -1.0000000),
+    float2( 0.5000000, -0.8660254), float2( 0.8660254, -0.5000000)
+};
+static const float2 SuckerDirections[8] = {
+    float2( 1.0000000,  0.0000000), float2( 0.7071068,  0.7071068),
+    float2( 0.0000000,  1.0000000), float2(-0.7071068,  0.7071068),
+    float2(-1.0000000,  0.0000000), float2(-0.7071068, -0.7071068),
+    float2( 0.0000000, -1.0000000), float2( 0.7071068, -0.7071068)
+};
+static const float2 SuckerTubeDirections[4] = {
+    float2( 1.0000000,  0.0000000), float2( 0.0000000,  1.0000000),
+    float2(-1.0000000,  0.0000000), float2( 0.0000000, -1.0000000)
+};
+
 cbuffer FrameCB : register(b0)
 {
     row_major float4x4 ViewProj;
@@ -73,14 +94,16 @@ Surface VSTube(uint id : SV_VertexID, uint strand : SV_InstanceID)
     float3 t = Tangent[i].xyz;
     float3 s = Side[i].xyz;
     float3 up = normalize(cross(t, s));
-    float angle = (id % RING) * (TAU / RING);
-    float3 radial = s * cos(angle) + up * sin(angle);
+    float2 ringDirection = RingDirections[id % RING];
+    float3 radial = s * ringDirection.x + up * ringDirection.y;
     float u = ring / (float)(SAMPLES - 1);
     float phase = Tangent[i].w;
     float time = Look.w;
 
     // Cat-tongue dorsal surface: fine transverse ridges plus larger raised humps.
-    float dorsal = pow(abs(max(sin(angle), 0)), 4);
+    float dorsal = max(ringDirection.y, 0);
+    dorsal *= dorsal;
+    dorsal *= dorsal;
     float ribs = 0.018 * sin(u * TAU * 30 + phase * 0.7 + time * 0.12);
     float humps = 0.060 * pow(abs(max(cos(u * TAU * 9 + phase * 0.31 + time * 0.05), 0)), 8);
     float3 rel = Center[i].xyz + radial * (Center[i].w * (1 + dorsal * (ribs + humps)));
@@ -117,17 +140,17 @@ Surface VSSucker(uint id : SV_VertexID, uint instance : SV_InstanceID)
         float3 disk = cup + outward * (minor * 0.19);
         if (id < 40)
         {
-            float around = (id - 32) * (TAU / 8);
-            disk += (tangent * cos(around) + across * sin(around)) * (major * 0.62);
+            float2 around = SuckerDirections[id - 32];
+            disk += (tangent * around.x + across * around.y) * (major * 0.62);
         }
         return Emit(disk, outward, u, 0, 1, 1, float3(10, 72, 20) / 255.0, strand);
     }
 
-    float angle = (id % 8) * (TAU / 8);
-    float tubeAngle = (id / 8) * (TAU / 4);
-    float3 radial = tangent * cos(angle) + across * sin(angle);
-    float3 normal = normalize(radial * cos(tubeAngle) + outward * sin(tubeAngle));
-    float3 rim = cup + radial * (major + minor * cos(tubeAngle)) + outward * (minor * sin(tubeAngle));
+    float2 around = SuckerDirections[id % 8];
+    float2 tube = SuckerTubeDirections[id / 8];
+    float3 radial = tangent * around.x + across * around.y;
+    float3 normal = normalize(radial * tube.x + outward * tube.y);
+    float3 rim = cup + radial * (major + minor * tube.x) + outward * (minor * tube.y);
     return Emit(rim, normal, u, 0, 0, 1, 0, strand);
 }
 

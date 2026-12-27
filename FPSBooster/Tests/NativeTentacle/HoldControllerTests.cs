@@ -44,9 +44,10 @@ sealed class PipelineSim
     private readonly Vector3[] _prevAnchors = new Vector3[4];
     private readonly bool[] _hadAnchor = new bool[4];
 
-    public PipelineSim(float yaw, Vector3 position, float scale = 1f, LegLayout layout = LegLayout.KneeCalfPair, SpineParent spine = SpineParent.NHara, bool extremities = false)
+    public PipelineSim(float yaw, Vector3 position, float scale = 1f, LegLayout layout = LegLayout.KneeCalfPair,
+        SpineParent spine = SpineParent.NHara, bool extremities = false, SyntheticHumanoid? bodyOverride = null)
     {
-        Body = SyntheticHumanoid.Create(scale, layout: layout, spine: spine, extremities: extremities);
+        Body = bodyOverride ?? SyntheticHumanoid.Create(scale, layout: layout, spine: spine, extremities: extremities);
         Body.Resolve(LegConvention.Auto, out _);
         Controller.Config.PoseVariety = 0f; // the fixed layout, unless a test asks for variety
         Player = new PlayerFrame { Position = position, Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw) };
@@ -142,6 +143,7 @@ static class HoldControllerTests
     {
         T.Section("R. Hold controller + solver + retarget, end to end (player rotated and offset in the world)");
         TwoWrists();
+        AsymmetricArmTargets();
         TwoAnkles();
         WristAndAnkle();
         FourPoint();
@@ -172,6 +174,34 @@ static class HoldControllerTests
         float chestY = sim.PostedOf(BodyJoint.Chest).Y, pelvisY = sim.PostedOf(BodyJoint.Pelvis).Y, wristY = sim.PostedOf(BodyJoint.WristL).Y;
         T.Check("two wrists: hangs below the wrists, upright", wristY > chestY && chestY > pelvisY, $"wrist={wristY - floor:F2} chest={chestY - floor:F2} pelvis={pelvisY - floor:F2}");
         T.Check("two wrists: joints intact", sim.MaxGap < 0.015f, $"worst={sim.MaxGap * 100:F2} cm");
+    }
+
+    static void AsymmetricArmTargets()
+    {
+        var body = SyntheticHumanoid.Create(seed: 31, armsBentHard: true, shoulderHelpers: true);
+        int shoulderL = body.Find("j_ude_a_l"), elbowL = body.Find("j_ude_b_l");
+        Vector3 upper = Vector3.Normalize(body.Pose.Position[elbowL] - body.Pose.Position[shoulderL]);
+        body.Pose.TranslateSubtree(elbowL, upper * 0.075f); // a distinctly longer left upper arm
+        int elbowR = body.Find("j_ude_b_r"), wristR = body.Find("j_te_r");
+        Vector3 forearm = Vector3.Normalize(body.Pose.Position[wristR] - body.Pose.Position[elbowR]);
+        body.Pose.TranslateSubtree(wristR, forearm * 0.01f); // a slightly longer right forearm
+
+        var sim = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f), bodyOverride: body);
+        sim.Run(0.5f);
+        Hold(sim, 0, 1);
+        sim.Run(9f);
+        float left = Vector3.Distance(sim.PostedOf(BodyJoint.ShoulderL), sim.Controller.Holds[0].Anchor);
+        float right = Vector3.Distance(sim.PostedOf(BodyJoint.ShoulderR), sim.Controller.Holds[1].Anchor);
+        float expectedLeft = sim.Metrics.ArmLengthFor(0) * 0.985f;
+        float expectedRight = sim.Metrics.ArmLengthFor(1) * 0.985f;
+        T.Check("asymmetric arms: each wrist target uses its own shoulder-to-wrist reach",
+            left > right + 0.02f && MathF.Abs(left - expectedLeft) < 0.10f && MathF.Abs(right - expectedRight) < 0.10f,
+            $"left={left:F3}m (target {expectedLeft:F3}), right={right:F3}m (target {expectedRight:F3})");
+        T.Check("asymmetric arms: both wrists remain held while the shoulders settle",
+            Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.Controller.Holds[0].Anchor) < 0.04f
+                && Vector3.Distance(sim.PostedOf(BodyJoint.WristR), sim.Controller.Holds[1].Anchor) < 0.04f,
+            $"miss L/R={Vector3.Distance(sim.PostedOf(BodyJoint.WristL), sim.Controller.Holds[0].Anchor) * 100:F1}/"
+                + $"{Vector3.Distance(sim.PostedOf(BodyJoint.WristR), sim.Controller.Holds[1].Anchor) * 100:F1}cm");
     }
 
     static void TwoAnkles()

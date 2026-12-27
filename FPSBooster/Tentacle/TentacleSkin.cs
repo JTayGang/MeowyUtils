@@ -125,8 +125,8 @@ public sealed class SkinShape
     }
 
     /// Replaces the rounded points of every bone that has enough believable vertices with the outermost of them.
-    /// near: the farthest a vertex may be from its bone and still be taken for that bone's skin.
-    public static SkinShape Measured(SkinShape rounded, TentacleModelPose bind, IReadOnlyList<SkinVertex> vertices, Func<int, float> near)
+    /// plausible: whether a vertex can really be that bone's skin; see Plausible.
+    public static SkinShape Measured(SkinShape rounded, TentacleModelPose bind, IReadOnlyList<SkinVertex> vertices, Func<SkinVertex, bool> plausible)
     {
         var shape = new SkinShape(rounded.Points.Length);
         Array.Copy(rounded.Points, shape.Points, rounded.Points.Length);
@@ -134,8 +134,8 @@ public sealed class SkinShape
         foreach (SkinVertex v in vertices)
         {
             if ((uint)v.Bone >= (uint)bind.Count || !TentaclePoseMath.IsFinite(v.Position)) continue;
+            if (!plausible(v)) continue;
             Vector3 offset = v.Position - bind.Position[v.Bone];
-            if (offset.Length() > near(v.Bone)) continue;
             if (!perBone.TryGetValue(v.Bone, out var list)) perBone[v.Bone] = list = new List<Vector3>();
             list.Add(offset);
         }
@@ -162,34 +162,94 @@ public sealed class SkinShape
         return shape;
     }
 
-    /// The lowest point of one bone's skin as posed; +infinity when it has none.
-    public float Lowest(TentacleModelPose pose, int bone, out Vector3 at)
+    // How far skin can be from the stretch of a bone (to the named next one), in metres for a middling body. Generous for
+    // real flesh, far short of what hangs off it.
+    static readonly (string Bone, string? Next, float Reach)[] Thickness = BuildThickness();
+
+    static (string, string?, float)[] BuildThickness()
+    {
+        var list = new List<(string, string?, float)>
+        {
+            ("j_kosi", "j_sebo_a", 0.22f), ("j_sebo_a", "j_sebo_b", 0.22f), ("j_sebo_b", "j_sebo_c", 0.22f), ("j_sebo_c", "j_kubi", 0.23f),
+            ("j_kubi", "j_kao", 0.11f), ("j_kao", null, 0.20f),
+        };
+        foreach (string s in new[] { "_l", "_r" })
+        {
+            list.AddRange(new (string, string?, float)[]
+            {
+                ("j_mune" + s, null, 0.20f), ("j_sako" + s, "j_ude_a" + s, 0.18f), ("j_ude_a" + s, "j_ude_b" + s, 0.11f),
+                ("j_ude_b" + s, "j_te" + s, 0.09f), ("j_te" + s, "j_naka_a" + s, 0.08f), ("j_asi_a" + s, "j_asi_c" + s, 0.18f),
+                ("j_asi_b" + s, null, 0.13f), ("j_asi_c" + s, "j_asi_d" + s, 0.11f), ("j_asi_d" + s, "j_asi_e" + s, 0.16f), ("j_asi_e" + s, null, 0.11f),
+            });
+            foreach (string finger in new[] { "j_hito", "j_naka", "j_kusu", "j_ko", "j_oya" })
+            {
+                list.Add((finger + "_a" + s, finger + "_b" + s, 0.04f));
+                list.Add((finger + "_b" + s, null, 0.05f));
+            }
+        }
+        return list.ToArray();
+    }
+
+    /// A test for measured vertices: near enough to its bone to be body, not hair, a ribbon or a trailing coat. Bones not
+    /// listed (mods' own) get a small reach. scale: the body's height against a middling one.
+    public static Func<SkinVertex, bool> Plausible(TentacleModelPose bind, Func<string, int> find, float scale)
+    {
+        var known = new Dictionary<int, (int Next, float Reach)>();
+        foreach (var (bone, next, reach) in Thickness)
+            if (find(bone) is var index and >= 0 && index < bind.Count)
+                known[index] = (next == null ? -1 : find(next), reach);
+
+        return v =>
+        {
+            if ((uint)v.Bone >= (uint)bind.Count) return false;
+            var (next, reach) = known.TryGetValue(v.Bone, out var found) ? found : (-1, 0.15f);
+            Vector3 start = bind.Position[v.Bone], span = next >= 0 && next < bind.Count ? bind.Position[next] - start : Vector3.Zero;
+            float t = span.LengthSquared() > 1e-8f ? Saturate(Vector3.Dot(v.Position - start, span) / span.LengthSquared()) : 0f;
+            return Vector3.Distance(v.Position, start + span * t) <= reach * scale;
+        };
+    }
+
+    /// The lowest point of one bone's skin as posed; +infinity when it has none. stretch: the bone's own scale.
+    public float Lowest(TentacleModelPose pose, int bone, out Vector3 at, Vector3 stretch)
     {
         at = default;
         float low = float.PositiveInfinity;
         if (Points[bone] is not { } points) return low;
         foreach (Vector3 local in points)
         {
-            Vector3 p = pose.Position[bone] + Vector3.Transform(local, pose.Rotation[bone]);
+            Vector3 p = pose.Position[bone] + Vector3.Transform(local * stretch, pose.Rotation[bone]);
             if (p.Y < low) { low = p.Y; at = p; }
         }
         return low;
     }
+
+    public float Lowest(TentacleModelPose pose, int bone, out Vector3 at) => Lowest(pose, bone, out at, Vector3.One);
 }
 
-/// Brings a posed skeleton's skin up out of the floor: the face by bending the neck, the trunk and knees by raising the
-/// body, hands and feet by reaching the arm or leg again so what was planted stays planted.
+/// Brings a posed skeleton's skin up out of the floor. The hips and legs set the height; the spine then bends so the chest
+/// rests on the floor too, rather than the whole body being held up on it; the neck does the same for the face; and each
+/// arm and leg is reached again so what was planted stays planted.
 public sealed class SkinContact
 {
-    enum Part { None, Trunk, Head, UpperArmL, UpperArmR, HandL, HandR, Thigh, ShinL, ShinR, FootL, FootR }
+    enum Part { None, Trunk, Chest, Head, UpperArmL, UpperArmR, HandL, HandR, Thigh, ShinL, ShinR, FootL, FootR }
+
+    const float MaxSpine = 28f * PI / 180f, MaxNeck = 35f * PI / 180f;
 
     readonly Part[] _part;
-    readonly int _root, _neck = -1;
+    readonly int _root, _neck, _lumbar, _upper;
     readonly int[] _shoulder = new int[2], _elbow = new int[2], _wrist = new int[2], _hip = new int[2], _knee = new int[2], _ankle = new int[2];
     readonly float[] _low = new float[16];
+    readonly int[] _lowBone = new int[16];
 
-    /// How far the body as a whole was raised on the last call, in model units.
+    /// The bones' own scales for this frame (chest size is a scale on the breast bones); null for all ones.
+    public Vector3[]? BoneScales;
+    /// How far the body as a whole was raised (or, settling, lowered) on the last call, in model units.
     public float LastLift { get; private set; }
+    /// How far the spine was bent on the last call, radians; positive raises the chest.
+    public float LastBend { get; private set; }
+    /// The bone whose skin was furthest under the floor before anything was done, and by how much.
+    public int DeepestBone { get; private set; } = -1;
+    public float DeepestDepth { get; private set; }
 
     public SkinContact(TentacleModelPose bind, Func<string, int> find)
     {
@@ -201,6 +261,8 @@ public sealed class SkinContact
         }
         int pelvis = find("j_kosi"), neck = find("j_kubi");
         _neck = neck;
+        _lumbar = find("j_sebo_a");
+        _upper = find("j_sebo_b");
 
         // What moves when the whole body is raised: the highest ancestor of the pelvis short of the very root.
         _root = pelvis;
@@ -211,7 +273,8 @@ public sealed class SkinContact
         {
             if (_root < 0 || !bind.IsDescendant(_root, b)) continue;
             Part part = Part.Trunk;
-            if (neck >= 0 && bind.IsDescendant(neck, b)) part = Part.Head;
+            if (Under(_upper, b)) part = Part.Chest;
+            if (Under(neck, b)) part = Part.Head;
             for (int i = 0; i < 2; i++)
             {
                 if (Under(_wrist[i], b)) part = Part.HandL + i;
@@ -234,15 +297,19 @@ public sealed class SkinContact
         return Vector3.Dot(bind.Position[bone] - bind.Position[from], axis) > 0.6f * axis.LengthSquared();
     }
 
+    float Lowest(TentacleModelPose pose, SkinShape shape, int bone, out Vector3 at)
+        => shape.Lowest(pose, bone, out at, BoneScales != null && bone < BoneScales.Length ? BoneScales[bone] : Vector3.One);
+
     void Survey(TentacleModelPose pose, SkinShape shape)
     {
         Array.Fill(_low, float.PositiveInfinity);
+        Array.Fill(_lowBone, -1);
         for (int b = 0; b < _part.Length; b++)
         {
             Part part = _part[b];
             if (part == Part.None) continue;
-            float low = shape.Lowest(pose, b, out _);
-            if (low < _low[(int)part]) _low[(int)part] = low;
+            float low = Lowest(pose, shape, b, out _);
+            if (low < _low[(int)part]) { _low[(int)part] = low; _lowBone[(int)part] = b; }
         }
     }
 
@@ -257,41 +324,65 @@ public sealed class SkinContact
         return low;
     }
 
-    /// floor: the ground's height in model space. weight: 0 leaves the pose alone, 1 clears the floor completely.
-    /// settle: also bring down what hovers just above the floor, for a body that is meant to be resting on it. tied: bit per
-    /// hand (left, right) that is held on the back and must not be drawn to the ground.
-    public void Resolve(TentacleModelPose pose, SkinShape shape, float floor, float weight, bool settle = false, int tied = 0)
+    /// How high the lowest skin of the hips and of the chest sit, for reports and tests.
+    public (float Hips, float Chest) Heights(TentacleModelPose pose, SkinShape shape)
     {
-        LastLift = 0f;
+        Survey(pose, shape);
+        return (_low[(int)Part.Trunk], _low[(int)Part.Chest]);
+    }
+
+    /// floor: the ground's height in model space. weight: 0 leaves the pose alone, 1 clears the floor completely.
+    /// settle: 0..1, also bring down what hovers just above the floor, for a body that has arrived where it rests (on the way
+    /// down, lowering the hips would fold the still upright legs); restChest:
+    /// the chest and head are among what rests. tied: bit per hand (left, right) held on the back. slack: how far the body
+    /// is deliberately off the floor at this moment (a struggling heave), which settling leaves alone.
+    public void Resolve(TentacleModelPose pose, SkinShape shape, float floor, float weight, float settle = 0f, int tied = 0,
+        bool restChest = false, float slack = 0f)
+    {
+        LastLift = LastBend = DeepestDepth = 0f;
+        DeepestBone = -1;
         weight = Saturate(weight);
         if (weight <= 0f || _root < 0) return;
-
-        // The face first: bending the neck saves raising the whole body for a nose.
-        Survey(pose, shape);
-        float head = Depth(Part.Head, floor) - Depth(Part.Trunk, floor);
-        if (head > 0f && _neck >= 0) BendNeck(pose, shape, head * weight);
+        bool bends = _lumbar >= 0 && _upper >= 0;
 
         Survey(pose, shape);
-        float body = 0f;
-        foreach (Part part in new[] { Part.Trunk, Part.Head, Part.Thigh, Part.ShinL, Part.ShinR, Part.UpperArmL, Part.UpperArmR })
-            body = Max(body, Depth(part, floor));
+        for (int i = 1; i <= (int)Part.FootR; i++)
+            if (floor - _low[i] > DeepestDepth) { DeepestDepth = floor - _low[i]; DeepestBone = _lowBone[i]; }
+
         Span<float> handDepth = stackalloc float[2], footDepth = stackalloc float[2];
         Span<Vector3> wristAt = stackalloc Vector3[2], ankleAt = stackalloc Vector3[2];
         for (int i = 0; i < 2; i++)
         {
             handDepth[i] = Depth(Part.HandL + i, floor);
             footDepth[i] = Depth(Part.FootL + i, floor);
-            if (_wrist[i] >= 0) wristAt[i] = pose.Position[_wrist[i]];
-            if (_ankle[i] >= 0) ankleAt[i] = pose.Position[_ankle[i]];
         }
+        Ends(pose, wristAt, ankleAt);
 
+        // The hips and legs decide how high the body sits.
+        float body = 0f;
+        foreach (Part part in new[] { Part.Trunk, Part.Thigh, Part.ShinL, Part.ShinR })
+            body = Max(body, Depth(part, floor));
+        if (!bends) body = Max(body, Max(Depth(Part.Chest, floor), Depth(Part.Head, floor)));
         pose.TranslateSubtree(_root, new Vector3(0f, body * weight, 0f));
         LastLift = body * weight;
+
+        // A chest still under the floor (lying on it) comes up by the spine bending.
+        if (bends)
+        {
+            Survey(pose, shape);
+            float under = Depth(Part.Chest, floor);
+            if (under > 0f) BendSpine(pose, shape, under * weight);
+        }
+
+        Survey(pose, shape);
+        float head = Depth(Part.Head, floor);
+        if (head > 0f) BendNeck(pose, shape, head * weight);
 
         // Each hand and foot goes back where it was, raised only by as much as it was itself under the floor.
         for (int i = 0; i < 2; i++)
         {
-            Reach(pose, _shoulder[i], _elbow[i], _wrist[i], wristAt[i] + new Vector3(0f, handDepth[i] * weight, 0f));
+            if ((tied & (1 << i)) == 0)
+                Reach(pose, _shoulder[i], _elbow[i], _wrist[i], wristAt[i] + new Vector3(0f, handDepth[i] * weight, 0f));
             Reach(pose, _hip[i], _knee[i], _ankle[i], ankleAt[i] + new Vector3(0f, footDepth[i] * weight, 0f));
         }
 
@@ -300,9 +391,9 @@ public sealed class SkinContact
         for (int i = 0; i < 2; i++)
             Swivel(pose, _shoulder[i], _elbow[i], _wrist[i], Depth(Part.UpperArmL + i, floor) * weight);
 
-        if (settle) Settle(pose, shape, floor, weight, tied);
+        if (settle > 0f) Settle(pose, shape, floor, weight * Saturate(settle), tied, restChest && bends, Max(0f, slack));
 
-        // Whatever a limb could not reach round is cleared by raising everything.
+        // Whatever bending and reaching could not clear is cleared by raising everything.
         Survey(pose, shape);
         float left = 0f;
         for (int i = 1; i <= (int)Part.FootR; i++) left = Max(left, floor - _low[i]);
@@ -313,25 +404,31 @@ public sealed class SkinContact
         }
     }
 
+    void Ends(TentacleModelPose pose, Span<Vector3> wrist, Span<Vector3> ankle)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (_wrist[i] >= 0) wrist[i] = pose.Position[_wrist[i]];
+            if (_ankle[i] >= 0) ankle[i] = pose.Position[_ankle[i]];
+        }
+    }
+
     /// How much of a gap under a part is closed: all of a small one, none of one too big to be anything but intended.
     static float Closing(float gap) => gap > 0f ? gap * (1f - TentaclePoseMath.SmoothStep(0.08f, 0.16f, gap)) : 0f;
 
-    void Settle(TentacleModelPose pose, SkinShape shape, float floor, float weight, int tied)
+    void Settle(TentacleModelPose pose, SkinShape shape, float floor, float weight, int tied, bool restChest, float slack)
     {
+        Span<Vector3> wrist = stackalloc Vector3[2], ankle = stackalloc Vector3[2];
+
         // The body first: if nothing that bears weight is touching, all of it comes down, hands and feet staying put.
         Survey(pose, shape);
         float gap = float.PositiveInfinity;
-        foreach (Part part in new[] { Part.Trunk, Part.Head, Part.Thigh, Part.ShinL, Part.ShinR, Part.UpperArmL, Part.UpperArmR })
+        foreach (Part part in new[] { Part.Trunk, Part.Chest, Part.Head, Part.Thigh, Part.ShinL, Part.ShinR, Part.UpperArmL, Part.UpperArmR })
             gap = Min(gap, _low[(int)part] - floor);
-        float drop = float.IsFinite(gap) ? Closing(gap) * weight : 0f;
+        float drop = float.IsFinite(gap) ? Closing(gap - slack) * weight : 0f;
         if (drop > 0f)
         {
-            Span<Vector3> wrist = stackalloc Vector3[2], ankle = stackalloc Vector3[2];
-            for (int i = 0; i < 2; i++)
-            {
-                if (_wrist[i] >= 0) wrist[i] = pose.Position[_wrist[i]];
-                if (_ankle[i] >= 0) ankle[i] = pose.Position[_ankle[i]];
-            }
+            Ends(pose, wrist, ankle);
             pose.TranslateSubtree(_root, new Vector3(0f, -drop, 0f));
             LastLift -= drop;
             for (int i = 0; i < 2; i++)
@@ -340,6 +437,24 @@ public sealed class SkinContact
                 if ((tied & (1 << i)) == 0) Reach(pose, _shoulder[i], _elbow[i], _wrist[i], wrist[i]);
                 Reach(pose, _hip[i], _knee[i], _ankle[i], ankle[i]);
             }
+        }
+
+        // Then, lying down, the chest and the face: hips on the floor with the chest in the air is a back that has not bent.
+        if (restChest)
+        {
+            Survey(pose, shape);
+            float chest = Closing(_low[(int)Part.Chest] - floor - slack) * weight;
+            if (chest > 0f)
+            {
+                Ends(pose, wrist, ankle);
+                BendSpine(pose, shape, -chest);
+                for (int i = 0; i < 2; i++)
+                    if ((tied & (1 << i)) == 0) Reach(pose, _shoulder[i], _elbow[i], _wrist[i], wrist[i]);
+            }
+
+            Survey(pose, shape);
+            float face = Closing(_low[(int)Part.Head] - floor - slack) * weight;
+            if (face > 0f) BendNeck(pose, shape, -face);
         }
 
         // Then each hand and foot that hovers is set down. Twice: setting one down can leave room the first pass did not have.
@@ -369,20 +484,75 @@ public sealed class SkinContact
         if (under > 0.0005f) Reach(pose, top, middle, end, pose.Position[end] + new Vector3(0f, under, 0f));
     }
 
+    /// Bends the spine at the two lower vertebrae so that the lowest of the chest moves by rise (up positive), as far as
+    /// the back will go. The head keeps the way it was facing.
+    void BendSpine(TentacleModelPose pose, SkinShape shape, float rise)
+    {
+        float target = LowestChest(pose, shape, out _) + rise;
+        if (!float.IsFinite(target)) return;
+        // The hinge is square to the way the back lies, never to the particular point that is lowest: points to either
+        // side of it would otherwise take turns twisting the back one way and the other.
+        int top = _neck >= 0 ? _neck : _upper;
+        Vector3 along = pose.Position[top] - pose.Position[_lumbar];
+        along.Y = 0f;
+        float reach = along.Length();
+        // An upright back has nothing to gain by bending: the effect fades out as it stands up.
+        float usable = TentaclePoseMath.SmoothStep(0.06f, 0.16f, reach);
+        if (usable <= 0f) return;
+        along /= reach;
+        Vector3 axis = Vector3.Normalize(Vector3.Cross(along, Vector3.UnitY));
+
+        Quaternion headFacing = _neck >= 0 ? pose.Rotation[_neck] : Quaternion.Identity;
+        float total = 0f;
+        for (int pass = 0; pass < 4; pass++)
+        {
+            float low = LowestChest(pose, shape, out Vector3 at);
+            float level = Max(0.18f, Vector3.Dot(at - pose.Position[_lumbar], along));
+            float step = Math.Clamp((target - low) / level * usable, -MaxSpine - total, MaxSpine - total);
+            pose.RotateSubtree(_lumbar, pose.Position[_lumbar], Quaternion.CreateFromAxisAngle(axis, step * 0.55f));
+            pose.RotateSubtree(_upper, pose.Position[_upper], Quaternion.CreateFromAxisAngle(axis, step * 0.45f));
+            total += step;
+        }
+        LastBend += total;
+        if (_neck >= 0) pose.RotateSubtree(_neck, pose.Position[_neck], Quaternion.Normalize(headFacing * Quaternion.Conjugate(pose.Rotation[_neck])));
+    }
+
+    float LowestChest(TentacleModelPose pose, SkinShape shape, out Vector3 lowest)
+    {
+        lowest = default;
+        float low = float.PositiveInfinity;
+        for (int b = 0; b < _part.Length; b++)
+        {
+            if (_part[b] != Part.Chest) continue;
+            float y = Lowest(pose, shape, b, out Vector3 at);
+            if (y < low) { low = y; lowest = at; }
+        }
+        return low;
+    }
+
+    /// Turns the neck so that the lowest of the head moves by rise.
     void BendNeck(TentacleModelPose pose, SkinShape shape, float rise)
     {
+        if (_neck < 0) return;
         Vector3 pivot = pose.Position[_neck], lowest = default;
         float low = float.PositiveInfinity;
         foreach (int b in pose.Subtree(_neck))
         {
-            float y = shape.Lowest(pose, b, out Vector3 at);
+            float y = Lowest(pose, shape, b, out Vector3 at);
             if (y < low) { low = y; lowest = at; }
         }
-        Vector3 lever = lowest - pivot;
-        float level = Sqrt(lever.X * lever.X + lever.Z * lever.Z);
-        if (level < 0.03f) return;
-        Vector3 axis = TentaclePoseMath.NormalizeOr(Vector3.Cross(lever, Vector3.UnitY), Vector3.UnitX);
-        float angle = Min(rise / level, 30f * PI / 180f);
+        Vector3 centre = Vector3.Zero;
+        int bones = 0;
+        foreach (int b in pose.Subtree(_neck)) { centre += pose.Position[b]; bones++; }
+        Vector3 along = centre / Math.Max(1, bones) - pivot;
+        along.Y = 0f;
+        float reach = along.Length();
+        float usable = TentaclePoseMath.SmoothStep(0.015f, 0.05f, reach);
+        if (usable <= 0f) return;
+        along /= reach;
+        Vector3 axis = Vector3.Normalize(Vector3.Cross(along, Vector3.UnitY));
+        float level = Max(0.07f, Vector3.Dot(lowest - pivot, along));
+        float angle = Math.Clamp(rise / level * usable, -MaxNeck, MaxNeck);
         pose.RotateSubtree(_neck, pivot, Quaternion.CreateFromAxisAngle(axis, angle));
     }
 
@@ -431,7 +601,8 @@ public sealed class SkinContact
         float radius = out_.Length();
         if (radius < 0.02f || up.LengthSquared() < 0.04f) return;
         if (!TentaclePoseMath.TrySignedAngle(out_, up, line, out float toUp)) return;
-        float angle = Math.Clamp(toUp, -Min(rise / radius, 0.7f), Min(rise / radius, 0.7f));
+        // An elbow pointing straight down could go round either way, and would hop between them: leave that one alone.
+        float angle = Math.Clamp(toUp, -Min(rise / radius, 0.7f), Min(rise / radius, 0.7f)) * (1f - TentaclePoseMath.SmoothStep(0.7f * PI, 0.95f * PI, Abs(toUp)));
         Quaternion kept = pose.Rotation[end];
         pose.RotateSubtree(top, root, Quaternion.CreateFromAxisAngle(line, angle));
         pose.RotateSubtree(end, pose.Position[end], Quaternion.Normalize(kept * Quaternion.Conjugate(pose.Rotation[end])));

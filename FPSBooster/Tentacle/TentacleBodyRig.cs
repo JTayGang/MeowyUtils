@@ -310,6 +310,10 @@ public static class TentacleBodyRigResolver
     static float Dist(TentacleModelPose pose, int a, int b) => Vector3.Distance(pose.Position[a], pose.Position[b]);
 }
 
+/// A feasible result from the anatomical two-bone arm solve. ReachError is the distance by which the requested wrist target
+/// had to be projected onto the arm's reachable annulus.
+public readonly record struct TentacleArmSolution(Vector3 Elbow, Vector3 Wrist, float FlexionRadians, float ReachError);
+
 /// Elbow/knee fold direction handling shared by the solver and the retargeter.
 public static class TentacleHingeMath
 {
@@ -341,6 +345,52 @@ public static class TentacleHingeMath
         Vector3 a = TentaclePoseMath.NormalizeOr(shoulder - elbow, Vector3.UnitY);
         Vector3 b = TentaclePoseMath.NormalizeOr(wrist - elbow, Vector3.UnitY);
         return Acos(Math.Clamp(Vector3.Dot(a, b), -1f, 1f));
+    }
+
+    /// Solves an arm as a true two-link chain. Segment lengths and the existing ragdoll's 145° maximum elbow flexion are
+    /// hard limits; the preferred elbow selects the bend plane only after those limits have been applied. This keeps the
+    /// hand on the closest reachable point without stretching either bone, including when clavicle motion shifts the
+    /// shoulder away from the ragdoll's idealized joint position.
+    public static bool TrySolveTwoBoneArm(Vector3 shoulder, Vector3 requestedWrist, Vector3 preferredElbow, Vector3 fallbackFold,
+        float upperLength, float lowerLength, out TentacleArmSolution solution)
+    {
+        solution = default;
+        if (!TentaclePoseMath.IsFinite(shoulder) || !TentaclePoseMath.IsFinite(requestedWrist)
+            || !TentaclePoseMath.IsFinite(preferredElbow) || !TentaclePoseMath.IsFinite(fallbackFold)
+            || !float.IsFinite(upperLength) || !float.IsFinite(lowerLength)
+            || upperLength <= 1e-4f || lowerLength <= 1e-4f)
+            return false;
+
+        const float maximumFlexion = 145f * (PI / 180f);
+        float minimumInterior = PI - maximumFlexion;
+        float minimumReachSquared = upperLength * upperLength + lowerLength * lowerLength
+            - 2f * upperLength * lowerLength * Cos(minimumInterior);
+        float minimumReach = Sqrt(Max(1e-10f, minimumReachSquared));
+        float maximumReach = upperLength + lowerLength;
+
+        Vector3 wanted = requestedWrist - shoulder;
+        float wantedDistance = wanted.Length();
+        Vector3 axis = TentaclePoseMath.NormalizeOr(wanted,
+            TentaclePoseMath.NormalizeOr(preferredElbow - shoulder, -Vector3.UnitY));
+        float reach = Math.Clamp(wantedDistance, minimumReach, maximumReach);
+        Vector3 wrist = shoulder + axis * reach;
+
+        // Law of cosines gives the elbow's projection along the shoulder-to-wrist axis. Its remaining component is
+        // selected from the simulated elbow, preserving the ragdoll's chosen side of the arm rather than flipping to a
+        // fixed analytic branch whenever the wrist crosses the shoulder plane.
+        float along = (upperLength * upperLength - lowerLength * lowerLength + reach * reach) / (2f * reach);
+        float height = Sqrt(Max(0f, upperLength * upperLength - along * along));
+        Vector3 pole = TentaclePoseMath.ProjectOnPlane(preferredElbow - shoulder, axis);
+        if (pole.LengthSquared() < 1e-10f)
+            pole = TentaclePoseMath.ProjectOnPlane(fallbackFold, axis);
+        pole = TentaclePoseMath.NormalizeOr(pole, TentaclePoseMath.SafePerpendicular(axis));
+        Vector3 elbow = shoulder + axis * along + pole * height;
+
+        float cosine = Math.Clamp((upperLength * upperLength + lowerLength * lowerLength - reach * reach)
+            / (2f * upperLength * lowerLength), -1f, 1f);
+        float flexion = PI - Acos(cosine);
+        solution = new TentacleArmSolution(elbow, wrist, flexion, Abs(wantedDistance - reach));
+        return TentaclePoseMath.IsFinite(elbow) && TentaclePoseMath.IsFinite(wrist);
     }
 }
 

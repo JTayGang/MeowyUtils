@@ -43,9 +43,104 @@ static class RetargetTests
         return MathF.Abs(Vector3.Dot(Vector3.Normalize(work.Position[toe] - work.Position[ankle]), lateral));
     }
 
+    static void ArmGeometry()
+    {
+        Vector3 shoulder = new(0.1f, 1.2f, -0.05f);
+        Vector3 requested = shoulder + new Vector3(0.26f, -0.22f, 0.17f);
+        Vector3 preferred = shoulder + new Vector3(0.18f, -0.20f, 0.11f);
+        const float upper = 0.31f, lower = 0.25f;
+        bool solved = TentacleHingeMath.TrySolveTwoBoneArm(shoulder, requested, preferred, Vector3.UnitZ,
+            upper, lower, out TentacleArmSolution result);
+        float upperError = solved ? MathF.Abs(Vector3.Distance(shoulder, result.Elbow) - upper) : float.MaxValue;
+        float lowerError = solved ? MathF.Abs(Vector3.Distance(result.Elbow, result.Wrist) - lower) : float.MaxValue;
+        Vector3 axis = solved ? Vector3.Normalize(result.Wrist - shoulder) : Vector3.UnitY;
+        Vector3 wantedPole = solved ? Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(preferred - shoulder, axis)) : Vector3.UnitX;
+        Vector3 actualPole = solved ? Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(result.Elbow - shoulder, axis)) : Vector3.UnitX;
+        T.Check("two-bone arm: feasible targets preserve both measured bone lengths and the preferred elbow side",
+            solved && upperError < 1e-5f && lowerError < 1e-5f && Vector3.Dot(wantedPole, actualPole) > 0.999f,
+            $"upper={upperError:E1} lower={lowerError:E1} pole={(solved ? Vector3.Dot(wantedPole, actualPole) : 0f):F3}");
+        T.Check("two-bone arm: elbow flex stays inside the retargeter's 0–145° hinge range",
+            solved && result.FlexionRadians >= -1e-5f && result.FlexionRadians <= 145f * MathF.PI / 180f + 1e-5f,
+            solved ? $"flex={Deg(result.FlexionRadians):F1}°" : "solver rejected a feasible arm");
+
+        bool farSolved = TentacleHingeMath.TrySolveTwoBoneArm(shoulder, shoulder + new Vector3(0f, 1.2f, 0f),
+            preferred, Vector3.UnitZ, upper, lower, out TentacleArmSolution far);
+        T.Check("two-bone arm: an overextended wrist is projected to full reach without stretching",
+            farSolved && MathF.Abs(Vector3.Distance(shoulder, far.Wrist) - (upper + lower)) < 1e-5f
+                && far.ReachError > 0.5f && far.FlexionRadians < 1e-4f,
+            farSolved ? $"reach error={far.ReachError:F3}m" : "solver rejected an overextended target");
+
+        bool nearSolved = TentacleHingeMath.TrySolveTwoBoneArm(shoulder, shoulder, preferred, Vector3.UnitZ,
+            upper, lower, out TentacleArmSolution near);
+        T.Check("two-bone arm: a wrist target inside the elbow-clearance radius clamps to the maximum bend",
+            nearSolved && near.ReachError > 0.1f && MathF.Abs(Deg(near.FlexionRadians) - 145f) < 0.02f,
+            nearSolved ? $"flex={Deg(near.FlexionRadians):F2}° error={near.ReachError:F3}m" : "solver rejected a folded target");
+        T.Check("two-bone arm: degenerate bone lengths return a safe failure",
+            !TentacleHingeMath.TrySolveTwoBoneArm(shoulder, requested, preferred, Vector3.UnitZ, 0f, lower, out _));
+    }
+
+    static void AsymmetricSkeletons()
+    {
+        foreach (float scale in new[] { 0.6f, 1.35f })
+        {
+            var body = SyntheticHumanoid.Create(scale: scale, seed: 19, armsBentHard: true, shoulderHelpers: true);
+            int leftShoulder = body.Find("j_ude_a_l"), leftElbow = body.Find("j_ude_b_l");
+            Vector3 upper = Vector3.Normalize(body.Pose.Position[leftElbow] - body.Pose.Position[leftShoulder]);
+            body.Pose.TranslateSubtree(leftElbow, upper * (0.05f * scale)); // distinctly longer left upper arm
+            int rightElbow = body.Find("j_ude_b_r"), rightWrist = body.Find("j_te_r");
+            Vector3 forearm = Vector3.Normalize(body.Pose.Position[rightWrist] - body.Pose.Position[rightElbow]);
+            body.Pose.TranslateSubtree(rightWrist, forearm * (0.01f * scale)); // slightly longer right forearm
+            bool resolved = body.Resolve(LegConvention.Auto, out string failure);
+            if (!resolved)
+            {
+                T.Check($"asymmetric scale {scale:F2}: modified skeleton still resolves", false, failure);
+                continue;
+            }
+            BodyMetrics metrics = BodyMetrics.FromJoints(body.Joints(body.Pose));
+            float measuredLeft = Vector3.Distance(body.Pose.Position[body.Rig[BodyJoint.ShoulderL]], body.Pose.Position[body.Rig[BodyJoint.ElbowL]])
+                + Vector3.Distance(body.Pose.Position[body.Rig[BodyJoint.ElbowL]], body.Pose.Position[body.Rig[BodyJoint.WristL]]);
+            float measuredRight = Vector3.Distance(body.Pose.Position[body.Rig[BodyJoint.ShoulderR]], body.Pose.Position[body.Rig[BodyJoint.ElbowR]])
+                + Vector3.Distance(body.Pose.Position[body.Rig[BodyJoint.ElbowR]], body.Pose.Position[body.Rig[BodyJoint.WristR]]);
+            T.Check($"asymmetric scale {scale:F2}: hold metrics retain each arm's independent reach",
+                MathF.Abs(metrics.ArmLengthFor(0) - measuredLeft) < 1e-5f
+                    && MathF.Abs(metrics.ArmLengthFor(1) - measuredRight) < 1e-5f
+                    && MathF.Abs(metrics.ArmLengthFor(0) - metrics.ArmLengthFor(1)) > 0.02f * scale,
+                $"left={metrics.ArmLengthFor(0):F3}m right={metrics.ArmLengthFor(1):F3}m mean={metrics.ArmLength:F3}m");
+
+            var sim = new SuspensionSim(body);
+            var pins = new[]
+            {
+                (BodyJoint.WristL, sim.Base(BodyJoint.WristL) + new Vector3(0.12f * scale, 0.42f * scale, 0.04f * scale)),
+                (BodyJoint.WristR, sim.Base(BodyJoint.WristR) + new Vector3(-0.12f * scale, 0.42f * scale, 0.04f * scale)),
+            };
+            var holds = SuspensionTests.Lift(sim, pins);
+            sim.Run(8f, holds, t => Smooth((t - 0.4f) / 1.5f));
+            TentacleModelPose work = Apply(sim);
+            float lengthError = 0f, endpointMiss = 0f;
+            foreach (bool left in new[] { true, false })
+            {
+                BodyJoint shoulder = left ? BodyJoint.ShoulderL : BodyJoint.ShoulderR;
+                BodyJoint elbow = left ? BodyJoint.ElbowL : BodyJoint.ElbowR;
+                BodyJoint wrist = left ? BodyJoint.WristL : BodyJoint.WristR;
+                int s = body.Rig[shoulder], e = body.Rig[elbow], w = body.Rig[wrist];
+                lengthError = MathF.Max(lengthError, MathF.Abs(Vector3.Distance(work.Position[s], work.Position[e])
+                    - Vector3.Distance(sim.Anim.Position[s], sim.Anim.Position[e])));
+                lengthError = MathF.Max(lengthError, MathF.Abs(Vector3.Distance(work.Position[e], work.Position[w])
+                    - Vector3.Distance(sim.Anim.Position[e], sim.Anim.Position[w])));
+                endpointMiss = MathF.Max(endpointMiss, Vector3.Distance(work.Position[w], sim.Now(wrist)));
+            }
+            T.Check($"asymmetric scale {scale:F2}: retarget preserves each arm's own segment lengths",
+                lengthError < 4e-4f, $"worst segment error={lengthError:E1}");
+            T.Check($"asymmetric scale {scale:F2}: both retargeted wrists follow the simulated skeleton",
+                endpointMiss < 0.05f * scale + 0.003f, $"worst wrist miss={endpointMiss * 100:F2}cm");
+        }
+    }
+
     public static void Run()
     {
         T.Section("P. Skeleton output");
+        ArmGeometry();
+        AsymmetricSkeletons();
 
         var still = SuspensionSim.New();
         still.Ragdoll.Step(0f, still.Animation, Array.Empty<SuspensionHold>(), 0f, 0f, still.Settings);

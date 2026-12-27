@@ -194,6 +194,7 @@ static class SuspensionTests
         FrameRate();
         Sizes();
         Cost();
+        CostConfigurations();
     }
 
     static void Struggle()
@@ -293,5 +294,66 @@ static class SuspensionTests
         allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
         T.Check("solver cost per 60 fps frame stays small", ms < 1.5, $"{ms:F3} ms");
         T.Check("solver does not allocate per frame", allocated < 4096, $"{allocated} bytes over 600 frames");
+    }
+
+    /// <summary>Measures equal simulated durations at different frame deltas and representative hold/influence layouts.</summary>
+    static void CostConfigurations()
+    {
+        // The partial profile mirrors the controller's TugArm influence. The final fixture deliberately makes
+        // the distal leg chain kinematic as well, so the fixed/fixed no-op path is exercised directly.
+        float[] tugArmInfluence = { .20f, .30f, .38f, .50f, .28f, .22f, 1f, .15f, 1f, .08f, 1f, .08f, .06f, .06f, .06f, .06f, 0f, 0f };
+        float[] kinematicLegInfluence = { 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 0f, 0f, 0f, 0f };
+        var cases = new (string Label, (BodyJoint, Vector3)[] Pins, int InfluenceProfile)[]
+        {
+            ("two wrists", Wrists(), 0),
+            ("four-point", Four(), 0),
+            ("TugArm influence", Wrists(), 1),
+            ("kinematic lower chain", Wrists(), 2),
+        };
+        const float measuredSeconds = 2f;
+
+        foreach (var (label, pins, influenceProfile) in cases)
+        {
+            Vector3[]? at20 = null, at60 = null, at144 = null;
+            foreach (float fps in new[] { 20f, 60f, 144f })
+            {
+                var sim = SuspensionSim.New();
+                if (influenceProfile == 1) Array.Copy(tugArmInfluence, sim.Ragdoll.Influence, tugArmInfluence.Length);
+                else if (influenceProfile == 2) Array.Copy(kinematicLegInfluence, sim.Ragdoll.Influence, kinematicLegInfluence.Length);
+                sim.Settings.Struggle = 0.5f;
+                var holds = Lift(sim, pins);
+                sim.Run(2f, holds, Limp); // initialise, establish grips and warm up before timing
+                SuspensionHold[] fixedHolds = holds(5f);
+
+                float dt = 1f / fps;
+                int frames = (int)MathF.Round(measuredSeconds * fps);
+                int substeps = Math.Clamp((int)MathF.Ceiling(dt * Math.Clamp(sim.Settings.SubstepHz, 240, 2400)), 2, 48);
+                long beforeAllocation = GC.GetAllocatedBytesForCurrentThread();
+                var clock = Stopwatch.StartNew();
+                for (int i = 0; i < frames; i++)
+                    sim.Ragdoll.Step(dt, sim.Animation, fixedHolds, 0f, 1f, sim.Settings);
+                clock.Stop();
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - beforeAllocation;
+
+                Vector3[] snapshot = sim.Snapshot();
+                bool finite = true;
+                foreach (Vector3 point in snapshot)
+                    finite &= float.IsFinite(point.X) && float.IsFinite(point.Y) && float.IsFinite(point.Z);
+                float jointGap = sim.Ragdoll.MaxJointGap();
+
+                double msPerFrame = clock.Elapsed.TotalMilliseconds / frames;
+                double usPerSubstep = clock.Elapsed.TotalMicroseconds / (frames * substeps);
+                T.Check($"solver profile {label} at {fps:F0} fps", finite && sim.Ragdoll.Resets == 0 && allocated < 4096 && jointGap < 0.02f,
+                    $"SubstepHz={sim.Settings.SubstepHz}; substeps/frame={substeps}; ms/frame={msPerFrame:F3}; µs/substep={usPerSubstep:F2}; alloc={allocated} B; resets={sim.Ragdoll.Resets}; joint gap={jointGap * 100:F2} cm");
+
+                if (fps == 20f) at20 = snapshot;
+                else if (fps == 60f) at60 = snapshot;
+                else at144 = snapshot;
+            }
+
+            float worstDelta = MathF.Max(Motion(at60!, at20!), Motion(at60!, at144!));
+            T.Check($"solver profile {label}: 20/60/144 fps converge", worstDelta < 0.04f,
+                $"worst joint Δ={worstDelta * 100:F1} cm over {measuredSeconds:F1} s");
+        }
     }
 }

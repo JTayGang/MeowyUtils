@@ -317,14 +317,6 @@ static class ArmPoseTests
                 travel > 0.1f && anchor < 0.03f && low > 0.05f && shape && sim.Resets == 0 && sim.MaxGap < 0.03f,
                 $"pelvis travels {travel * 100:F0}cm, anchor lag {anchor * 100:F1}cm, lowest {low * 100:F0}cm, ankles {ankles * 100:F0}cm apart");
         }
-
-        var again = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
-        again.Controller.Config.PoseVariety = 1f; again.Controller.Config.PoseSeed = 3; again.Controller.Config.AutoRerollSeconds = 4f;
-        again.Run(0.4f);
-        for (int l = 0; l < 4; l++) again.Holding[l] = true;
-        var seen = new HashSet<string>();
-        for (int f = 0; f < 60 * 20; f++) { again.Step(); seen.Add(again.Controller.Pose.ToString()); }
-        T.Check("auto re-pose moves on to new poses while held", seen.Count >= 3 && again.Resets == 0, $"{seen.Count} poses in 20 s");
     }
 
     static void Integration()

@@ -1,3 +1,50 @@
+# FPSBooster 0.3.0.161 — Tentacle Grab: steady hands, fewer controls
+
+## Fixes
+
+- Hands could snap flat or briefly flip palm up: the palm side changed at a single threshold, the wrist twist changed sides near half a turn, and nothing paced the turn. The side now changes only past a clear margin, the twist and heading are remembered, and a hand turns at a limited rate.
+
+## Changed
+
+- Sliders left: pose variety, struggle, ground struggle, knee bone share, tentacle root depth, tail stiffness/damping/weight, partner update interval. Everything else is fixed at the values in use; tentacle base radius at 0.030.
+- Removed: timed auto re-pose, the leg bone layout override (detection stays), the ragdoll floor toggle.
+
+## Validation
+
+- Headless: 355 passed, 0 failed. Type-checked against the Dalamud assemblies with no new errors (Vortice and Penumbra.Api files excluded, including the renderer's one removed slider); not built or run in game.
+
+# FPSBooster 0.3.0.160 — Tentacle Grab: periodic pose sharing
+
+## Fixes
+
+- Lifted poses were not shared after a ground pin had been used: the pin's struggle heave stayed set and every later frame read as not calm.
+
+## Changed
+
+- Sharing is periodic: a first copy once the body is in place (or after 8 s regardless), then at most every 15 s (slider, 5-60 s) and only if the pose visibly changed. It comes down 1 s after the hold ends. Uploads are never closer than 5 s.
+
+## Validation
+
+- Headless: 355 passed, 0 failed. Type-checked against the Dalamud assemblies with no new errors (Vortice and Penumbra.Api files excluded); not built, and the SimpleHeels exchange has not been run here.
+
+# FPSBooster 0.3.0.159 — Tentacle Grab: skin contact exceptions
+
+## Fixes
+
+- Hair, face, tail and jewellery models are no longer measured (only the head, body, hands, legs and feet slots), and a vertex implausibly far from its bone is ignored. These could raise a pose far off the ground.
+- A chest under the floor now bends the spine (up to 28°) instead of raising the whole body; lying poses also bend a hovering chest and face down onto the floor.
+- Skin points follow bone scale, so chest size set by scaling the breast bones is counted.
+- The elbow swivel no longer flips between directions.
+
+## Changed
+
+- Closing gaps under the body waits until the lift is nearly complete.
+- The report lists the measured model files, the back bend and the bone that was deepest under the floor.
+
+## Validation
+
+- Headless: 350 passed, 0 failed. Type-checked against the Dalamud assemblies with no new errors (Vortice and Penumbra.Api files excluded); not built or run in game.
+
 # FPSBooster 0.3.0.158 — Tentacle Grab: no floating
 
 ## Fixes

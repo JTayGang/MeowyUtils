@@ -11,7 +11,7 @@ namespace FPSBooster;
 sealed class TentaclePoseShare
 {
     const string Tag = "LivePose_v2";
-    const float MinimumGap = 2f; // seconds between uploads
+    const float MinimumGap = 5f; // never two uploads closer than this, whatever asks
 
     readonly ICallGateSubscriber<int, string, string, object?> _set;
     readonly ICallGateSubscriber<int, string, string?> _get;

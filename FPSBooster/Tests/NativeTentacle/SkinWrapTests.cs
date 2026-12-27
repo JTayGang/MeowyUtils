@@ -57,6 +57,41 @@ static class SkinWrapTests
                 $"min implicit={minImplicit:F3} clearance error={worstClear * 1000:F2} mm");
         }
 
+        // The taper changes the surface normal: clearance must follow the slanted skin, not only the ellipse ring.
+        {
+            float t = 0.47f, phi = 1.13f, epsilon = 1e-3f;
+            float scale = profile.ScaleFor(length, 1f);
+            Vector3 point = TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, t, phi, 0f, length, out Vector3 normal);
+            Vector3 beforeT = TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, t - epsilon, phi, 0f, length, out _);
+            Vector3 afterT = TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, t + epsilon, phi, 0f, length, out _);
+            Vector3 beforePhi = TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, t, phi - epsilon, 0f, length, out _);
+            Vector3 afterPhi = TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, t, phi + epsilon, 0f, length, out _);
+            Vector3 tangentT = afterT - beforeT, tangentPhi = afterPhi - beforePhi;
+            T.Check("the taper-aware surface normal is perpendicular to both surface tangents",
+                TentaclePoseMath.IsFinite(point) && TentaclePoseMath.IsFinite(normal)
+                && MathF.Abs(Vector3.Dot(normal, Vector3.Normalize(tangentT))) < 2e-3f
+                && MathF.Abs(Vector3.Dot(normal, Vector3.Normalize(tangentPhi))) < 2e-3f,
+                $"axial dot={Vector3.Dot(normal, Vector3.Normalize(tangentT)):F4}, ring dot={Vector3.Dot(normal, Vector3.Normalize(tangentPhi)):F4}");
+
+            float worstNormalStep = 0f;
+            for (int i = 1; i < LimbSkinProfile.Samples - 1; i++)
+            {
+                float knot = i / (float)(LimbSkinProfile.Samples - 1);
+                TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                    Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, knot - 1e-4f, phi, 0f, length, out Vector3 left);
+                TentacleSkinWrap.SurfacePoint(start, axis, Vector3.Normalize(TentaclePoseMath.ProjectOnPlane(front, axis)),
+                    Vector3.Normalize(Vector3.Cross(axis, front)), profile, scale, knot + 1e-4f, phi, 0f, length, out Vector3 right);
+                worstNormalStep = MathF.Max(worstNormalStep, Vector3.Distance(left, right));
+            }
+            T.Check("the interpolated limb surface remains finite and smooth across profile sample boundaries", worstNormalStep < 0.002f,
+                $"largest normal change over 0.02% of limb length={worstNormalStep:F5}");
+        }
+
         // 2. Taper and ellipse.
         {
             var wrap = new TentacleSkinWrap();
@@ -157,6 +192,46 @@ static class SkinWrapTests
             T.Check("a zero front vector falls back safely", new TentacleSkinWrap().TryBuild(root, Limb(start, end, Vector3.Zero), profile, settings, 0.016f, o, out _));
             T.Check("a collapsed segment is rejected", !new TentacleSkinWrap().TryBuild(root, Limb(start, start + new Vector3(0, 0.01f, 0), front), profile, settings, 0.016f, o, out _));
             T.Check("NaN input is rejected", !new TentacleSkinWrap().TryBuild(new Vector3(float.NaN, 0, 0), Limb(start, end, front), profile, settings, 0.016f, o, out _));
+            var minimumOutput = new Vector3[8];
+            bool minimumOk = new TentacleSkinWrap().TryBuild(root, Limb(start, end, Vector3.Zero), profile, settings, 0.016f,
+                minimumOutput, out _);
+            bool minimumFinite = true;
+            foreach (Vector3 point in minimumOutput) minimumFinite &= TentaclePoseMath.IsFinite(point);
+            T.Check("the minimum supported eight-node guide is built without invalid range clamps", minimumOk && minimumFinite);
+        }
+
+        // Missing front samples should reuse a parallel-transported frame instead of selecting a new world-axis fallback.
+        {
+            var wrap = new TentacleSkinWrap();
+            var settings = SkinWrapSettings.Default(0.025f);
+            Vector3[]? previous = null;
+            float worst = 0f;
+            for (int frame = 0; frame <= 120; frame++)
+            {
+                float angle = frame * (MathF.PI / 3f) / 120f;
+                Vector3 direction = Vector3.Transform(axis, Quaternion.CreateFromAxisAngle(Vector3.UnitZ, angle));
+                Vector3 midpoint = (start + end) * 0.5f;
+                var output = new Vector3[Nodes];
+                bool ok = wrap.TryBuild(root, Limb(midpoint - direction * (length * 0.5f), midpoint + direction * (length * 0.5f), Vector3.Zero),
+                    profile, settings, 1f / 60f, output, out _);
+                if (!ok) { worst = float.PositiveInfinity; break; }
+                if (previous != null) worst = MathF.Max(worst, MaxStep(previous, output));
+                previous = output;
+            }
+            T.Check("a missing front vector keeps a transported frame as the limb changes pose", worst < 0.035f,
+                $"worst node step={worst * 100:F2} cm");
+        }
+
+        // Non-finite tuning values fall back to safe defaults instead of poisoning the guide curve.
+        {
+            var settings = SkinWrapSettings.Default(float.NaN);
+            settings.Embed = float.NaN; settings.Turns = float.NaN; settings.StartT = float.NaN;
+            settings.EndT = float.NaN; settings.Girth = float.NaN; settings.PhaseRate = float.NaN;
+            var output = new Vector3[Nodes];
+            bool ok = new TentacleSkinWrap().TryBuild(root, Limb(start, end, front), profile, settings, float.NaN, output, out _);
+            bool finite = true;
+            foreach (Vector3 point in output) finite &= TentaclePoseMath.IsFinite(point);
+            T.Check("non-finite wrap settings fall back to finite geometry", ok && finite);
         }
 
         // 8. Scale: a half-length forearm gets half the girth, and the girth slider scales it.

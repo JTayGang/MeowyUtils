@@ -20,11 +20,14 @@ sealed unsafe class TentacleSkinReader
     volatile SkinShape? _result;
     volatile bool _busy;
     volatile string _status = "not measured yet";
+    volatile string _models = "";
     TentacleRaceDeformer? _deformer;
 
     public TentacleSkinReader(IDataManager data, IPluginLog log) { _data = data; _log = log; }
 
     public string Status => _status;
+    /// The model files last measured, for the report.
+    public string Models => _models;
     /// The measured shape for the last model set, or null while there is none.
     public SkinShape? Shape => _result;
 
@@ -37,7 +40,10 @@ sealed unsafe class TentacleSkinReader
         var paths = new List<string>();
         var signature = new HashCode();
         signature.Add(skeletonKey);
-        for (int slot = 0; slot < character->SlotCount && slot < 32; slot++)
+        // Slots 0-4 are head, body, hands, legs and feet. The body itself is in those; hair, face, tail and jewellery sit
+        // in the later ones and hang or trail, which must not hold the character off the floor.
+        int slots = Math.Min(character->SlotCount, 5);
+        for (int slot = 0; slot < slots; slot++)
         {
             var model = character->Models[slot];
             if (model == null || model->ModelResourceHandle == null) continue;
@@ -47,7 +53,7 @@ sealed unsafe class TentacleSkinReader
         if (key == _signature) return;
         _signature = key;
 
-        for (int slot = 0; slot < character->SlotCount && slot < 32; slot++)
+        for (int slot = 0; slot < slots; slot++)
         {
             var model = character->Models[slot];
             if (model == null || model->ModelResourceHandle == null) continue;
@@ -59,6 +65,7 @@ sealed unsafe class TentacleSkinReader
 
         ushort race = character->GetModelType() == CharacterBase.ModelType.Human ? ((Human*)character)->RaceSexId : (ushort)0;
         var copy = new Dictionary<string, int>(bones);
+        _models = string.Join(", ", paths.Select(p => Path.GetFileName(p)));
         _busy = true;
         int generation = _generation;
         _status = $"measuring {paths.Count} models";
@@ -106,7 +113,7 @@ sealed unsafe class TentacleSkinReader
             }
         }
 
-        var shape = SkinShape.Measured(rounded, bind, vertices, b => Near(b, bind, bones) * k);
+        var shape = SkinShape.Measured(rounded, bind, vertices, SkinShape.Plausible(bind, n => bones.GetValueOrDefault(n, -1), k));
         if (generation != _generation) return;
         _result = shape.MeasuredBones > 0 ? shape : null;
         _status = shape.MeasuredBones > 0
@@ -142,16 +149,5 @@ sealed unsafe class TentacleSkinReader
         if (bones.TryGetValue(name, out int bone)) return bone;
         // Face bones live in their own skeleton, hung on the head.
         return name.StartsWith("j_f_", StringComparison.Ordinal) || name.StartsWith("j_ago", StringComparison.Ordinal) ? head : -1;
-    }
-
-    /// The farthest skin can plausibly be from a bone, in metres for a middling body.
-    static float Near(int bone, TentacleModelPose bind, Dictionary<string, int> bones)
-    {
-        bool Under(string name) => bones.TryGetValue(name, out int top) && top < bind.Count && bind.IsDescendant(top, bone);
-        if (Under("j_te_l") || Under("j_te_r")) return 0.10f;
-        if (Under("j_kao")) return 0.27f;
-        if (Under("j_asi_d_l") || Under("j_asi_d_r")) return 0.22f;
-        if (Under("j_ude_a_l") || Under("j_ude_a_r")) return 0.30f;
-        return 0.45f;
     }
 }

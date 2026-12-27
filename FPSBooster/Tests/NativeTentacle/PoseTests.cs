@@ -435,18 +435,17 @@ static class PoseTests
 
     static void GroundSpacingStruggleAndVariety()
     {
-        // Ankles and knees keep apart, even with the splay turned right down.
+        // Ankles and knees keep apart in every shape.
         float ankles = 9f, knees = 9f;
         foreach (GroundShape shape in Shapes)
             for (int seed = 1; seed <= 8; seed++)
             {
                 PipelineSim sim = Pinned(seed, shape);
-                sim.Controller.Config.Splay = 0f;
                 sim.Run(10f);
                 ankles = MathF.Min(ankles, Vector3.Distance(sim.PostedOf(BodyJoint.AnkleL), sim.PostedOf(BodyJoint.AnkleR)));
                 knees = MathF.Min(knees, Vector3.Distance(sim.PostedOf(BodyJoint.KneeL), sim.PostedOf(BodyJoint.KneeR)));
             }
-        T.Check("ground pins keep the ankles and knees apart with no splay at all", ankles > 0.4f && knees > 0.14f,
+        T.Check("ground pins keep the ankles and knees apart", ankles > 0.4f && knees > 0.14f,
             $"ankles ≥{ankles * 100:F0} cm, knees ≥{knees * 100:F0} cm");
 
         // Struggling shows in the hips and chest; with it off the body rests.

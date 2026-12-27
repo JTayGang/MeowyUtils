@@ -50,3 +50,69 @@ public static class TentaclePoseEncoder
         static string N(float v) => v.ToString("0.#####", CultureInfo.InvariantCulture);
     }
 }
+
+/// Decides what should be shared, and keeps it slow: a first copy once the body is in place, after that no more often
+/// than the interval and only if the pose has visibly changed, and removal once the hold is over.
+public sealed class PoseShareSchedule
+{
+    const float InPlaceFor = 2f;     // the body has been up (or down) this long before the first copy
+    const float GiveUpWaiting = 8f;  // send anyway, so that a hold that never counts as in place is still shown
+    const float CalmWait = 4f;       // how long to wait for a gap between struggle heaves
+    const float GoneFor = 1f;        // a hold has to be over this long before its pose is taken down
+
+    float _held, _inPlace, _since, _waiting, _gone;
+    TentacleModelPose? _sent;
+
+    /// What should be up now, in LivePose's form; null for nothing.
+    public string? Current { get; private set; }
+
+    public void Reset()
+    {
+        _held = _inPlace = _since = _waiting = _gone = 0f;
+        _sent = null;
+        Current = null;
+    }
+
+    public void Tick(float dt, float interval, bool holding, bool inPlace, bool moving, bool calm,
+        TentacleModelPose animated, TentacleModelPose posed, IReadOnlyList<string?> names)
+    {
+        if (!holding)
+        {
+            _gone += dt;
+            if (_gone >= GoneFor) Reset();
+            return;
+        }
+
+        _gone = 0f;
+        _held += dt;
+        _since += dt;
+        _inPlace = inPlace ? _inPlace + dt : 0f;
+        // On the way from one pose to another the last one stays up.
+        if (moving || (Current != null && _since < interval)) return;
+        if (Current == null && _inPlace < InPlaceFor && _held < GiveUpWaiting) return;
+        if (!calm && (_waiting += dt) < CalmWait) return;
+        _waiting = 0f;
+
+        if (_sent != null && !Differs(_sent, posed))
+        {
+            _since = 0f; // nothing new to show; look again after another interval
+            return;
+        }
+
+        if (TentaclePoseEncoder.Encode(animated, posed, names) is not { } json) return;
+        Current = json;
+        _sent = posed.Clone();
+        _since = 0f;
+    }
+
+    /// Whether anyone would notice the difference: a bone turned by more than a few degrees or moved by a few centimetres.
+    static bool Differs(TentacleModelPose a, TentacleModelPose b)
+    {
+        if (a.Count != b.Count) return true;
+        for (int i = 0; i < a.Count; i++)
+            if (Vector3.DistanceSquared(a.Position[i], b.Position[i]) > 0.03f * 0.03f
+                || TentaclePoseMath.AngleBetween(a.Rotation[i], b.Rotation[i]) > 6f * PI / 180f)
+                return true;
+        return false;
+    }
+}

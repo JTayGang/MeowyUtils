@@ -132,6 +132,35 @@ static class CrewTests
     {
         T.Section("T. Tentacle crew: far tentacles are swapped for closer ones after the lift");
 
+        // Nearest-limb selection must be identical to the previous linear-distance rule, including
+        // the greedy claim order that prevents two primary tentacles taking the same target.
+        var nearest = new Rig();
+        var expected = new int[TentacleCrew.PrimaryCount];
+        var claimed = new bool[TentacleCrew.PrimaryCount];
+        for (int driver = 0; driver < TentacleCrew.PrimaryCount; driver++)
+        {
+            float bestDistance = 2.8f;
+            expected[driver] = -1;
+            for (int limb = 0; limb < TentacleCrew.PrimaryCount; limb++)
+            {
+                if (claimed[limb]) continue;
+                Vector3 midpoint = (nearest.Prox[limb] + nearest.Dist[limb]) * 0.5f;
+                float distance = nearest.Crew.Drivers[driver].DistanceToAnchor(midpoint);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    expected[driver] = limb;
+                }
+            }
+            if (expected[driver] >= 0) claimed[expected[driver]] = true;
+        }
+        nearest.Run(Dt, lifted: false);
+        bool sameNearestClaims = true;
+        for (int driver = 0; driver < TentacleCrew.PrimaryCount; driver++)
+            sameNearestClaims &= nearest.Crew.AssignedLimb[driver] == expected[driver];
+        T.Check("squared-distance selection keeps the same nearest-free-limb claims", sameNearestClaims,
+            $"expected {string.Join(",", expected)}; actual {string.Join(",", nearest.Crew.AssignedLimb[..TentacleCrew.PrimaryCount])}");
+
         // The scripted player is grabbed by the four ring tentacles before anything is lifted.
         var grab = new Rig();
         grab.Run(3f, lifted: false);

@@ -16,12 +16,123 @@ static class SurfaceTests
     {
         Floor();
         Heels();
+        FullerFigure();
+        HangingThings();
         Measured();
         Hands();
+        HandsDoNotSnap();
         Tail();
         ModelFiles();
         Sharing();
+        ShareTiming();
         Arms();
+        BodyContact();
+    }
+
+    static void BodyContact()
+    {
+        T.Section("tentacle skin contact and incomplete body samples");
+        var joints = new Vector3[(int)BodyJoint.Count];
+        joints[(int)BodyJoint.Pelvis] = new Vector3(0f, 0f, 0f);
+        joints[(int)BodyJoint.Spine1] = new Vector3(0f, 0.15f, 0f);
+        joints[(int)BodyJoint.Spine2] = new Vector3(0f, 0.30f, 0f);
+        joints[(int)BodyJoint.Chest] = new Vector3(0f, 0.42f, 0f);
+        joints[(int)BodyJoint.Neck] = new Vector3(0f, 0.55f, 0f);
+        joints[(int)BodyJoint.Head] = new Vector3(0f, 0.70f, 0f);
+        joints[(int)BodyJoint.ShoulderL] = new Vector3(0.16f, 0.45f, 0f);
+        joints[(int)BodyJoint.ShoulderR] = new Vector3(-0.16f, 0.45f, 0f);
+        joints[(int)BodyJoint.ElbowL] = new Vector3(0.39f, 0.40f, 0f);
+        joints[(int)BodyJoint.ElbowR] = new Vector3(-0.39f, 0.40f, 0f);
+        joints[(int)BodyJoint.WristL] = new Vector3(0.62f, 0.35f, 0f);
+        joints[(int)BodyJoint.WristR] = new Vector3(-0.62f, 0.35f, 0f);
+        joints[(int)BodyJoint.HipL] = new Vector3(0.10f, -0.03f, 0f);
+        joints[(int)BodyJoint.HipR] = new Vector3(-0.10f, -0.03f, 0f);
+        joints[(int)BodyJoint.KneeL] = new Vector3(0.11f, -0.36f, 0f);
+        joints[(int)BodyJoint.KneeR] = new Vector3(-0.11f, -0.36f, 0f);
+        joints[(int)BodyJoint.AnkleL] = new Vector3(0.12f, -0.68f, 0f);
+        joints[(int)BodyJoint.AnkleR] = new Vector3(-0.12f, -0.68f, 0f);
+        joints[(int)BodyJoint.ToeL] = new Vector3(0.12f, -0.75f, 0.10f);
+        joints[(int)BodyJoint.ToeR] = new Vector3(-0.12f, -0.75f, 0.10f);
+
+        var complete = new TentacleBodyShape();
+        complete.Build(joints, 1f);
+        bool completeFinite = complete.Count == TentacleBodyShape.MaxCapsules;
+        for (int i = 0; i < complete.Count; i++)
+            completeFinite &= TentaclePoseMath.IsFinite(complete.Capsules[i].A)
+                && TentaclePoseMath.IsFinite(complete.Capsules[i].B) && float.IsFinite(complete.Capsules[i].Radius);
+        T.Check("a complete posed body builds a full finite capsule surface", completeFinite, $"{complete.Count} capsules");
+
+        // One missing torso sample must not erase every otherwise-valid body/limb collider.
+        var missingTorso = (Vector3[])joints.Clone();
+        missingTorso[(int)BodyJoint.Spine2] = new Vector3(float.NaN);
+        var partial = new TentacleBodyShape();
+        partial.Build(missingTorso, float.NaN);
+        bool partialFinite = partial.Count > 0;
+        for (int i = 0; i < partial.Count; i++)
+            partialFinite &= TentaclePoseMath.IsFinite(partial.Capsules[i].A)
+                && TentaclePoseMath.IsFinite(partial.Capsules[i].B) && float.IsFinite(partial.Capsules[i].Radius);
+        T.Check("a missing torso joint preserves valid collision samples and finite radii", partialFinite, $"{partial.Count} capsules retained");
+
+        var shortShape = new TentacleBodyShape();
+        shortShape.Build(joints.AsSpan(0, 10), 1f);
+        T.Check("a shorter body sample builds the available torso instead of failing wholesale", shortShape.Count > 0,
+            $"{shortShape.Count} partial capsules");
+        var unavailable = new TentacleBodyShape();
+        unavailable.Build(ReadOnlySpan<Vector3>.Empty, float.NaN);
+        T.Check("a wholly unavailable body sample safely produces no collision capsules", unavailable.Count == 0);
+
+        float degenerate = TentacleBodyShape.Closest(Vector3.Zero, Vector3.Zero,
+            Vector3.UnitX, Vector3.UnitX, out float t, out Vector3 q);
+        T.Check("closest-segment handles two zero-length segments", MathF.Abs(degenerate - 1f) < 1e-5f
+            && t == 0f && TentaclePoseMath.IsFinite(q) && Vector3.Distance(q, Vector3.UnitX) < 1e-5f);
+        T.Check("penetration ignores unavailable segment samples", complete.Penetration(new Vector3(float.NaN), Vector3.Zero, 0.03f, -1) == 0f);
+
+        // When the strand root lies on the capsule axis, the deterministic fallback must be perpendicular to that axis.
+        var axisBody = new TentacleBodyShape();
+        axisBody.Add(Vector3.Zero, Vector3.UnitX, 0.20f);
+        var collinearGuide = new[] { new Vector3(0.5f, -0.25f, 0f), new Vector3(0.5f, 0.25f, 0f) };
+        var collinear = new TentacleBodyCollider();
+        collinear.Prepare(axisBody, 2, 2, -1, 0.05f, new Vector3(0.5f, 0f, 0f));
+        collinear.Gather(collinearGuide, collinearGuide);
+        collinear.Route(collinearGuide, float.NegativeInfinity, 1f / 60f);
+        T.Check("a root on a capsule axis escapes sideways instead of pushing along the capsule", MathF.Abs(collinearGuide[1].Z) > 1e-3f,
+            $"sideways displacement={collinearGuide[1].Z * 100:F2} cm");
+
+        var emptyCollider = new TentacleBodyCollider();
+        emptyCollider.Prepare(axisBody, 0, 0, -1, float.NaN, new Vector3(float.NaN));
+        emptyCollider.Gather(ReadOnlySpan<Vector3>.Empty, ReadOnlySpan<Vector3>.Empty);
+        emptyCollider.Route(Array.Empty<Vector3>(), float.NaN, float.NaN);
+        emptyCollider.Prepare(axisBody, 1, 1, -1, float.NaN, Vector3.Zero);
+        var singleNode = new[] { Vector3.Zero };
+        emptyCollider.Gather(singleNode, singleNode);
+        emptyCollider.Route(singleNode, float.NaN, float.NaN);
+        T.Check("zero- and one-node collider guides tolerate missing root and invalid tuning", singleNode[0] == Vector3.Zero);
+
+        // The route has a hard per-frame displacement limit, so slowly moving body capsules cannot yank the strand.
+        var movingBody = new TentacleBodyShape();
+        var baseGuide = new Vector3[8];
+        for (int i = 0; i < baseGuide.Length; i++)
+            baseGuide[i] = Vector3.Lerp(new Vector3(-0.6f, 0.8f, 0.01f), new Vector3(0.6f, 0.8f, 0.01f), i / 7f);
+        var movingCollider = new TentacleBodyCollider();
+        Vector3[]? previousRoute = null;
+        float maxRouteStep = 0f;
+        for (int frame = 0; frame < 30; frame++)
+        {
+            Vector3 shift = new(frame * 0.0003f, 0f, 0f);
+            movingBody.Clear();
+            movingBody.Add(new Vector3(0f, 0.4f, 0f) + shift, new Vector3(0f, 1.4f, 0f) + shift, 0.12f);
+            var movingGuide = (Vector3[])baseGuide.Clone();
+            movingCollider.Prepare(movingBody, movingGuide.Length, movingGuide.Length, -1, 0.05f,
+                new Vector3(-0.7f, 0.8f, 0.4f));
+            movingCollider.Gather(movingGuide, movingGuide);
+            movingCollider.Route(movingGuide, float.NegativeInfinity, 1f / 60f);
+            if (previousRoute != null)
+                for (int i = 0; i < movingGuide.Length; i++)
+                    maxRouteStep = MathF.Max(maxRouteStep, Vector3.Distance(previousRoute[i], movingGuide[i]));
+            previousRoute = movingGuide;
+        }
+        T.Check("small body motion keeps the routed strand within its bounded per-frame response", maxRouteStep <= 0.0201f,
+            $"largest node step={maxRouteStep * 100:F2} cm");
     }
 
     static PipelineSim Pinned(int seed, GroundShape shape, float scale = 1f)
@@ -110,7 +221,7 @@ static class SurfaceTests
                 TentacleModelPose pose = sim.Work.Clone();
                 new HandPose(Bind(sim), sim.Body.Find).Apply(pose, floor, 1f, true);
                 int tied = (sim.Controller.Holds[0].TiedToBack ? 1 : 0) | (sim.Controller.Holds[1].TiedToBack ? 2 : 0);
-                contact.Resolve(pose, skin, floor, 1f, settle: true, tied);
+                contact.Resolve(pose, skin, floor, 1f, settle: 1f, tied);
 
                 float lowest = contact.LowestPoint(pose, skin) - floor;
                 hover = MathF.Max(hover, lowest);
@@ -130,6 +241,107 @@ static class SurfaceTests
         }
     }
 
+    /// A skin with a deep chest: much further forward of the spine than the hips are.
+    static SkinShape Busty(PipelineSim sim, float reach)
+    {
+        TentacleModelPose bind = Bind(sim);
+        int chest = sim.Body.Find("j_sebo_c");
+        var vertices = new List<SkinVertex>();
+        foreach (float x in new[] { -0.11f, -0.05f, 0.05f, 0.11f })
+        foreach (float y in new[] { -0.06f, 0f, 0.05f })
+        foreach (float z in new[] { -0.09f, reach })
+            vertices.Add(new SkinVertex(chest, bind.Position[chest] + new Vector3(x, y, z)));
+        return SkinShape.Measured(SkinShape.Rounded(bind, sim.Body.Find), bind, vertices, SkinShape.Plausible(bind, sim.Body.Find, 1f));
+    }
+
+    static void FullerFigure()
+    {
+        float hips = 0f, chest = 0f, sunk = 0f, lift = 0f, bend = 90f, wouldLift = 0f, popped = 0f;
+        int bodies = 0;
+        for (int seed = 1; seed <= 24 && bodies < 8; seed++)
+        {
+            PipelineSim sim = Pinned(seed, GroundShape.Flat);
+            sim.Settings.Struggle = 0f;
+            sim.Run(1f);
+            if (sim.Controller.Pose.Kind != LiftArchetype.OnTummy) continue;
+            bodies++;
+            SkinShape skin = Busty(sim, 0.21f);
+            var contact = new SkinContact(Bind(sim), sim.Body.Find);
+            TentacleModelPose? last = null, lastRaw = null, pose = null;
+            for (int f = 0; f < 600; f++)
+            {
+                sim.Step();
+                pose = sim.Work.Clone();
+                contact.Resolve(pose, skin, 0f, sim.Controller.BlendWeight * TentaclePoseMath.SmoothStep(0f, 0.5f, sim.Controller.Lift),
+                    TentaclePoseMath.SmoothStep(0.85f, 1f, sim.Controller.Lift), restChest: true);
+                if (last != null)
+                    foreach (int b in sim.Body.Rig.Bone)
+                        popped = MathF.Max(popped, Vector3.Distance(last.Position[b], pose.Position[b]) - Vector3.Distance(lastRaw!.Position[b], sim.Work.Position[b]));
+                last = pose;
+                lastRaw = sim.Work.Clone();
+            }
+            wouldLift = MathF.Max(wouldLift, -contact.LowestPoint(sim.Work, skin));
+            var (h, c) = contact.Heights(pose!, skin);
+            hips = MathF.Max(hips, h);
+            chest = MathF.Max(chest, c);
+            sunk = MathF.Max(sunk, -contact.LowestPoint(pose!, skin));
+            lift = MathF.Max(lift, contact.LastLift);
+            bend = MathF.Min(bend, contact.LastBend / Rad);
+        }
+        T.Check("face down with a deep chest: the back bends so hips and chest both rest, instead of the body being held up on the chest",
+            bodies >= 6 && wouldLift > 0.05f && hips < 0.025f && chest < 0.01f && sunk < 0.006f && bend > 4f,
+            $"{bodies} bodies; chest was {wouldLift * 100:F1} cm under; now hips ≤{hips * 100:F1} cm up, chest ≤{chest * 100:F1} cm, body raised ≤{lift * 100:F1} cm, back bent ≥{bend:F0}°");
+        T.Check("bending the back does not pop", popped < 0.06f, $"≤{popped * 100:F1} cm/frame beyond the body's own movement");
+
+        // Chest size is a bone scale in the game, not a different model.
+        PipelineSim scaled = Pinned(1, GroundShape.Flat);
+        scaled.Run(8f);
+        var plain = new SkinContact(Bind(scaled), scaled.Body.Find);
+        SkinShape rounded = SkinShape.Rounded(Bind(scaled), scaled.Body.Find);
+        float before = plain.LowestPoint(scaled.Work, rounded);
+        var stretch = Enumerable.Repeat(Vector3.One, scaled.Work.Count).ToArray();
+        stretch[scaled.Body.Find("j_sebo_c")] = new Vector3(1.6f);
+        plain.BoneScales = stretch;
+        T.Check("a scaled-up bone carries a bigger skin", plain.LowestPoint(scaled.Work, rounded) < before - 0.03f);
+
+        // Settling must not iron out the struggle.
+        float Travel(bool finished)
+        {
+            PipelineSim sim = Pinned(5, GroundShape.Flat);
+            sim.Settings.Struggle = 0.3f;
+            sim.Run(8f);
+            SkinShape skin = SkinShape.Rounded(Bind(sim), sim.Body.Find);
+            var contact = new SkinContact(Bind(sim), sim.Body.Find);
+            int bone = sim.Body.Find("j_sebo_c");
+            float low = 9f, high = -9f;
+            for (int f = 0; f < 480; f++)
+            {
+                sim.Step();
+                TentacleModelPose pose = sim.Work.Clone();
+                if (finished) contact.Resolve(pose, skin, 0f, 1f, 1f, restChest: true, slack: sim.Controller.Heave);
+                low = MathF.Min(low, pose.Position[bone].Y);
+                high = MathF.Max(high, pose.Position[bone].Y);
+            }
+            return high - low;
+        }
+        float raw = Travel(false), shown = Travel(true);
+        T.Check("the struggle still heaves the chest after settling", raw > 0.05f && shown > raw * 0.6f, $"{raw * 100:F1} cm solved, {shown * 100:F1} cm shown");
+    }
+
+    static void HangingThings()
+    {
+        var body = SyntheticHumanoid.Create(extremities: true);
+        TentacleModelPose bind = body.Pose;
+        int chest = body.Find("j_sebo_c"), hips = body.Find("j_kosi");
+        Func<SkinVertex, bool> plausible = SkinShape.Plausible(bind, body.Find, 1f);
+        bool skinKept = plausible(new SkinVertex(chest, bind.Position[chest] + new Vector3(0f, 0f, 0.2f)))
+            && plausible(new SkinVertex(hips, bind.Position[hips] + new Vector3(0.14f, 0f, -0.1f)));
+        bool trailingDropped = !plausible(new SkinVertex(chest, bind.Position[chest] + new Vector3(0f, -0.1f, -0.32f)))     // long hair down the back
+            && !plausible(new SkinVertex(hips, bind.Position[hips] + new Vector3(0f, -0.2f, -0.35f)))                       // a bushy tail
+            && !plausible(new SkinVertex(body.Find("j_te_l"), bind.Position[body.Find("j_te_l")] + new Vector3(0f, -0.25f, 0f)));
+        T.Check("what hangs or trails far from a bone is not taken for its skin", skinKept && trailingDropped);
+    }
+
     static void Measured()
     {
         var body = SyntheticHumanoid.Create(extremities: true);
@@ -144,7 +356,7 @@ static class SurfaceTests
         vertices.Add(new SkinVertex(head, bind.Position[head] + new Vector3(0f, 0f, 3f)));     // nonsense
         for (int i = 0; i < 5; i++) vertices.Add(new SkinVertex(shin, bind.Position[shin]));   // too few to trust
 
-        SkinShape measured = SkinShape.Measured(rounded, bind, vertices, _ => 0.3f);
+        SkinShape measured = SkinShape.Measured(rounded, bind, vertices, v => Vector3.Distance(v.Position, bind.Position[v.Bone]) < 0.3f);
         Vector3[] points = measured.Points[head]!;
         float farthest = points.Max(p => p.Length()), nose = points.Max(p => Vector3.Transform(p, bind.Rotation[head]).Z);
         T.Check("measured skin keeps the outermost vertices of a bone and drops the impossible", measured.MeasuredBones == 1 && points.Length <= 26
@@ -197,6 +409,39 @@ static class SurfaceTests
             hands.Apply(high, 0f, 1f, palmsDown);
             T.Check("a hand well off the ground is left alone", Enumerable.Range(0, high.Count).All(n => high.Rotation[n] == body.Pose.Rotation[n]));
         }
+    }
+
+    /// Palms turning right over, wrists moving up and down past the point where flattening starts: at 60 frames a second a
+    /// hand must never turn much faster than it is being moved.
+    static void HandsDoNotSnap()
+    {
+        var body = SyntheticHumanoid.Create(extremities: true);
+        var hands = new HandPose(body.Pose, body.Find);
+        int shoulder = body.Find("j_ude_a_l"), hand = body.Find("j_te_l");
+        TentacleModelPose? last = null, lastRaw = null;
+        float worst = 0f, instant = 0f;
+        TentacleModelPose? lastInstant = null;
+        var sudden = new HandPose(body.Pose, body.Find);
+        for (int f = 0; f < 1200; f++)
+        {
+            float t = f / 60f;
+            TentacleModelPose pose = body.Pose.Clone();
+            pose.RotateSubtree(shoulder, pose.Position[shoulder], Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 90f * Rad));
+            pose.RotateSubtree(shoulder, pose.Position[shoulder], Quaternion.CreateFromAxisAngle(Vector3.UnitX, t * 70f * Rad));
+            pose.TranslateSubtree(0, new Vector3(0f, 0.15f + 0.09f * MathF.Sin(t * 3f) - pose.Position[hand].Y, 0f));
+            TentacleModelPose flat = pose.Clone(), at = pose.Clone();
+            hands.Apply(flat, 0f, 1f, palmsDown: false, 1f, 1f / 60f);
+            sudden.Apply(at, 0f, 1f, palmsDown: false);
+            if (last != null)
+            {
+                float moved = TentaclePoseMath.AngleBetween(lastRaw!.Rotation[hand], pose.Rotation[hand]);
+                worst = MathF.Max(worst, (TentaclePoseMath.AngleBetween(last.Rotation[hand], flat.Rotation[hand]) - moved) / Rad);
+                instant = MathF.Max(instant, (TentaclePoseMath.AngleBetween(lastInstant!.Rotation[hand], at.Rotation[hand]) - moved) / Rad);
+            }
+            last = flat; lastRaw = pose; lastInstant = at;
+        }
+        T.Check("a hand turning over near the ground never snaps flat or flips its palm", worst < 9f && instant > 45f,
+            $"at most {worst:F1}° a frame beyond its own movement; {instant:F0}° without pacing");
     }
 
     static void Tail()
@@ -390,6 +635,75 @@ static class SurfaceTests
         var all = new string?[same.Pose.Count];
         foreach (var (name, index) in same.Names) all[index] = name;
         T.Check("an unchanged pose shares nothing", TentaclePoseEncoder.Encode(same.Pose, same.Pose, all) == null);
+    }
+
+    static void ShareTiming()
+    {
+        // The bug: a ground pin's heave was left behind, and every lift afterwards read as still heaving.
+        PipelineSim sim = Pinned(2, GroundShape.Flat);
+        sim.Settings.Struggle = 0.3f;
+        sim.Run(5f);
+        for (int f = 0; f < 600 && sim.Controller.Heave < 0.02f; f++) sim.Step();
+        float left = sim.Controller.Heave;
+        sim.Controller.Config.Style = HoldStyle.Suspend;
+        sim.Run(1f);
+        T.Check("a lift after a heaving ground pin does not read as heaving", left >= 0.02f && sim.Controller.Heave == 0f, $"{left * 100:F1} cm then {sim.Controller.Heave * 100:F1} cm");
+
+        // A lifted, moving, struggling body is shared all the same, and slowly.
+        var lifted = new PipelineSim(0.8f, new Vector3(100f, 12f, -40f));
+        lifted.Settings.Struggle = 0.3f;
+        lifted.Controller.Config.PoseSeed = 3;
+        lifted.Run(0.4f);
+        foreach (int i in Four) lifted.Holding[i] = true;
+        var names = new string?[lifted.Body.Pose.Count];
+        foreach (var (name, index) in lifted.Body.Names) names[index] = name;
+        var schedule = new PoseShareSchedule();
+        var sentAt = new List<float>();
+        string? last = null;
+        float now = 0f;
+        void Tick(float seconds, bool holding, float interval = 15f, bool inPlace = true)
+        {
+            for (int f = 0; f < (int)(seconds * 60f); f++)
+            {
+                lifted.Step();
+                now += 1f / 60f;
+                schedule.Tick(1f / 60f, interval, holding, inPlace && lifted.Controller.Lift >= 0.95f, lifted.Controller.Repositioning,
+                    lifted.Controller.Heave <= 0.005f, lifted.Anim, lifted.Work, names);
+                if (schedule.Current != null && schedule.Current != last) sentAt.Add(now);
+                last = schedule.Current;
+            }
+        }
+
+        Tick(100f, holding: true);
+        float closest = sentAt.Count > 1 ? sentAt.Zip(sentAt.Skip(1), (a, b) => b - a).Min() : 99f;
+        T.Check("a lifted pose is shared once it is up, then no more often than the interval", sentAt.Count is >= 1 and <= 7 && sentAt[0] < 12f && closest >= 14.9f,
+            $"{sentAt.Count} sends in 100 s, first at {(sentAt.Count > 0 ? sentAt[0] : -1f):F1} s, never closer than {closest:F1} s");
+
+        Tick(0.5f, holding: false);
+        bool kept = schedule.Current != null;
+        Tick(0.1f, holding: true);
+        Tick(1.2f, holding: false);
+        T.Check("a brief gap in the hold leaves the shared pose up; letting go takes it down", kept && schedule.Current == null);
+
+        sentAt.Clear();
+        last = null;
+        float from = now;
+        Tick(12f, holding: true, inPlace: false);
+        T.Check("a hold that never counts as in place is still shared after a while", sentAt.Count == 1 && sentAt[0] - from is > 7.9f and < 8.2f,
+            sentAt.Count > 0 ? $"after {sentAt[0] - from:F1} s" : "never");
+
+        // Nothing new, nothing sent.
+        var still = new PoseShareSchedule();
+        TentacleModelPose frozen = lifted.Work.Clone();
+        int changes = 0;
+        string? was = null;
+        for (int f = 0; f < 60 * 90; f++)
+        {
+            still.Tick(1f / 60f, 10f, true, true, false, true, lifted.Anim, frozen, names);
+            if (still.Current != was) changes++;
+            was = still.Current;
+        }
+        T.Check("an unchanged pose is not sent again", changes == 1, $"{changes} sends in 90 s");
     }
 
     static void Arms()

@@ -33,12 +33,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     readonly Func<Vector3, Vector3?> _groundSampler;
     readonly Action<int, int> _prepareSkin;
     readonly float[] _girthBoost = new float[DriverCount];   // a relief coils a little wider while it shares a limb with the tentacle it replaces, easing back afterwards
+    readonly TentacleVisualLimbPose.PoseRequest[] _poseRequestBuffer = new TentacleVisualLimbPose.PoseRequest[RingCount];
+    bool _poseRequestsActive;
+    TentacleVisualLimbPose.SuspensionOptions? _publishedSuspensionOptions;
+    TailSettings? _publishedTailSettings;
+    int _lastSampleValidCount = -1, _lastSampleTargetCount = -1;
+    bool? _lastSampleWasPosed;
     ArmPose _frameArms;
     float _frameDt;
-    float _rootRadius = 2.0f;
-    float _activationRadius = 2.8f;
-    float _releaseDistance = 5.0f;
-    float _baseRadius = 0.065f;
+
+    // Tentacle placement and wrap, settled by trying them in game.
+    const float RootRadius = 2f, ActivationRadius = 2.8f, ReleaseDistance = 5f, BaseRadius = 0.03f, BodyClearance = 1f;
+    const float SkinGirth = 1f, SkinEmbed = 0.22f, SkinTurns = 1.25f, SkinStart = 0.26f, SkinEnd = 0.90f;
     bool _forceWalkWhileHeld = true;
     bool _lockMovement = true;
     // Whole-body suspension (controller -> body solver -> retargeter, running in the render hook).
@@ -48,9 +54,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     readonly TentacleBodyShape _bodyShape = new();
     readonly Vector3[] _bodyJoints = new Vector3[TentacleJoints.Count];
     bool _avoidBody = true;
-    float _bodyClearance = 1f;
-    LegConvention _legConvention = LegConvention.Auto;
-    float _skinGirth = 1f, _skinEmbed = 0.22f, _skinTurns = 1.25f, _skinStart = 0.26f, _skinEnd = 0.90f;
     readonly LimbSkinProfile _forearmProfile = LimbSkinProfile.Forearm();
     readonly LimbSkinProfile _shinProfile = LimbSkinProfile.Shin();
     // What the last update decided, formatted only when the tab or the report asks (see RestraintText).
@@ -73,6 +76,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     readonly TentaclePoseShare _share;
     readonly TailSettings _tailSettings = new();
     bool _skinContact = true, _measureSkin = true, _flatHands = true, _sharePose;
+    float _shareInterval = 15f;
     float _rootDepth = 0.2f;
 
     public bool IsRunning => _running;
@@ -134,9 +138,6 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         ImGui.TextWrapped("Pose status: " + _visualLimbPose.Status);
         if (_poseCharacter)
         {
-            int minSuspend = _holdConfig.MinLimbsToSuspend;
-            ImGui.SliderInt("Limbs needed to lift the player##susp", ref minSuspend, 1, 4);
-            _holdConfig.MinLimbsToSuspend = minSuspend;
             ImGui.Checkbox("Allow lifting / pinning##susp", ref _holdConfig.EnableSuspension);
             int style = (int)_holdConfig.Style;
             ImGui.RadioButton("Lift and hang##susp", ref style, (int)HoldStyle.Suspend);
@@ -151,21 +152,11 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 ImGui.SliderFloat("Hip and chest struggle on the ground##susp", ref _holdConfig.GroundStruggle, 0f, 2f, "%.2f");
                 ImGui.TextDisabled("Legs raised needs both ankles held; the other raised and kneeling poses need all four limbs, and some need the arms spread. A pose that cannot be made shows as Flat. Pose variety 0 is always flat unless a pose is chosen here.");
             }
-            ImGui.SliderFloat("Height of the lowest body part above the ground##susp", ref _holdConfig.LiftHeight, 0.0f, 1.6f, "%.2f yalms");
-            ImGui.SliderFloat("Lift duration##susp", ref _holdConfig.LiftSeconds, 0.8f, 8f, "%.1f s");
-            ImGui.SliderFloat("Grip tightening time##susp", ref _holdConfig.GripSeconds, 0.1f, 1.5f, "%.2f s");
-            ImGui.SliderFloat("Pre-lift tug toward the tentacle##susp", ref _holdConfig.TugDistance, 0f, 0.8f, "%.2f yalms");
-            ImGui.SliderFloat("Limb splay when several are held##susp", ref _holdConfig.Splay, 0f, 1.5f, "%.2f");
             ImGui.SliderFloat("Pose variety##susp", ref _holdConfig.PoseVariety, 0f, 1f, "%.2f");
             ImGui.TextDisabled("0 = always the same pose. Higher rolls a different one for every lift: hanging upright, tilted back onto the back, forward onto the tummy, inverted or on a side, with varied spread, facing and height. Needs three or more limbs held to tilt; with fewer, gravity decides the orientation and only the spread varies.");
             string[] armChoices = ["Auto: mostly spread, sometimes gathered", "Spread (each wrist out to its side)", "Overhead (wrists together above the head)", "Behind the back (wrists tied; needs both ankles)"];
             int arms = (int)_holdConfig.Arms;
             if (ImGui.Combo("Arms when both wrists are held##susp", ref arms, armChoices, armChoices.Length)) _holdConfig.Arms = (ArmPose)arms;
-            if (_holdConfig.Arms == ArmPose.Auto)
-            {
-                ImGui.SliderFloat("Chance of wrists overhead##susp", ref _holdConfig.OverheadChance, 0f, 1f, "%.2f");
-                ImGui.SliderFloat("Chance of wrists behind the back (all four limbs held)##susp", ref _holdConfig.BehindBackChance, 0f, 1f, "%.2f");
-            }
             ImGui.TextDisabled("Behind the back ties the wrists at the small of the back, in any pose shape. Head down, the legs carry the body; otherwise the coils round the bound forearms also support the back, since bound wrists cannot take weight. It needs both wrists and both ankles; with fewer the arms stay spread.");
             string[] kindChoices = ["Roll one (see variety)", "Upright", "On the back", "On the tummy", "Inverted", "On a side"];
             int kind = _holdConfig.ForceKind is { } k ? (int)k + 1 : 0;
@@ -176,37 +167,12 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             string[] motionChoices = ["Roll one (see variety)", "Still", "Sway", "Twirl", "Bounce"];
             int motion = (int)_holdConfig.Motion;
             if (ImGui.Combo("Motion while suspended##susp", ref motion, motionChoices, motionChoices.Length)) _holdConfig.Motion = (HoldMotion)motion;
-            ImGui.SliderFloat("Motion strength##susp", ref _holdConfig.MotionStrength, 0f, 2f, "×%.2f");
-            ImGui.SliderFloat("Move on to a new pose every##susp", ref _holdConfig.AutoRerollSeconds, 0f, 30f, _holdConfig.AutoRerollSeconds > 0f ? "%.0f s" : "off");
             ImGui.InputInt("Pose seed (0 = random every time)##susp", ref _holdConfig.PoseSeed);
             if (ImGui.Button("Roll a new pose now##susp")) _holdConfig.RerollRequest++;
-            ImGui.SliderFloat("Muscle strength##susp", ref _bodySettings.Muscle, 0.2f, 2.5f, "×%.2f");
             ImGui.SliderFloat("Struggle##susp", ref _bodySettings.Struggle, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Gravity##susp", ref _bodySettings.Gravity, 1f, 20f, "%.1f");
-            ImGui.SliderFloat("Torso limpness##susp", ref _bodySettings.LimpTorso, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Head limpness##susp", ref _bodySettings.LimpHead, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Arm limpness##susp", ref _bodySettings.LimpArms, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Leg limpness##susp", ref _bodySettings.LimpLegs, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Foot limpness##susp", ref _bodySettings.LimpFeet, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("Swing damping (torso)##susp", ref _bodySettings.DampTorso, 0.2f, 8f, "%.1f /s");
-            ImGui.SliderFloat("Swing damping (limbs)##susp", ref _bodySettings.DampLimbs, 0.2f, 8f, "%.1f /s");
-            ImGui.Checkbox("Collide with the ground plane under the player##susp", ref _bodySettings.Floor);
-            ImGui.SliderFloat("Shoulder girdle follows the arms##susp", ref _bodySettings.Girdle, 0f, 1.25f, "×%.2f");
-            ImGui.SliderFloat("Shoulder skin helper follow##susp", ref _bodySettings.ShoulderHelper, 0f, 1f, "%.2f");
             ImGui.SliderFloat("Knee bone share of the knee bend##susp", ref _bodySettings.KneeBoneShare, 0f, 0.7f, "%.2f");
-            ImGui.TextDisabled("Girdle: the clavicles lift and roll back as an arm goes up, and draw back as it reaches behind. Helper: how far n_hkata goes from the clavicle toward the upper arm; 0.5 keeps volume in the deltoid, 1 is the old rigid behaviour.");
             ImGui.Checkbox("Tentacles go round the body##susp", ref _avoidBody);
-            if (_avoidBody) ImGui.SliderFloat("Body clearance##susp", ref _bodyClearance, 0.6f, 1.6f, "×%.2f");
-            ImGui.TextDisabled("Limpness: 0 = muscles hold the animated pose, 1 = nearly dead weight. Muscle strength scales every joint; Struggle adds bursts of effort against the hold.");
             DrawBodyExtras();
-            int legs = (int)_legConvention;
-            ImGui.Text("Leg bones");
-            ImGui.RadioButton("Auto-detect##legs", ref legs, (int)LegConvention.Auto);
-            ImGui.RadioButton("hip a, knee b, ankle c, toe d##legs", ref legs, (int)LegConvention.KneeIsB);
-            ImGui.RadioButton("hip a, knee b, (c = calf helper) ankle d, toe e##legs", ref legs, (int)LegConvention.KneeIsBAnkleIsD);
-            ImGui.RadioButton("hip a, knee c, ankle d, toe e##legs", ref legs, (int)LegConvention.KneeIsC);
-            _legConvention = (LegConvention)legs;
-            ImGui.TextDisabled("Auto tries each layout in turn and keeps the first whose measured thigh/shin/foot lengths look like a leg and whose bones form a real parent chain. On a Rue+ skeleton c to d measures a full shin (0.41), so c sits at the knee and d is the ankle. The report prints the choice and the lengths.");
             var hold = _visualLimbPose.GetHoldStatus();
             if (hold == null) ImGui.TextWrapped("Rig: waiting for the first render frame.");
             else if (hold.RigOk) ImGui.TextWrapped("Rig: OK · " + hold.Rig);
@@ -215,27 +181,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         }
 
         ImGui.Separator();
-        ImGui.Text("Limb wrap");
-        ImGui.SliderFloat("Limb girth##skin", ref _skinGirth, 0.5f, 2.0f, "×%.2f");
-        ImGui.SliderFloat("Press into the skin##skin", ref _skinEmbed, 0f, 0.6f, "%.2f of tube radius");
-        ImGui.SliderFloat("Coil turns##skin", ref _skinTurns, 0.6f, 3f, "%.2f");
-        ImGui.SliderFloat("Coil starts at##skin", ref _skinStart, 0.05f, 0.6f, "%.2f along the segment");
-        ImGui.SliderFloat("Coil ends at##skin", ref _skinEnd, 0.5f, 0.97f, "%.2f along the segment");
-        ImGui.TextDisabled("Radii come from segment length (so any race or height fits) and taper along the forearm / bulge at the calf. The tube sits slightly inside the skin; the scene-depth composite hides the buried part, which reads as pressing into flesh. The coil follows the posed limb's own roll (the way the character faces, while the body is not being posed) and keeps its start angle and winding, so it does not spin around the limb or flip when the limb inverts. Mesh-measured profiles (parsing the worn .mdl files) are not implemented.");
-
-        ImGui.Separator();
-        ImGui.SliderFloat("World root ring radius", ref _rootRadius, 0.8f, 4.0f, "%.2f yalms");
-        ImGui.SliderFloat("Reach activation radius", ref _activationRadius, 1.0f, 5.0f, "%.2f yalms");
-        ImGui.SliderFloat("Release distance", ref _releaseDistance, 2.0f, 9.0f, "%.2f yalms");
-        ImGui.SliderFloat("Tentacle base radius", ref _baseRadius, 0.03f, 0.14f, "%.3f yalms");
         ImGui.Checkbox("Swap far tentacles for closer ones once the player is lifted", ref _handoff.Enabled);
         if (_handoff.Enabled)
         {
-            ImGui.SliderFloat("Counts as stretched beyond##handoff", ref _handoff.Distance, 0.6f, 4.0f, "%.2f yalms from the limb");
-            ImGui.SliderFloat("Only after the lift reaches##handoff", ref _handoff.MinLift, 0f, 1f, "%.2f");
-            ImGui.SliderFloat("New tentacle rises beside the limb by##handoff", ref _handoff.RootOffset, 0.1f, 1.0f, "%.2f yalms");
-            ImGui.SliderFloat("Both hold for##handoff", ref _handoff.Overlap, 0.1f, 1.5f, "%.2f s");
-            ImGui.SliderInt("Swaps at the same time##handoff", ref _handoff.MaxAtOnce, 1, 4);
             ImGui.TextDisabled($"A new tentacle grows out of the ground beside a lifted limb, wraps it while the far one still holds it, and only then does the far one let go, so the limb is never left unheld. Swaps so far: {_crew.Swaps}, gave up: {_crew.GaveUp}.");
         }
         ImGui.Checkbox("Force walk while at least one tentacle is holding", ref _forceWalkWhileHeld);
@@ -243,10 +191,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         ImGui.Separator();
         ImGui.Text("Movement restraint");
-        int minHalt = _holdConfig.MinLimbsToHalt;
-        ImGui.SliderInt("Limbs needed to stop movement##halt", ref minHalt, 1, 4);
-        _holdConfig.MinLimbsToHalt = minHalt;
-        ImGui.Checkbox("Suppress normal movement input once that many limbs are gripped, or the player is lifted", ref _lockMovement);
+        ImGui.Checkbox("Suppress normal movement input once two limbs are gripped, or the player is lifted", ref _lockMovement);
         if (_lockMovement)
         {
             ImGui.Checkbox("Also block jumping while held##lock", ref _movementInputLock.BlockJump);
@@ -320,7 +265,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             if (!driver.IsEnabled)
                 continue;
             TentacleMath.Bury(driver.Centerline, _rootDepth, buried);
-            _gpu.AddStrand(buried, _baseRadius * driver.Presence, driver.IsHolding, driver.Phase);
+            _gpu.AddStrand(buried, BaseRadius * driver.Presence, driver.IsHolding, driver.Phase);
         }
 
         _renderStatus = _gpu.TryDraw((float)_clock.Elapsed.TotalSeconds, out string status)
@@ -332,15 +277,15 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     void PrepareSkin(int driver, int limb)
     {
         RuntimeLimbTarget target = _limbTargets[limb];
-        bool shin = target.Definition.Label.Contains("shin", StringComparison.OrdinalIgnoreCase);
-        bool left = target.Definition.Label.Contains("left", StringComparison.OrdinalIgnoreCase);
+        bool shin = target.IsShin;
+        bool left = target.IsLeftByName;
         (float wrapStart, float wrapEnd) = WrapWindow(shin, left, _frameArms);
 
         // A relief wraps just outside the coil it is taking over from, so the two never pass through each other.
         float boost = _girthBoost[driver] = Lerp(_girthBoost[driver], _crew.IsOverlapping(driver) ? 1f : 0f, 1f - Exp(-6f * _frameDt));
         _drivers[driver].SetSkin(target.Front, shin ? _shinProfile : _forearmProfile, new SkinWrapSettings
         {
-            Embed = _skinEmbed, Turns = _skinTurns, StartT = wrapStart, EndT = wrapEnd, Girth = _skinGirth * (1f + 0.22f * boost),
+            Embed = SkinEmbed, Turns = SkinTurns, StartT = wrapStart, EndT = wrapEnd, Girth = SkinGirth * (1f + 0.22f * boost),
             PhaseRate = 2.0f,
         });
     }
@@ -370,9 +315,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     (float Start, float End) WrapWindow(bool shin, bool left, ArmPose arms)
     {
         if (shin || arms == ArmPose.Spread)
-            return (_skinStart, _skinEnd);
+            return (SkinStart, SkinEnd);
 
-        float width = Min(_skinEnd - _skinStart, 0.4f);
+        float width = Min(SkinEnd - SkinStart, 0.4f);
         float start = arms == ArmPose.Overhead ? (left ? 0.08f : 0.52f) : 0.06f;
         return (start, start + width);
     }
@@ -447,7 +392,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         {
             float angle = playerYaw + i * (Tau / RingCount);
             Vector3 outward = new(Sin(angle), 0f, Cos(angle));
-            Vector3 root = playerPosition + outward * _rootRadius;
+            Vector3 root = playerPosition + outward * RootRadius;
             if (CollisionProbe.TrySampleGroundPoint(root, 3f, 9f, 1, out Vector3 ground, out _))
                 root = ground;
             else
@@ -470,6 +415,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         if (!_running)
         {
             _visualLimbPose.ClearRequests();
+            _poseRequestsActive = false;
             _movementInputLock.SetLocked(false);
             RestoreWalkStateSafely();
             _status = reason;
@@ -478,12 +424,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
 
         _running = false;
         _visualLimbPose.ClearRequests();
+        _poseRequestsActive = false;
         // Lets the body finish settling, after which the render hook stops sampling the skeleton altogether.
-        _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
-        {
-            Enabled = _poseCharacter, Running = false, Hold = _holdConfig.Clone(), Solver = _bodySettings.Clone(), Legs = _legConvention,
-            SkinContact = _skinContact, MeasureSkin = _measureSkin, FlatHands = _flatHands,
-        });
+        PublishSuspensionOptions(running: false);
         _movementInputLock.SetLocked(false);
         for (int i = 0; i < DriverCount; i++)
             _drivers[i].Stop();
@@ -515,16 +458,17 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             // Install the pose hook before sampling: its render callback publishes the posed limbs the coils wrap.
             if (_poseCharacter && !_visualLimbPose.IsAvailable)
                 _visualLimbPose.EnsureInstalled();
-            PublishSuspensionOptions();
-            SampleLimbTargets(player.Rotation);
+            PublishSuspensionOptions(running: true);
+            // One immutable status snapshot drives sampling, pose choice and movement-lock decisions for this frame.
+            TentacleVisualLimbPose.HoldStatus? hold = _poseCharacter ? _visualLimbPose.GetHoldStatus() : null;
+            SampleLimbTargets(player.Rotation, hold);
             Vector3 playerPosition = player.Position;
             bool anyHolding = false;
 
-            ArmPose arms = _poseCharacter ? _visualLimbPose.GetHoldStatus()?.Arms ?? ArmPose.Spread : ArmPose.Spread;
+            ArmPose arms = hold?.Arms ?? ArmPose.Spread;
 
             // With the body posed, the controller in the render hook decides when movement stops (enough limbs gripped,
             // or the player is off the ground). Otherwise only the grip threshold applies.
-            TentacleVisualLimbPose.HoldStatus? hold = _poseCharacter ? _visualLimbPose.GetHoldStatus() : null;
             bool lifted = hold is { RigOk: true, Phase: HoldPhase.Rising or HoldPhase.Suspended };
 
             for (int i = 0; i < RingCount; i++)
@@ -542,13 +486,13 @@ public sealed unsafe class TentacleGrabLab : IDisposable
             // Strands steer round the posed body. Without posing there is no body snapshot and they behave as before.
             if (_avoidBody && _poseCharacter && _visualLimbPose.TryGetPosedJoints(_playerAddress, _bodyJoints))
             {
-                _bodyShape.Build(_bodyJoints, _bodyClearance);
+                _bodyShape.Build(_bodyJoints, BodyClearance);
                 _crew.Body = _bodyShape;
             }
             else _crew.Body = null;
 
             anyHolding = _crew.Step(_handoff, dt, now, hold?.Lift ?? 0f, lifted, playerPosition, _limbProximal, _limbDistal, _limbValid,
-                _activationRadius, _releaseDistance, _baseRadius, _groundSampler, _prepareSkin);
+                ActivationRadius, ReleaseDistance, BaseRadius, _groundSampler, _prepareSkin);
 
             int validHeldTargets = 0;
             for (int limb = 0; limb < RingCount; limb++)
@@ -587,7 +531,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
     {
         try
         {
-            _visualLimbPose.SetTail(_tailSettings.Clone());
+            PublishTailSettings();
             if (_tailSettings.Enabled && _tailSettings.Always && !_visualLimbPose.IsAvailable) _visualLimbPose.EnsureInstalled();
             string? pose = _sharePose && _running ? _visualLimbPose.SharePose : null;
             if (pose == null) _share.Clear();
@@ -623,26 +567,89 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         }
         ImGui.Checkbox("Show the held pose to sync partners (needs SimpleHeels)##susp", ref _sharePose);
         if (_visualLimbPose.ExtrasFault.Length > 0) ImGui.TextWrapped("Hands, skin, tail and sharing are off after an error: " + _visualLimbPose.ExtrasFault);
-        ImGui.TextDisabled("Sent once each time a pose settles, as SimpleHeels LivePose data. Partners see it if their SimpleHeels LivePose module is on. " + _share.Status);
+        if (_sharePose) ImGui.SliderFloat("Seconds between partner updates##susp", ref _shareInterval, 5f, 60f, "%.0f");
+        ImGui.TextDisabled("A still copy of the pose, as SimpleHeels LivePose data: once the body is in place, then only if it has visibly changed. Partners see it if their SimpleHeels LivePose module is on. " + _share.Status);
     }
 
-    void PublishSuspensionOptions()
+    void PublishTailSettings()
     {
-        // Fresh clones every frame: the render thread keeps the reference it read and never sees a half-edited set.
-        _visualLimbPose.SetSuspensionOptions(new TentacleVisualLimbPose.SuspensionOptions
+        TailSettings? published = _publishedTailSettings;
+        if (published != null
+            && published.Enabled == _tailSettings.Enabled
+            && published.Always == _tailSettings.Always
+            && published.Stiffness == _tailSettings.Stiffness
+            && published.Damping == _tailSettings.Damping
+            && published.Gravity == _tailSettings.Gravity)
+            return;
+
+        // TailSettings is immutable after publication; only clone when the UI actually changes a value.
+        published = _tailSettings.Clone();
+        _visualLimbPose.SetTail(published);
+        _publishedTailSettings = published;
+    }
+
+    void PublishSuspensionOptions(bool running)
+    {
+        bool holdFacing = running && _lockMovement && _movementInputLock.BlockMouseTurn;
+        bool sharePose = running && _sharePose;
+        float shareInterval = running ? _shareInterval : 15f;
+        TentacleVisualLimbPose.SuspensionOptions? previous = _publishedSuspensionOptions;
+        if (previous != null
+            && previous.Enabled == _poseCharacter
+            && previous.Running == running
+            && previous.HoldFacing == holdFacing
+            && previous.SkinContact == _skinContact
+            && previous.MeasureSkin == _measureSkin
+            && previous.FlatHands == _flatHands
+            && previous.SharePose == sharePose
+            && previous.ShareInterval == shareInterval
+            && SameHoldConfig(previous.Hold, _holdConfig)
+            && SameSolverSettings(previous.Solver, _bodySettings))
+            return;
+
+        // The render hook only reads this snapshot. Keep its nested config objects immutable after publication,
+        // and avoid cloning all three objects on every framework tick when the UI has not changed anything.
+        var snapshot = new TentacleVisualLimbPose.SuspensionOptions
         {
             Enabled = _poseCharacter,
-            SkinContact = _skinContact, MeasureSkin = _measureSkin, FlatHands = _flatHands, SharePose = _sharePose,
+            Running = running,
+            SkinContact = _skinContact,
+            MeasureSkin = _measureSkin,
+            FlatHands = _flatHands,
+            SharePose = sharePose,
+            ShareInterval = shareInterval,
+            HoldFacing = holdFacing,
             Hold = _holdConfig.Clone(),
             Solver = _bodySettings.Clone(),
-            Legs = _legConvention,
-            HoldFacing = _lockMovement && _movementInputLock.BlockMouseTurn,
-        });
+        };
+        _visualLimbPose.SetSuspensionOptions(snapshot);
+        _publishedSuspensionOptions = snapshot;
     }
+
+    static bool SameHoldConfig(HoldConfig a, HoldConfig b)
+        => a.EnableSuspension == b.EnableSuspension
+        && a.Style == b.Style
+        && a.PoseVariety == b.PoseVariety
+        && a.ForceKind == b.ForceKind
+        && a.Arms == b.Arms
+        && a.GroundShape == b.GroundShape
+        && a.GroundStruggle == b.GroundStruggle
+        && a.LegStyle == b.LegStyle
+        && a.Motion == b.Motion
+        && a.PoseSeed == b.PoseSeed
+        && a.RerollRequest == b.RerollRequest;
+
+    static bool SameSolverSettings(TentacleSuspensionSettings a, TentacleSuspensionSettings b)
+        => a.Muscle == b.Muscle
+        && a.Struggle == b.Struggle
+        && a.Girdle == b.Girdle
+        && a.KneeBoneShare == b.KneeBoneShare;
 
     void PublishPoseRequests()
     {
-        var requests = new TentacleVisualLimbPose.PoseRequest[4];
+        TentacleVisualLimbPose.PoseRequest[] requests = _poseRequestBuffer;
+        Array.Clear(requests);
+        bool hasRequests = false;
         if (_running && _poseCharacter)
         {
             for (int tentacle = 0; tentacle < DriverCount; tentacle++)
@@ -654,14 +661,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 if (targetIndex < 0 || targetIndex >= _limbTargets.Count || targetIndex >= requests.Length)
                     continue;
 
-                string label = _limbTargets[targetIndex].Definition.Label;
-                bool isForearm = label.Contains("forearm", StringComparison.OrdinalIgnoreCase);
-                bool isLeft = label.StartsWith("Left", StringComparison.OrdinalIgnoreCase);
-                requests[targetIndex] = new TentacleVisualLimbPose.PoseRequest(true, isForearm, isLeft, _drivers[tentacle].RootWorld);
+                RuntimeLimbTarget target = _limbTargets[targetIndex];
+                requests[targetIndex] = new TentacleVisualLimbPose.PoseRequest(true, target.IsForearm, target.IsLeft,
+                    _drivers[tentacle].RootWorld);
+                hasRequests = true;
             }
         }
 
-        _visualLimbPose.SetRequests(requests);
+        // SetRequests takes an owned copy. Skip it on empty frames, but publish one empty snapshot when the
+        // final hold ends so the render hook cannot retain stale anchors.
+        if (hasRequests || _poseRequestsActive)
+            _visualLimbPose.SetRequests(requests);
+        _poseRequestsActive = hasRequests;
     }
 
     string RestraintText()
@@ -681,15 +692,15 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         return text;
     }
 
-    void SampleLimbTargets(float playerYaw)
+    void SampleLimbTargets(float playerYaw, TentacleVisualLimbPose.HoldStatus? hold)
     {
         int valid = 0;
         var facing = new Vector3(Sin(playerYaw), 0f, Cos(playerYaw));
-        bool posed = _poseCharacter && _visualLimbPose.IsAvailable && _visualLimbPose.GetHoldStatus() is not { RigOk: false };
+        bool posed = _poseCharacter && _visualLimbPose.IsAvailable && hold is not { RigOk: false };
         foreach (RuntimeLimbTarget target in _limbTargets)
         {
-            bool isForearm = target.Definition.Label.Contains("forearm", StringComparison.OrdinalIgnoreCase);
-            bool isLeft = target.Definition.Label.StartsWith("Left", StringComparison.OrdinalIgnoreCase);
+            bool isForearm = target.IsForearm;
+            bool isLeft = target.IsLeft;
             bool hasStart;
             bool hasEnd;
             string startStatus;
@@ -738,11 +749,18 @@ public sealed unsafe class TentacleGrabLab : IDisposable
                 valid++;
         }
 
-        _boneStatus = valid > 0
-            ? (posed
-                ? $"Automatic targets live: {valid}/{_limbTargets.Count} detected forearm/shin segments sampled from the posed skeleton."
-                : $"Automatic targets live: {valid}/{_limbTargets.Count} detected forearm/shin segments sampled through read-only LivePose.")
-            : "Waiting for a fresh posed-limb snapshot or valid read-only LivePose bones.";
+        int targetCount = _limbTargets.Count;
+        if (_lastSampleValidCount != valid || _lastSampleTargetCount != targetCount || _lastSampleWasPosed != posed)
+        {
+            _boneStatus = valid > 0
+                ? (posed
+                    ? $"Automatic targets live: {valid}/{targetCount} detected forearm/shin segments sampled from the posed skeleton."
+                    : $"Automatic targets live: {valid}/{targetCount} detected forearm/shin segments sampled through read-only LivePose.")
+                : "Waiting for a fresh posed-limb snapshot or valid read-only LivePose bones.";
+            _lastSampleValidCount = valid;
+            _lastSampleTargetCount = targetCount;
+            _lastSampleWasPosed = posed;
+        }
     }
 
     static LivePoseBoneChoice ToLivePoseChoice(TentacleLimbBone bone)
@@ -757,8 +775,20 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         public bool IsValid;
         public float SegmentLength;
         public string FailureReason = string.Empty;
+        public bool IsForearm { get; }
+        public bool IsShin { get; }
+        public bool IsLeft { get; }
+        public bool IsLeftByName { get; }
 
-        public RuntimeLimbTarget(TentacleLimbTarget definition) => Definition = definition;
+        public RuntimeLimbTarget(TentacleLimbTarget definition)
+        {
+            Definition = definition;
+            string label = definition.Label;
+            IsForearm = label.Contains("forearm", StringComparison.OrdinalIgnoreCase);
+            IsShin = label.Contains("shin", StringComparison.OrdinalIgnoreCase);
+            IsLeft = label.StartsWith("Left", StringComparison.OrdinalIgnoreCase);
+            IsLeftByName = label.Contains("left", StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     void ForceWalkState()
@@ -835,9 +865,9 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         sb.AppendLine("FPSBooster Tentacle Grab Lab");
         sb.AppendLine($"running={_running}, player=0x{_playerAddress:X}, rootsWorldAnchored=true, tentacles={RingCount}+{DriverCount - RingCount} relief");
         sb.AppendLine($"automaticForearmShinTargets={_limbTargets.Count}/4, availableBones={_boneChoices.Count}");
-        sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{_skinGirth:F2}, embed {_skinEmbed:F2}, turns {_skinTurns:F2}, legConvention={_legConvention}");
-        sb.AppendLine($"surface: skin={_skinContact}/{_measureSkin} ({_visualLimbPose.SkinStatus}), flatHands={_flatHands}, rootDepth={_rootDepth:F2}, tail={_tailSettings.Enabled}/{_tailSettings.Always}, share={_sharePose} ({_share.Status}), ground: {_visualLimbPose.GroundStatus}, fault={_visualLimbPose.ExtrasFault}");
-        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{_bodyClearance:F2}");
+        sb.AppendLine($"poseCharacter={_poseCharacter}, wrap girth ×{SkinGirth:F2}, embed {SkinEmbed:F2}, turns {SkinTurns:F2}");
+        sb.AppendLine($"surface: skin={_skinContact}/{_measureSkin} ({_visualLimbPose.SkinStatus}), flatHands={_flatHands}, rootDepth={_rootDepth:F2}, tail={_tailSettings.Enabled}/{_tailSettings.Always}, share={_sharePose}/{_shareInterval:F0}s ({_share.Status}), ground: {_visualLimbPose.GroundStatus}, models: [{_visualLimbPose.SkinModels}], fault={_visualLimbPose.ExtrasFault}");
+        sb.AppendLine($"body: style={_holdConfig.Style}, arms={_holdConfig.Arms}/{_holdConfig.OverheadChance:F2}/{_holdConfig.BehindBackChance:F2}, forceKind={_holdConfig.ForceKind?.ToString() ?? "roll"}, poseVariety={_holdConfig.PoseVariety:F2}, poseSeed={_holdConfig.PoseSeed}, ground={_holdConfig.GroundShape}/{_holdConfig.GroundStruggle:F2}, muscle={_bodySettings.Muscle:F2}, struggle={_bodySettings.Struggle:F2}, limp(torso,head,arms,legs,feet)={_bodySettings.LimpTorso:F2},{_bodySettings.LimpHead:F2},{_bodySettings.LimpArms:F2},{_bodySettings.LimpLegs:F2},{_bodySettings.LimpFeet:F2}, girdle={_bodySettings.Girdle:F2}, shoulderHelper={_bodySettings.ShoulderHelper:F2}, kneeBoneShare={_bodySettings.KneeBoneShare:F2}, avoidBody={_avoidBody}/{BodyClearance:F2}");
         var holdReport = _visualLimbPose.GetHoldStatus();
         if (holdReport != null)
         {
@@ -856,7 +886,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         for (int i = 0; i < DriverCount; i++)
             if (_drivers[i].IsEnabled)
                 sb.AppendLine($"{(_crew.IsRelief(i) ? "Relief" : "Tentacle")} {i + 1} target={(_assignedLimbTargets[i] >= 0 && _assignedLimbTargets[i] < _limbTargets.Count ? _limbTargets[_assignedLimbTargets[i]].Definition.Label : "none")}");
-        sb.AppendLine($"activation={_activationRadius:F2}, release={_releaseDistance:F2}, rootRadius={_rootRadius:F2}, baseRadius={_baseRadius:F3}, centerlineNodes={CenterlineNodes}");
+        sb.AppendLine($"activation={ActivationRadius:F2}, release={ReleaseDistance:F2}, rootRadius={RootRadius:F2}, baseRadius={BaseRadius:F3}, centerlineNodes={CenterlineNodes}");
         sb.AppendLine($"forceWalkWhileHeld={_forceWalkWhileHeld}, walkOverrideActive={_walkOverrideActive}, previousIsWalking={_walkStateBeforeOverride}, walkStatus={_lastWalkStatus}");
         sb.AppendLine($"lockMovement={_lockMovement}, limbsToStopMovement={_holdConfig.MinLimbsToHalt}, movementInputLocked={_movementInputLock.IsLocked}, restraintStatus={RestraintText()}");
         sb.AppendLine($"movementInputStatus={_movementInputLock.Status}, suppressedWalkFrames={_movementInputLock.SuppressedWalkFrames}, suppressedFlyFrames={_movementInputLock.SuppressedFlyFrames}, blockJump={_movementInputLock.BlockJump}/hooked={_movementInputLock.JumpBlockAvailable}/vetoed={_movementInputLock.VetoedJumps}, blockMouseTurn={_movementInputLock.BlockMouseTurn}/hooked={_movementInputLock.MouseTurnBlockAvailable}/blocked={_movementInputLock.BlockedTurns}");
@@ -885,6 +915,7 @@ public sealed unsafe class TentacleGrabLab : IDisposable
         _framework.Update -= OnFrameworkUpdate;
         _running = false;
         _visualLimbPose.ClearRequests();
+        _poseRequestsActive = false;
         _movementInputLock.SetLocked(false);
         RestoreWalkStateSafely();
         for (int i = 0; i < DriverCount; i++)

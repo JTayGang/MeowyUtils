@@ -31,18 +31,50 @@ public sealed class HandPose
     public bool Ready => _hand[0] >= 0 && _hand[1] >= 0 && _a[0, 0] >= 0 && _a[0, 1] >= 0 && _a[0, 3] >= 0
         && _a[1, 0] >= 0 && _a[1, 1] >= 0 && _a[1, 3] >= 0;
 
-    /// floor: the ground's height in model space. palmsDown: the hands bear weight or the body faces the ground; otherwise a
-    /// hand keeps whichever side is already nearer the floor (a body on its back rests them palm up).
-    public void Apply(TentacleModelPose pose, float floor, float weight, bool palmsDown, float scale = 1f)
+    // Fastest a hand is turned on its own account. Whatever the choice of palm, heading or weight does from one frame to
+    // the next, the hand gets there at this pace instead of jumping.
+    const float TurnRate = 4.5f;      // rad/s
+    const float ForearmRate = 3f;     // rad/s
+    const float WeightRate = 3.5f;    // of the whole way, per second
+
+    struct State
     {
-        if (!Ready || weight <= 0f) return;
+        public bool Live, PalmUp;
+        public float Weight, Twist, Applied;
+        public Vector3 Heading;
+        public Quaternion Hand;
+    }
+
+    readonly State[] _state = new State[2];
+
+    public void Reset() => Array.Clear(_state);
+
+    /// floor: the ground's height in model space. palmsDown: the hands bear weight or the body faces the ground; otherwise a
+    /// hand keeps whichever side is already nearer the floor (a body on its back rests them palm up). dt: the frame time,
+    /// by which changes are paced; 0 applies the whole thing at once.
+    public void Apply(TentacleModelPose pose, float floor, float weight, bool palmsDown, float scale = 1f, float dt = 0f)
+    {
+        if (!Ready) return;
+        if (weight <= 0f) { Reset(); return; }
         for (int i = 0; i < 2; i++)
         {
+            ref State state = ref _state[i];
             float height = (pose.Position[_hand[i]].Y - floor) / Max(0.2f, scale);
-            float w = Saturate(weight) * (1f - TentaclePoseMath.SmoothStep(0.11f, 0.22f, height));
-            if (w > 0.001f) Flatten(pose, i, w, palmsDown);
+            float wanted = Saturate(weight) * (1f - TentaclePoseMath.SmoothStep(0.11f, 0.24f, height));
+            if (!state.Live)
+            {
+                if (wanted <= 0.001f) continue;
+                state = new State { Live = true, Hand = pose.Rotation[_hand[i]] };
+                Frame(pose, i, out _, out Vector3 palm);
+                state.PalmUp = !palmsDown && palm.Y >= 0.35f;
+            }
+
+            state.Weight = dt > 0f ? MoveToward(state.Weight, wanted, WeightRate * dt) : wanted;
+            Flatten(pose, i, ref state, palmsDown, dt);
         }
     }
+
+    static float MoveToward(float from, float to, float step) => from + Math.Clamp(to - from, -step, step);
 
     bool Frame(TentacleModelPose pose, int side, out Vector3 along, out Vector3 palm)
     {
@@ -66,17 +98,28 @@ public sealed class HandPose
         return Quaternion.Normalize(Quaternion.CreateFromAxisAngle(toNormal, angle) * first);
     }
 
-    void Flatten(TentacleModelPose pose, int side, float w, bool palmsDown)
+    void Flatten(TentacleModelPose pose, int side, ref State state, bool palmsDown, float dt)
     {
+        float w = state.Weight;
+        Quaternion animated = pose.Rotation[_hand[side]];
         if (!Frame(pose, side, out Vector3 along, out Vector3 palm)) return;
-        // Palm up only for a hand already clearly turned that way.
-        Vector3 normal = palmsDown || palm.Y < 0.35f ? -Vector3.UnitY : Vector3.UnitY;
+        // Which side goes down changes only when the hand is clearly turned the other way, not at a single boundary.
+        state.PalmUp = !palmsDown && (state.PalmUp ? palm.Y > 0.05f : palm.Y > 0.65f);
+        Vector3 normal = state.PalmUp ? Vector3.UnitY : -Vector3.UnitY;
 
         Vector3 forearm = _elbow[side] >= 0 ? pose.Position[_hand[side]] - pose.Position[_elbow[side]] : along;
-        // Fingers lie the way they already point; a hand pointing straight down or up takes the forearm's heading.
-        Vector3 level = new Vector3(along.X, 0f, along.Z) + new Vector3(forearm.X, 0f, forearm.Z) * 0.6f;
-        if (level.LengthSquared() < 1e-5f) level = Vector3.UnitZ;
-        Vector3 heading = Vector3.Normalize(level);
+        // Fingers lie the way they already point; a hand pointing straight down or up takes the forearm's heading, and one
+        // with neither to go by keeps the heading it had.
+        Vector3 level = new Vector3(along.X, 0f, along.Z) + new Vector3(forearm.X, 0f, forearm.Z) / Max(0.05f, forearm.Length()) * 0.6f;
+        bool had = state.Heading.LengthSquared() > 0.5f;
+        if (level.LengthSquared() > 0.06f || !had)
+        {
+            Vector3 aim = TentaclePoseMath.NormalizeOr(level, Vector3.UnitZ);
+            if (had && dt > 0f && TentaclePoseMath.TrySignedAngle(state.Heading, aim, Vector3.UnitY, out float off))
+                aim = Vector3.Transform(state.Heading, Quaternion.CreateFromAxisAngle(Vector3.UnitY, Math.Clamp(off, -TurnRate * dt, TurnRate * dt)));
+            state.Heading = aim;
+        }
+        Vector3 heading = state.Heading;
 
         // The forearm takes half of the twist about its own length.
         if (_elbow[side] >= 0 && forearm.LengthSquared() > 1e-8f)
@@ -85,12 +128,26 @@ public sealed class HandPose
             Quaternion whole = Between(along, palm, heading, normal);
             if (whole.W < 0f) whole = Quaternion.Negate(whole);
             float twist = 2f * Atan2(Vector3.Dot(new Vector3(whole.X, whole.Y, whole.Z), axis), whole.W);
-            pose.RotateSubtree(_elbow[side], pose.Position[_elbow[side]], Quaternion.CreateFromAxisAngle(axis, twist * 0.5f * w));
+            // Near half a turn the two ways round look equally short; stay with the one already taken.
+            twist += 2f * PI * MathF.Round((state.Twist - twist) / (2f * PI));
+            if (Abs(twist) > 1.2f * PI) twist -= 2f * PI * Math.Sign(twist);
+            state.Twist = twist;
+            state.Applied = dt > 0f ? MoveToward(state.Applied, twist * 0.5f * w, ForearmRate * dt) : twist * 0.5f * w;
+            pose.RotateSubtree(_elbow[side], pose.Position[_elbow[side]], Quaternion.CreateFromAxisAngle(axis, state.Applied));
             if (!Frame(pose, side, out along, out palm)) return;
         }
 
-        Quaternion turn = Quaternion.Slerp(Quaternion.Identity, Between(along, palm, heading, normal), w);
-        pose.RotateSubtree(_hand[side], pose.Position[_hand[side]], Quaternion.Normalize(turn));
+        Quaternion full = Quaternion.Normalize(Between(along, palm, heading, normal) * pose.Rotation[_hand[side]]);
+        Quaternion target = Quaternion.Slerp(pose.Rotation[_hand[side]], full, w);
+        if (dt > 0f)
+        {
+            float away = TentaclePoseMath.AngleBetween(state.Hand, target);
+            if (away > TurnRate * dt) target = Quaternion.Slerp(state.Hand, target, TurnRate * dt / away);
+        }
+        state.Hand = Quaternion.Normalize(target);
+        pose.RotateSubtree(_hand[side], pose.Position[_hand[side]], Quaternion.Normalize(state.Hand * Quaternion.Conjugate(pose.Rotation[_hand[side]])));
+        // Done once the hold on the hand has faded out and the hand has caught up with the animation again.
+        if (w <= 0.001f && TentaclePoseMath.AngleBetween(state.Hand, animated) < 0.02f) state.Live = false;
         if (!Frame(pose, side, out along, out palm)) return;
 
         // Fan the fingers in the plane of the palm, toward and away from the thumb.

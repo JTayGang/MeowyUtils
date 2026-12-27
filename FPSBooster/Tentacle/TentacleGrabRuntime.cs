@@ -67,6 +67,7 @@ internal sealed class GrabTentacleDriver
     public float Presence => _presence;
     public bool IsRetiring => _retiring;
     public float DistanceToAnchor(Vector3 worldPosition) => Vector3.Distance(_anchor, worldPosition);
+    public float DistanceSquaredToAnchor(Vector3 worldPosition) => Vector3.DistanceSquared(_anchor, worldPosition);
     public float Phase => _phase;
     public ReadOnlySpan<Vector3> Centerline => _strand.Pos;
     public string Status => _enabled
@@ -152,25 +153,27 @@ internal sealed class GrabTentacleDriver
             _presence = Min(1f, _presence + safeDt / EmergeSeconds);
 
         Vector3 midpoint = (limbProximal + limbDistal) * 0.5f;
-        float playerDistance = Vector3.Distance(_anchor, playerPosition);
-        float targetDistance = hasLimb ? Vector3.Distance(_anchor, midpoint) : float.PositiveInfinity;
+        float playerDistanceSquared = Vector3.DistanceSquared(_anchor, playerPosition);
+        float targetDistanceSquared = hasLimb ? Vector3.DistanceSquared(_anchor, midpoint) : float.PositiveInfinity;
+        float activationRadiusSquared = activationRadius * activationRadius;
+        float releaseDistanceSquared = releaseDistance * releaseDistance;
 
         switch (_state)
         {
             case GrabState.Idle:
-                if (hasLimb && targetDistance <= activationRadius)
+                if (hasLimb && targetDistanceSquared <= activationRadiusSquared)
                 {
                     _state = GrabState.Reaching;
                     _stateAge = 0f;
                 }
                 break;
             case GrabState.Reaching:
-                if (!hasLimb || playerDistance > releaseDistance)
+                if (!hasLimb || playerDistanceSquared > releaseDistanceSquared)
                 {
                     _state = GrabState.Releasing;
                     _stateAge = 0f;
                 }
-                else if (Vector3.Distance(_strand.Pos[CenterlineNodes - 1], limbDistal) < 0.24f || _stateAge >= 0.85f)
+                else if (Vector3.DistanceSquared(_strand.Pos[CenterlineNodes - 1], limbDistal) < 0.24f * 0.24f || _stateAge >= 0.85f)
                 {
                     _skinWrap.Reset(); // a new grip picks its start angle and winding from the strand's approach
                     _state = GrabState.Holding;
@@ -178,7 +181,7 @@ internal sealed class GrabTentacleDriver
                 }
                 break;
             case GrabState.Holding:
-                if (!hasLimb || playerDistance > releaseDistance)
+                if (!hasLimb || playerDistanceSquared > releaseDistanceSquared)
                 {
                     _state = GrabState.Releasing;
                     _stateAge = 0f;
@@ -187,7 +190,7 @@ internal sealed class GrabTentacleDriver
             case GrabState.Releasing:
                 // Only once the guide has finished easing back: on the first frames it still lies where the grip was, so the
                 // tip is trivially "home" and the strand would jump to its idle shape without ever retracting.
-                if (_stateAge >= ReleaseBlendSeconds && Vector3.Distance(_strand.Pos[CenterlineNodes - 1], _guide[CenterlineNodes - 1]) < 0.30f)
+                if (_stateAge >= ReleaseBlendSeconds && Vector3.DistanceSquared(_strand.Pos[CenterlineNodes - 1], _guide[CenterlineNodes - 1]) < 0.30f * 0.30f)
                 {
                     _state = GrabState.Idle;
                     _stateAge = 0f;
@@ -343,18 +346,18 @@ public sealed class HandoffSettings
 {
     public bool Enabled = true;
     /// A tentacle whose root is farther than this (horizontally, in yalms) from the limb it holds counts as stretched.
-    public float Distance = 1.6f;
+    public readonly float Distance = 1.6f;
     /// Lift progress (0..1) the player must reach before a swap is considered.
-    public float MinLift = 0.5f;
+    public readonly float MinLift = 0.5f;
     /// How far outward of the limb, horizontally, the relief's root is placed, so it rises beside the limb rather than through the body.
-    public float RootOffset = 0.45f;
+    public readonly float RootOffset = 0.45f;
     /// Seconds the relief must have held the limb before the far tentacle lets go; both hold in between.
-    public float Overlap = 0.5f;
+    public readonly float Overlap = 0.5f;
     /// Seconds before the same limb is reconsidered after a swap or a failed attempt.
     public float Cooldown = 1.5f;
     /// A relief that has not taken hold within this many seconds gives up.
     public float GiveUpSeconds = 3.5f;
-    public int MaxAtOnce = 2;
+    public readonly int MaxAtOnce = 2;
 }
 
 /// The tentacles of one grab test: which limb each has claimed, stepping them, and swapping a far one for a closer one. A relief tentacle is raised from the ground beside the lifted limb, wraps it while the far tentacle still holds it, and only then does the far one let go, so the limb is never left without a holder. Pure: the lab supplies the limbs and a ground sampler, and the drivers do the moving.
@@ -452,16 +455,16 @@ internal sealed class TentacleCrew
             }
             else if (driver.CanAcquire && i < PrimaryCount)
             {
-                float bestDistance = activationRadius;
+                float bestDistanceSquared = activationRadius * activationRadius;
                 for (int candidate = 0; candidate < limbCount; candidate++)
                 {
                     if (!limbValid[candidate] || _claimed[candidate])
                         continue;
 
-                    float distance = driver.DistanceToAnchor((limbProximal[candidate] + limbDistal[candidate]) * 0.5f);
-                    if (distance < bestDistance)
+                    float distanceSquared = driver.DistanceSquaredToAnchor((limbProximal[candidate] + limbDistal[candidate]) * 0.5f);
+                    if (distanceSquared < bestDistanceSquared)
                     {
-                        bestDistance = distance;
+                        bestDistanceSquared = distanceSquared;
                         limb = candidate;
                     }
                 }
@@ -505,7 +508,7 @@ internal sealed class TentacleCrew
 
         // The most stretched tentacle first, one new relief per frame.
         int best = -1;
-        float bestFar = s.Distance;
+        float bestFarSquared = s.Distance * s.Distance;
         for (int p = 0; p < PrimaryCount; p++)
         {
             int limb = assignedLimb[p];
@@ -514,10 +517,10 @@ internal sealed class TentacleCrew
             if (HasRelief(limb, drivers, assignedLimb))
                 continue;
 
-            float far = Horizontal(drivers[p].RootWorld - (limbProximal[limb] + limbDistal[limb]) * 0.5f);
-            if (far > bestFar)
+            float farSquared = HorizontalSquared(drivers[p].RootWorld - (limbProximal[limb] + limbDistal[limb]) * 0.5f);
+            if (farSquared > bestFarSquared)
             {
-                bestFar = far;
+                bestFarSquared = farSquared;
                 best = p;
             }
         }
@@ -530,7 +533,7 @@ internal sealed class TentacleCrew
         Attempts++;
         Vector3? root = ChooseRoot(s, mid, playerPosition, drivers[best].RootWorld, ground, Body, limbIndex);
         int free = FreeRelief(drivers);
-        if (root is not { } start || free < 0 || Horizontal(start - mid) > bestFar * 0.6f)
+        if (root is not { } start || free < 0 || HorizontalSquared(start - mid) > bestFarSquared * 0.36f)
         {
             _limbCooldown[limbIndex] = now + s.Cooldown;   // no useful spot: look again later, not every frame
             return;
@@ -651,5 +654,5 @@ internal sealed class TentacleCrew
         return best;
     }
 
-    static float Horizontal(Vector3 v) => Sqrt(v.X * v.X + v.Z * v.Z);
+    static float HorizontalSquared(Vector3 v) => v.X * v.X + v.Z * v.Z;
 }

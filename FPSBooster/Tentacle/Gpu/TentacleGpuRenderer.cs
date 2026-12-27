@@ -35,7 +35,7 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
 
     // settings, edited through DrawSettings
     public bool GameLighting = true;
-    public float ShadowStrength = 0.55f;
+    public readonly float ShadowStrength = 0.55f;
     public bool KeepHudOnTop = true;
 
     // strand frames in world space, filled by AddStrand
@@ -100,7 +100,6 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
                 Error = null;
         }
         ImGui.Checkbox("Light with the game's sun, moon and surroundings##" + id, ref GameLighting);
-        ImGui.SliderFloat("Shadow strength##" + id, ref ShadowStrength, 0f, 1f, "%.2f");
         ImGui.Checkbox("Keep the game's HUD on top##" + id, ref KeepHudOnTop);
         ImGui.TextDisabled("Light: " + Light.Description);
         ImGui.TextDisabled("Reads the game's depth, camera, light and finished frame; writes only its own textures. Shadows are drawn by the plugin from the depth buffer, not by the game's shadow maps.");
@@ -216,11 +215,11 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
                 Look = new Vector4(GameLighting ? 1f : 0f, adapt, hudMask ? 1f : 0f, time),
                 Strands = (uint)_strands,
             };
-            FillStrandConstants(origin, ref frame);
+            FillStrandConstants(origin, ref frame, shadowStrength > 0f);
 
             ID3D11DeviceContext context = _deferred!;
             Upload(context, _frameBuffer!, new ReadOnlySpan<FrameConstants>(in frame));
-            Upload(context, _strandBuffer!, (ReadOnlySpan<Vector4>)_strandConstants);
+            UploadStrands(context, _strandBuffer!, _strandConstants, _strands);
             if (haveBackBuffer)
                 context.CopyResource(_backBufferCopy!, backBuffer!);
             Record(context, adapt > 0f, haveBackBuffer, shadowStrength > 0f, left, top, width, height, (int)screenWidth, (int)screenHeight);
@@ -317,7 +316,7 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
         context.Draw(3, 0);
     }
 
-    void FillStrandConstants(Vector3 origin, ref FrameConstants frame)
+    void FillStrandConstants(Vector3 origin, ref FrameConstants frame, bool includeShadowBounds)
     {
         for (int s = 0; s < _strands; s++)
         {
@@ -329,6 +328,9 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
                 _strandConstants[2 * MaxStrands * Samples + index] = new Vector4(_tangents[index], _phase[s]);
             }
 
+            if (!includeShadowBounds)
+                continue;
+
             // A bounding sphere per run of twelve segments lets most shadow pixels skip most capsules.
             const int span = (Samples - 1) / ShadowGroups;
             for (int g = 0; g < ShadowGroups; g++)
@@ -339,14 +341,16 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
                     middle += _centers[i] - origin;
                 middle /= span + 1;
 
-                float reach = 0f, thickest = 0f;
+                // Compare squared distances in the loop; only one square root is needed for the group radius.
+                float reachSquared = 0f, thickest = 0f;
                 for (int i = first; i <= first + span; i++)
                 {
-                    reach = Max(reach, Vector3.Distance(middle, _centers[i] - origin));
+                    Vector3 delta = (_centers[i] - origin) - middle;
+                    reachSquared = Max(reachSquared, delta.LengthSquared());
                     thickest = Max(thickest, _radii[i]);
                 }
                 // contact darkening reaches 2.5 radii past the surface; penumbrae spread further with distance
-                frame.Bounds[s * ShadowGroups + g] = new Vector4(middle, reach + thickest * 3.5f + 0.25f);
+                frame.Bounds[s * ShadowGroups + g] = new Vector4(middle, Sqrt(reachSquared) + thickest * 3.5f + 0.25f);
             }
         }
     }
@@ -607,8 +611,40 @@ internal sealed unsafe class TentacleGpuRenderer(IPluginLog log) : IDisposable
     static void Upload<T>(ID3D11DeviceContext context, ID3D11Buffer buffer, ReadOnlySpan<T> data) where T : unmanaged
     {
         MappedSubresource mapped = context.Map(buffer, MapMode.WriteDiscard);
-        data.CopyTo(new Span<T>((void*)mapped.DataPointer, data.Length));
-        context.Unmap(buffer);
+        try
+        {
+            data.CopyTo(new Span<T>((void*)mapped.DataPointer, data.Length));
+        }
+        finally
+        {
+            context.Unmap(buffer);
+        }
+    }
+
+    /// The shader arrays are laid out as three fixed-capacity slices (centre, side, tangent). Only the first
+    /// _strands entries in each slice can be read by this frame's draw calls, so do not copy unused strand slots.
+    static void UploadStrands(ID3D11DeviceContext context, ID3D11Buffer buffer, Vector4[] data, int strands)
+    {
+        const int sliceLength = MaxStrands * Samples;
+        int activeCount = strands * Samples;
+        if (activeCount <= 0)
+            return;
+
+        MappedSubresource mapped = context.Map(buffer, MapMode.WriteDiscard);
+        try
+        {
+            Span<Vector4> destination = new((void*)mapped.DataPointer, data.Length);
+            ReadOnlySpan<Vector4> source = data;
+            for (int slice = 0; slice < 3; slice++)
+            {
+                int offset = slice * sliceLength;
+                source.Slice(offset, activeCount).CopyTo(destination.Slice(offset, activeCount));
+            }
+        }
+        finally
+        {
+            context.Unmap(buffer);
+        }
     }
 
     void DisposeTargets()

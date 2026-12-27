@@ -34,7 +34,8 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     readonly HashSet<int> _frameTouched = new();
     readonly Dictionary<string, int> _bodyBoneMap = new(StringComparer.OrdinalIgnoreCase);
 
-    PoseRequest[] _requests = [];
+    // SetRequests copies into an owned immutable snapshot; callers may safely reuse their input buffers.
+    PoseRequest[] _requests = Array.Empty<PoseRequest>();
     Hook<RenderDelegate>? _renderHook;
     nint _lastPlayerAddress;
     nint _lastDrawObjectAddress;
@@ -93,6 +94,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         }
     }
 
+    /// Publishes an immutable request snapshot. The caller may reuse or mutate its input array after this call.
     public void SetRequests(PoseRequest[] requests)
     {
         if (_disposed) return;
@@ -102,6 +104,8 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             return;
         }
 
+        // The render hook reads this snapshot on another thread. Take ownership so a caller's
+        // reusable frame buffer cannot be cleared or rewritten while the hook is consuming it.
         var copy = new PoseRequest[TargetCount];
         Array.Copy(requests, copy, Math.Min(requests.Length, TargetCount));
         Volatile.Write(ref _requests, copy);
@@ -115,8 +119,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     HandPose? _sHands;
     TailSim? _sTail;
     string?[] _sNames = Array.Empty<string?>();
+    Vector3[] _sScales = Array.Empty<Vector3>();
     string? _shareJson;
-    int _shareSerial = -1;
+    readonly PoseShareSchedule _shareSchedule = new();
     // The tail on its own, while nothing is holding the character.
     TentacleModelPose? _idlePose;
     TailSim? _idleTail;
@@ -130,9 +135,11 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     /// The settled pose in LivePose's form, or null when nothing should be shared.
     public string? SharePose => Volatile.Read(ref _shareJson);
     public string SkinStatus => _skinReader.Status;
-    float _drawOffset, _skinMoved;
+    float _drawOffset, _skinMoved, _skinBend;
+    string _skinDeepest = "nothing";
+    public string SkinModels => _skinReader.Models;
     /// How far the model is drawn from the ground, and how far skin contact last moved the body.
-    public string GroundStatus => $"model drawn {_drawOffset * 100f:+0.0;-0.0;0.0} cm from the ground, skin contact moved the body {_skinMoved * 100f:+0.0;-0.0;0.0} cm";
+    public string GroundStatus => $"model drawn {_drawOffset * 100f:+0.0;-0.0;0.0} cm from the ground, skin contact moved the body {_skinMoved * 100f:+0.0;-0.0;0.0} cm and bent the back {_skinBend * 180f / PI:+0;-0;0}°, deepest before {_skinDeepest}";
 
     public void ClearRequests() => Volatile.Write(ref _requests, Array.Empty<PoseRequest>());
 
@@ -153,7 +160,7 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             catch (Exception ex)
             {
                 try { RestoreLastWrites(); } catch { }
-                Volatile.Write(ref _requests, Array.Empty<PoseRequest>());
+                ClearRequests();
                 ClearPosedSnapshot();
                 _hookFaulted = true;
                 Volatile.Write(ref _status, "Pose update faulted; the hook has been disabled for safety: " + ex.GetBaseException().Message);
@@ -164,8 +171,6 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             return hook.Original(a1, a2, a3, a4);
         }
     }
-
-    void ClearPosedSnapshot() => Volatile.Write(ref _posedSnapshot, null);
 
     void ApplyVisualPose()
     {
@@ -553,32 +558,36 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         public bool SkinContact = true, MeasureSkin = true;
         public bool FlatHands = true;
         public bool SharePose;
+        public float ShareInterval = 15f;
     }
 
     public sealed record HoldStatus(HoldPhase Phase, float Lift, float Limp, float Blend, bool MovementLocked,
         int Gripped, float[] PinLoad, bool RigOk, string Rig, string Detail, long Frames, ArmPose Arms = ArmPose.Spread);
 
     /// The limb segments as actually posed this frame (after our own writes), for the tentacles to wrap.
+    /// Its storage is reused under _snapshotLock; readers copy only the values they need while holding that lock.
     sealed class PosedSnapshot
     {
-        public readonly nint PlayerAddress, DrawObjectAddress, SkeletonAddress, PoseAddress;
-        public readonly long TimestampTicks;
+        public nint PlayerAddress, DrawObjectAddress, SkeletonAddress, PoseAddress;
+        public long TimestampTicks;
         public readonly Vector3[] Start = new Vector3[TargetCount];
         public readonly Vector3[] End = new Vector3[TargetCount];
         public readonly Vector3[] Front = new Vector3[TargetCount];
         public int ValidMask;
         /// Every body joint in world space, indexed by BodyJoint.
         public readonly Vector3[] Joints = new Vector3[TentacleJoints.Count];
-
-        public PosedSnapshot(nint player, nint drawObject, nint skeleton, nint pose, long ticks)
-        {
-            PlayerAddress = player; DrawObjectAddress = drawObject; SkeletonAddress = skeleton; PoseAddress = pose; TimestampTicks = ticks;
-        }
     }
 
+    const double HoldStatusIntervalSeconds = 0.10;
+    static readonly long HoldStatusIntervalTicks = (long)(System.Diagnostics.Stopwatch.Frequency * HoldStatusIntervalSeconds);
+
     SuspensionOptions? _suspensionOptions;
-    PosedSnapshot? _posedSnapshot;
+    readonly object _snapshotLock = new();
+    readonly PosedSnapshot _posedSnapshot = new();
+    bool _hasPosedSnapshot;
     HoldStatus? _holdStatus;
+    long _nextHoldStatusTicks;
+    bool _holdPublishedDetailed;
     TentacleModelPose? _sBaseline, _sWork;
     nint _sSkeleton;
     int _sBoneCount;
@@ -622,28 +631,43 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     public bool TryGetPosedLimb(nint expectedPlayerAddress, bool isForearm, bool isLeft, out WrapLimb limb, out string status)
     {
         limb = default;
-        PosedSnapshot? snapshot = Volatile.Read(ref _posedSnapshot);
-        if (snapshot == null) { status = "waiting for the render hook's posed-limb snapshot"; return false; }
-        if (expectedPlayerAddress == 0 || snapshot.PlayerAddress != expectedPlayerAddress)
+        nint snapshotPlayerAddress, snapshotDrawObjectAddress, snapshotSkeletonAddress;
+        long snapshotTicks;
+        int validMask;
+        int index = (isForearm ? 0 : 2) + (isLeft ? 0 : 1);
+        Vector3 start, end, front;
+        lock (_snapshotLock)
+        {
+            if (!_hasPosedSnapshot) { status = "waiting for the render hook's posed-limb snapshot"; return false; }
+            snapshotPlayerAddress = _posedSnapshot.PlayerAddress;
+            snapshotDrawObjectAddress = _posedSnapshot.DrawObjectAddress;
+            snapshotSkeletonAddress = _posedSnapshot.SkeletonAddress;
+            snapshotTicks = _posedSnapshot.TimestampTicks;
+            validMask = _posedSnapshot.ValidMask;
+            start = _posedSnapshot.Start[index];
+            end = _posedSnapshot.End[index];
+            front = _posedSnapshot.Front[index];
+        }
+
+        if (expectedPlayerAddress == 0 || snapshotPlayerAddress != expectedPlayerAddress)
         { status = "posed snapshot belongs to a different local-player instance"; return false; }
         var player = _objects.LocalPlayer;
         if (player == null || player.Address != expectedPlayerAddress)
         { status = "local player changed before the posed snapshot could be consumed"; return false; }
         GameObjectStruct* obj = (GameObjectStruct*)expectedPlayerAddress;
-        if (obj == null || obj->DrawObject == null || (nint)obj->DrawObject != snapshot.DrawObjectAddress)
+        if (obj == null || obj->DrawObject == null || (nint)obj->DrawObject != snapshotDrawObjectAddress)
         { status = "character DrawObject changed; waiting for a matching posed snapshot"; return false; }
         CharacterBase* characterBase = (CharacterBase*)obj->DrawObject;
-        if (characterBase->Skeleton == null || (nint)characterBase->Skeleton != snapshot.SkeletonAddress)
+        if (characterBase->Skeleton == null || (nint)characterBase->Skeleton != snapshotSkeletonAddress)
         { status = "character skeleton changed; waiting for a matching posed snapshot"; return false; }
         if (!TentaclePoseMath.IsSnapshotFresh(System.Diagnostics.Stopwatch.GetTimestamp(),
-                snapshot.TimestampTicks, System.Diagnostics.Stopwatch.Frequency, 0.50))
+                snapshotTicks, System.Diagnostics.Stopwatch.Frequency, 0.50))
         { status = "posed snapshot is stale; waiting for a fresh render frame"; return false; }
 
-        int index = (isForearm ? 0 : 2) + (isLeft ? 0 : 1);
-        if ((snapshot.ValidMask & (1 << index)) == 0)
+        if ((validMask & (1 << index)) == 0)
         { status = $"the {(isLeft ? "left" : "right")} {(isForearm ? "forearm" : "shin")} is not resolved in the body rig"; return false; }
 
-        limb = new WrapLimb { Start = snapshot.Start[index], End = snapshot.End[index], Front = snapshot.Front[index] };
+        limb = new WrapLimb { Start = start, End = end, Front = front };
         status = $"posed limb · sequence {Interlocked.Read(ref _sFrames)}";
         return TentaclePoseMath.IsFinite(limb.Start) && TentaclePoseMath.IsFinite(limb.End) && TentaclePoseMath.IsFinite(limb.Front);
     }
@@ -669,8 +693,10 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         _inputs.Clear();
         _bodyHeld = false;
         _sDeclinedReason = null;
-        Volatile.Write(ref _posedSnapshot, null);
+        ClearPosedSnapshot();
         Volatile.Write(ref _holdStatus, null);
+        _nextHoldStatusTicks = 0;
+        _holdPublishedDetailed = false;
     }
 
     string? _sDeclinedReason;
@@ -683,6 +709,8 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             _sDeclinedReason = reason;
             _sDeclinedStatus = "The character is left in its animation pose: " + reason;
             Volatile.Write(ref _holdStatus, FailureStatus(reason));
+            _nextHoldStatusTicks = 0;
+            _holdPublishedDetailed = false;
         }
         Volatile.Write(ref _status, _sDeclinedStatus);
     }
@@ -699,9 +727,10 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         if (options == null || !options.Enabled || finished)
         {
             _bodyHeld = false;
-            if (_sBaseline != null || _posedSnapshot != null) ResetSuspension();
+            if (_sBaseline != null || HasPosedSnapshot()) ResetSuspension();
             Volatile.Write(ref _status, finished ? "Installed; idle until the test is started again." : "Installed; body posing is off, so the animation pose is untouched.");
             Volatile.Write(ref _shareJson, null);
+            _shareSchedule.Reset();
             try { ApplyIdleTail(skeleton, pose, boneMap, rootPosition, rootRotation, rootScale, groundY, dt); }
             catch (Exception ex) { FailExtras(ex); }
             return;
@@ -735,6 +764,10 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             if (bone == null) { Decline("a bone's model-space transform is unavailable"); return; }
             baseline.Position[i] = new Vector3(bone->Translation.X, bone->Translation.Y, bone->Translation.Z);
             baseline.Rotation[i] = ReadRotation(*bone);
+            // Chest size is a scale on the breast bones; the skin has to grow with it.
+            if (_sScales.Length != count) _sScales = new Vector3[count];
+            Vector3 stretch = new(bone->Scale.X, bone->Scale.Y, bone->Scale.Z);
+            _sScales[i] = TentaclePoseMath.IsFinite(stretch) ? Vector3.Clamp(stretch, new Vector3(0.4f), new Vector3(2.5f)) : Vector3.One;
         }
 
         if (_sRig == null || _sRigSkeleton != _sSkeleton || _sRigConvention != options.Legs)
@@ -856,11 +889,11 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             }
         }
         _sWasActive = wrote;
-        try { UpdateShare(options, wrote, baseline, work); }
+        try { UpdateShare(options, wrote, baseline, work, dt); }
         catch (Exception ex) { FailExtras(ex); }
 
         PublishPosedSnapshot(playerAddress, drawObjectAddress, skeleton, pose, rigMap, baseline, work, rootPosition, rootRotation, rootScale);
-        PublishHoldStatus(true, wrote ? _sDetail : _controller.Phase.ToString());
+        PublishHoldStatus(true, wrote ? _sDetail : null);
         Interlocked.Increment(ref _sFrames);
         if (wrote) Interlocked.Increment(ref _poseFrames);
         _sDeclinedReason = null;
@@ -903,8 +936,9 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         {
             LiftPose held = _controller.Pose;
             bool palmsDown = held.Kind != LiftArchetype.OnBack || held.Ground is GroundShape.HandsAndKnees or GroundShape.TorsoRaised;
-            _sHands.Apply(work, floor, gate, palmsDown, metrics.Scale / Math.Max(0.1f, rootScale.Y));
+            _sHands.Apply(work, floor, gate, palmsDown, metrics.Scale / Math.Max(0.1f, rootScale.Y), Math.Clamp(dt, 0.001f, 0.1f));
         }
+        else _sHands?.Reset();
 
         if (options.SkinContact)
         {
@@ -914,8 +948,16 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             if (shape.Points.Length != work.Count) shape = _sRounded;
             int tied = (_controller.Holds[0].Active && _controller.Holds[0].TiedToBack ? 1 : 0)
                 | (_controller.Holds[1].Active && _controller.Holds[1].TiedToBack ? 2 : 0);
-            _sContact.Resolve(work, shape, floor, gate, options.Hold.Style == HoldStyle.PinToGround, tied);
+            _sContact.BoneScales = _sScales;
+            // Lying shapes rest the chest and face on the floor as well as the hips; the others hold them up on purpose.
+            bool lying = _controller.Pose.Ground is GroundShape.Flat or GroundShape.LegsRaised or GroundShape.HipsRaised;
+            float settle = options.Hold.Style == HoldStyle.PinToGround ? TentaclePoseMath.SmoothStep(0.85f, 1f, _controller.Lift) : 0f;
+            _sContact.Resolve(work, shape, floor, gate, settle, tied, lying,
+                _controller.Heave / Math.Max(0.1f, rootScale.Y));
             _skinMoved = _sContact.LastLift;
+            _skinBend = _sContact.LastBend;
+            int deepest = _sContact.DeepestBone;
+            _skinDeepest = deepest >= 0 && deepest < _sNames.Length ? $"{_sNames[deepest]} {_sContact.DeepestDepth * 100f:F1} cm" : "nothing";
         }
 
         TailSettings tail = _tail;
@@ -979,19 +1021,19 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
         WriteSuspensionPose(pose, _idlePose);
     }
 
-    void UpdateShare(SuspensionOptions options, bool wrote, TentacleModelPose baseline, TentacleModelPose work)
+    void UpdateShare(SuspensionOptions options, bool wrote, TentacleModelPose baseline, TentacleModelPose work, float dt)
     {
-        if (!options.SharePose || !wrote || _controller.Phase == HoldPhase.Releasing)
+        if (!options.SharePose)
         {
-            Volatile.Write(ref _shareJson, null);
-            _shareSerial = -1;
-            return;
+            _shareSchedule.Reset();
+        }
+        else
+        {
+            _shareSchedule.Tick(dt, options.ShareInterval, wrote && _controller.Phase != HoldPhase.Releasing,
+                _controller.Lift >= 0.95f, _controller.Repositioning, _controller.Heave <= 0.005f, baseline, work, _sNames);
         }
 
-        // Only a pose that has arrived is sent, caught between heaves; on the way to another, the last one stays up.
-        if (!_controller.Settled || _controller.Heave > 0.005f || _controller.PoseSerial == _shareSerial) return;
-        _shareSerial = _controller.PoseSerial;
-        Volatile.Write(ref _shareJson, TentaclePoseEncoder.Encode(baseline, work, _sNames));
+        Volatile.Write(ref _shareJson, _shareSchedule.Current);
     }
 
     void FailExtras(Exception ex)
@@ -1141,8 +1183,18 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
     void PublishPosedSnapshot(nint playerAddress, nint drawObjectAddress, Skeleton* skeleton, HavokPose* pose, BodyRig rig,
         TentacleModelPose baseline, TentacleModelPose work, Vector3 rootPosition, Quaternion rootRotation, Vector3 rootScale)
     {
-        var snapshot = new PosedSnapshot(playerAddress, drawObjectAddress, (nint)skeleton, (nint)pose,
-            System.Diagnostics.Stopwatch.GetTimestamp());
+        // Build into stack storage first so the render thread holds the publication lock only while copying the result.
+        // Consumers never retain this object: they copy their needed values under the same lock. This is bounded and
+        // avoids the reader-lifetime assumptions a lock-free frame ring would require.
+        Span<Vector3> starts = stackalloc Vector3[TargetCount];
+        Span<Vector3> ends = stackalloc Vector3[TargetCount];
+        Span<Vector3> fronts = stackalloc Vector3[TargetCount];
+        Span<Vector3> joints = stackalloc Vector3[TentacleJoints.Count];
+        starts.Clear();
+        ends.Clear();
+        fronts.Clear();
+        int validMask = 0;
+
         for (int limb = 0; limb < TargetCount; limb++)
         {
             bool isForearm = limb < 2, isLeft = (limb & 1) == 0;
@@ -1162,37 +1214,89 @@ public sealed unsafe class TentacleVisualLimbPose : IDisposable, IHeldBody
             float length = Vector3.Distance(startWorld, endWorld);
             if (!TentaclePoseMath.IsFinite(startWorld) || !TentaclePoseMath.IsFinite(endWorld) || !TentaclePoseMath.IsFinite(frontWorld) || !float.IsFinite(length) || length < 0.07f || length > 1.35f)
                 continue;
-            snapshot.Start[limb] = startWorld;
-            snapshot.End[limb] = endWorld;
-            snapshot.Front[limb] = frontWorld;
-            snapshot.ValidMask |= 1 << limb;
+            starts[limb] = startWorld;
+            ends[limb] = endWorld;
+            fronts[limb] = frontWorld;
+            validMask |= 1 << limb;
         }
         for (int j = 0; j < TentacleJoints.Count; j++)
-            snapshot.Joints[j] = ModelToWorld(work.Position[rig.Bone[j]], rootPosition, rootRotation, rootScale);
-        Volatile.Write(ref _posedSnapshot, snapshot);
+            joints[j] = ModelToWorld(work.Position[rig.Bone[j]], rootPosition, rootRotation, rootScale);
+
+        lock (_snapshotLock)
+        {
+            PosedSnapshot snapshot = _posedSnapshot;
+            snapshot.PlayerAddress = playerAddress;
+            snapshot.DrawObjectAddress = drawObjectAddress;
+            snapshot.SkeletonAddress = (nint)skeleton;
+            snapshot.PoseAddress = (nint)pose;
+            snapshot.TimestampTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            starts.CopyTo(snapshot.Start);
+            ends.CopyTo(snapshot.End);
+            fronts.CopyTo(snapshot.Front);
+            joints.CopyTo(snapshot.Joints);
+            snapshot.ValidMask = validMask;
+            _hasPosedSnapshot = true;
+        }
     }
 
-    /// The posed body's joints in world space, from the snapshot TryGetPosedLimb reads; false when it is missing, stale or another player's.
+    /// The posed body's joints in world space; false when the snapshot is missing, stale or another player's.
     public bool TryGetPosedJoints(nint expectedPlayerAddress, Span<Vector3> joints)
     {
-        PosedSnapshot? snapshot = Volatile.Read(ref _posedSnapshot);
-        if (snapshot == null || snapshot.PlayerAddress != expectedPlayerAddress || joints.Length < TentacleJoints.Count
-            || !TentaclePoseMath.IsSnapshotFresh(System.Diagnostics.Stopwatch.GetTimestamp(),
-                snapshot.TimestampTicks, System.Diagnostics.Stopwatch.Frequency, 0.50))
-            return false;
-        snapshot.Joints.CopyTo(joints);
-        return true;
+        lock (_snapshotLock)
+        {
+            if (!_hasPosedSnapshot || _posedSnapshot.PlayerAddress != expectedPlayerAddress || joints.Length < TentacleJoints.Count
+                || !TentaclePoseMath.IsSnapshotFresh(System.Diagnostics.Stopwatch.GetTimestamp(),
+                    _posedSnapshot.TimestampTicks, System.Diagnostics.Stopwatch.Frequency, 0.50))
+                return false;
+            _posedSnapshot.Joints.CopyTo(joints);
+            return true;
+        }
     }
 
-    void PublishHoldStatus(bool rigOk, string detail)
+    void PublishHoldStatus(bool rigOk, string? detail)
     {
-        var load = new float[TargetCount];
-        Array.Copy(_sPinLoad, load, TargetCount);
-        Volatile.Write(ref _holdStatus, new HoldStatus(_controller.Phase, _controller.Lift, _controller.LimpScale, _controller.BlendWeight,
-            _controller.MovementLocked, _controller.GrippedCount, load, rigOk,
-            _sRig?.Report ?? string.Empty, detail, Interlocked.Read(ref _sFrames), _controller.ArmsInEffect));
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        HoldStatus? previous = Volatile.Read(ref _holdStatus);
+        HoldPhase phase = _controller.Phase;
+        bool movementLocked = _controller.MovementLocked;
+        int gripped = _controller.GrippedCount;
+        ArmPose arms = _controller.ArmsInEffect;
+        string rig = _sRig?.Report ?? string.Empty;
+        bool detailed = detail != null;
+
+        // Keep the diagnostic snapshot current at a stable 10 Hz. Publish state edges immediately so
+        // lock/grip/phase changes are never hidden behind the cadence; missed periods are skipped, not replayed.
+        bool edgeChanged = previous == null || previous.Phase != phase || previous.MovementLocked != movementLocked
+            || previous.Gripped != gripped || previous.RigOk != rigOk || previous.Arms != arms
+            || _holdPublishedDetailed != detailed || !string.Equals(previous.Rig, rig, StringComparison.Ordinal)
+            || (detail != null && !string.Equals(previous.Detail, detail, StringComparison.Ordinal));
+        if (!edgeChanged && _nextHoldStatusTicks != 0 && now < _nextHoldStatusTicks)
+            return;
+
+        if (edgeChanged || _nextHoldStatusTicks == 0)
+            _nextHoldStatusTicks = now + HoldStatusIntervalTicks;
+        else
+            _nextHoldStatusTicks += ((now - _nextHoldStatusTicks) / HoldStatusIntervalTicks + 1) * HoldStatusIntervalTicks;
+
+        string publishedDetail = detail ?? phase.ToString();
+        // Keep each published load array detached: consumers may retain a status snapshot across frames.
+        var loads = new float[TargetCount];
+        Array.Copy(_sPinLoad, loads, TargetCount);
+        Volatile.Write(ref _holdStatus, new HoldStatus(phase, _controller.Lift, _controller.LimpScale, _controller.BlendWeight,
+            movementLocked, gripped, loads, rigOk, rig, publishedDetail, Interlocked.Read(ref _sFrames), arms));
+        _holdPublishedDetailed = detailed;
     }
 
     static HoldStatus FailureStatus(string reason)
         => new(HoldPhase.Idle, 0f, 0f, 0f, false, 0, new float[TargetCount], false, string.Empty, "suspension unavailable: " + reason, 0);
+
+    bool HasPosedSnapshot()
+    {
+        lock (_snapshotLock) return _hasPosedSnapshot;
+    }
+
+    void ClearPosedSnapshot()
+    {
+        lock (_snapshotLock) _hasPosedSnapshot = false;
+    }
 }

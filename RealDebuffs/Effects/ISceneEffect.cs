@@ -57,6 +57,11 @@ public abstract class SceneEffect : ISceneEffect
     protected virtual float MaxStep => float.PositiveInfinity;
 }
 
+/// Effects that place things in the game world. The host reads the camera and the character's pose only while one is visible.
+public interface IUsesWorld
+{
+}
+
 /// Optional: reacts when the chat blocker swallows a message, so the player can see why nothing was sent.
 public interface IReactsToBlockedChat
 {

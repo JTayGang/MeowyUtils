@@ -374,6 +374,12 @@ public sealed class EffectScene
     /// Display size in pixels, set by the host each frame. Zero means unknown.
     public Vector2 ScreenSize;
 
+    /// The camera and the local character's body, set by the host before effects emit. Null when unknown.
+    public WorldView? World;
+
+    /// The player asked for less flashing and movement.
+    public bool ReducedMotion;
+
     /// Resolves slots to materials under this frame's overrides, for the renderer, the shed and effects whose physics depends on a slot.
     public readonly MaterialResolver Materials = new();
 

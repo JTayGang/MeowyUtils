@@ -103,7 +103,7 @@ internal sealed class FramePresenter : IFrameSurface
     {
         string fx = _fx.Error != null ? $"; photoreal GPU layer stopped; GPU-only visuals skipped: {_fx.Error}"
             : !_fxReady ? "; photoreal GPU layer waiting for the graphics device"
-            : $"; photoreal GPU layer on, scene capture {_fx.CaptureStatus}, GPU {_fx.GpuMs:0.00} ms";
+            : $"; photoreal GPU layer on, scene capture {_fx.CaptureStatus}, depth: {_fx.DepthStatus}, GPU {_fx.GpuMs:0.00} ms";
         if (_gpu.Error != null) return $"{fx}; stopped, GPU effects are not drawn: {_gpu.Error}";
         return $"{fx}; on, {batch.TubeCount} tubes {batch.CupCount} cups"
             + (batch.FogCount > 0 ? $", {batch.FogCount} fog tiles" : "")

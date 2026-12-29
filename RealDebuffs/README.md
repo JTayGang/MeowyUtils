@@ -14,7 +14,8 @@ A frame flows one way, and each step has one owner:
 | Reaching the screen | `Gpu/FramePresenter` | The only `IFrameSurface`: GPU capabilities, image placement, both renderers |
 
 - **`GpuBatch` / `GpuRenderer`** (`Gpu/Gpu3D.hlsl`): 3D geometry, ribbons, and *paint* strips. `GpuBatch.Under` is a second picture for what lies below everything.
-- **`FxBatch` / `FxRenderer`** (`Gpu/Fx.hlsl`): sprites, strands and fullscreen styles.
+- **`FxBatch` / `FxRenderer`** (`Gpu/Fx.hlsl` + `Gpu/Afflict.hlsl`, compiled as one source): sprites, strands and fullscreen styles; lens/eye passes; *world* passes that rebuild pixel positions from the game's depth; depth-tested 3D sparks; a four-slot history of earlier game pictures.
+- **`WorldView` / `BodyPose`** (`Effects/Framework/Core/Stage.cs`): camera and character joints as plain values. `Gpu/BodySampler` fills them from the game (read-only) while an `IUsesWorld` effect is visible; the harness fills them synthetically.
 - **`MeshBuilder`**: flat translucent shapes authored on the CPU (grids, strips, tents, radial pools), flushed as paint.
 - **`CoatSet`** tracks surface films, transfers and mass accounting; **`LiquidField`** handles flowing liquid and Dropsy's reservoir.
 - **`MaterialRegistry`** resolves effect defaults, user overrides and role fallbacks. `DrawGuard` isolates material draw failures.
@@ -26,7 +27,7 @@ All drawing goes through the GPU. Without its renderer a material skips; there i
 | Area | Location |
 | --- | --- |
 | Effect implementations | `Effects/` |
-| Screen afflictions (twelve small effects) | `Effects/Afflictions/` |
+| Screen and world afflictions (one file each) | `Effects/Afflictions/` |
 | Shared scene, helpers and registry | `Effects/Framework/Core/`, `Registry/` |
 | Materials and particles | `Effects/Framework/Materials/`, `Particles/` |
 | GPU batch systems | `Effects/Framework/Gpu/` |
@@ -37,7 +38,7 @@ All drawing goes through the GPU. Without its renderer a material skips; there i
 
 ## Adding an effect
 
-A screen-wide look with no simulation: derive an `AfflictionEffect` (status name, vignette, look name) and an `AfflictionLook` that draws as a function of cast age. See `Effects/Afflictions/`.
+A look with no simulation: derive an `AfflictionEffect` (status name, vignette, look name) and an `AfflictionLook` with two tiers, `InWorld` (camera and body known) and `OnGlass` (they are not). Motion is a function of cast age; memory (where one has been, what was on screen) goes in an `AfflictionState` subclass filled in `Step`. See `Effects/Afflictions/`.
 
 Anything with simulation or swappable strokes and particles:
 
@@ -56,7 +57,8 @@ Either way: append new material names to `CodeIds`, add the effect to `EFFECTS` 
 - Resolve override-aware colours during drawing, not in constructors or static initialization.
 - GPU batch order is part of the visual output. Preserve placement of under/main layers and painter-order submissions.
 - Paint under the main picture's solids (a region, a background) goes in `GpuBatch.Under`: main-picture ribbons draw after solids and are depth-tested against them.
-- A look that uses `FxBatch.Drain` rewrites pixels from the game capture, so it must draw first (`DrawOrder` -1).
+- A pass that rewrites pixels works from the captured game picture and undoes what was drawn there before it. Whole-picture passes (`Drain`, rain, dust, full grades) draw first (`DrawOrder` < 0, or `first:`); rim grades set `d4.w = 1`; passes on the character use `top:`; Petrification follows everything else that colours the body.
+- FXC (the game's compiler) keeps a `for` variable alive after its loop, which `glslang` and DXC accept: a later same-named declaration breaks **the whole Fx layer**. Use `[loop]` and separate entry points for heavy styles; unrolled, one shader took 17 s to compile.
 
 ## Build and test
 
@@ -77,6 +79,13 @@ Host code can be type-checked anywhere against the real Dalamud assemblies (all 
 
 ```sh
 DALAMUD=/path/to/dalamud-distrib dotnet build hostcheck
+```
+
+`fxdump` records a synthetic camera and character (`harness/SyntheticWorld.cs`; `WORLD=0`, `WALK=`, `BODY=0`, `CAM_YAW=`), and `gpu_lab/fx_lab.py` ray-traces the matching scene with reversed-Z depth, so world passes are judged against real geometry (`NIGHT=1` darkens it):
+
+```sh
+cd work/tree/harness && dotnet bin/Release/net8.0/Harness.dll fxdump Petrification 5 out.bin
+python3 ../../../gpu_lab/fx_lab.py out.bin <any.ppm> out.png
 ```
 
 The harness validates simulation and GPU packing/shader behavior, but it does not reproduce FFXIV's live camera, depth buffer, UI ordering or target hardware. Verify those in game.

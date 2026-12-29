@@ -66,6 +66,10 @@ public sealed class ConfigWindow : Window
         bool hideCutscenes = _config.HideDuringCutscenes;
         if (ImGui.Checkbox("Hide during cutscenes", ref hideCutscenes)) { _config.HideDuringCutscenes = hideCutscenes; changed = true; }
 
+        bool calm = _config.ReduceFlashing;
+        if (ImGui.Checkbox("Reduce flashing and movement", ref calm)) { _config.ReduceFlashing = calm; changed = true; }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Softer lightning, no double-vision jolts, gentler eyelids and gusts.");
+
         float intensity = _config.GlobalIntensity;
         float percent = (intensity - Configuration.MinIntensity) / (Configuration.MaxIntensity - Configuration.MinIntensity) * 100f;
         ImGui.SetNextItemWidth(220);

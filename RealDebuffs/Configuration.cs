@@ -10,6 +10,8 @@ public class Configuration : IPluginConfiguration
 
     public bool Enabled { get; set; } = true;
     public bool HideDuringCutscenes { get; set; } = true;
+    /// Softer flashes and less movement (lightning, concussion, drowsiness, gusts).
+    public bool ReduceFlashing { get; set; }
 
     /// Multiplies every effect's alpha/intensity, between MinIntensity and MaxIntensity.
     public float GlobalIntensity { get; set; } = MaxIntensity;

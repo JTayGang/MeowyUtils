@@ -15,6 +15,7 @@
     <None Include="RealDebuffs.json" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="Gpu\Gpu3D.hlsl" LogicalName="Gpu3D.hlsl" />
     <EmbeddedResource Include="Gpu\Fx.hlsl" LogicalName="Fx.hlsl" />
+    <EmbeddedResource Include="Gpu\Afflict.hlsl" LogicalName="Afflict.hlsl" />
   </ItemGroup>
 
   <ItemGroup>

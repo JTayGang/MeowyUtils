@@ -23,6 +23,7 @@ public sealed class SceneRenderer
         if (fx != null)
         {
             fx.Screen = screenSize; fx.Over = false;
+            if (fx.View == null) fx.SetWorld(scene.World);
             if (scene.Regions.Count > 0 || scene.Strokes.Count > 0 || scene.Vignette.Active || fx.HasUnder) surface?.Fx(false);
         }
         FrameProbe.Mark(FrameProbe.Phase.Resolve);

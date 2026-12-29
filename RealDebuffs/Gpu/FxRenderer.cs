@@ -10,7 +10,7 @@ using Vortice.Mathematics;
 
 namespace RealDebuffs.Gpu;
 
-/// Draws the Fx layer (Fx.hlsl): the frame's instances into linear HDR targets, then composed against a copy of the game's picture so glass and
+/// Draws the Fx layer (Fx.hlsl, with Afflict.hlsl appended): the frame's instances into linear HDR targets, then composed against a copy of the game's picture so glass and
 /// ice can refract it and fire can add light to it. Two pictures (under the CPU strokes, over everything) that ImGui places with AddImage.
 /// Fails soft: any error turns the layer off for the session; GPU-only materials are skipped and the manager reports the fault.
 public sealed unsafe class FxRenderer : IDisposable
@@ -25,10 +25,17 @@ public sealed unsafe class FxRenderer : IDisposable
     ID3D11DeviceContext? _immediate, _deferred;
     readonly ID3D11VertexShader?[] _vs = new ID3D11VertexShader?[(int)FxPipe.Count];
     readonly ID3D11PixelShader?[] _ps = new ID3D11PixelShader?[(int)FxPipe.Count];
-    static readonly int[] Verts = { 6, 6, 6, 24, 36, 6, 6, 6 };
+    static readonly int[] Verts = { 6, 6, 6, 24, 36, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 };
     ID3D11VertexShader? _vsFull;
-    ID3D11PixelShader? _psSoftUp, _psBlit, _psCompose;
-    ID3D11Buffer? _cb;
+    ID3D11PixelShader? _psSoftUp, _psBlit, _psCompose, _psSnapshot;
+    ID3D11Buffer? _cb, _worldCb;
+
+    // for the passes that need the world: the game's depth, and a few earlier game pictures (half size) with the character marked
+    GameDepth? _depth;
+    ID3D11ShaderResourceView? _depthSrv;   // owned by _depth
+    readonly ID3D11Texture2D?[] _hist = new ID3D11Texture2D?[FxBatch.PastSlots];
+    readonly ID3D11RenderTargetView?[] _histRtv = new ID3D11RenderTargetView?[FxBatch.PastSlots];
+    readonly ID3D11ShaderResourceView?[] _histSrv = new ID3D11ShaderResourceView?[FxBatch.PastSlots];
     ID3D11SamplerState? _wrap, _clamp;
     ID3D11BlendState? _over, _straight, _opaque;
     ID3D11RasterizerState? _raster;
@@ -54,6 +61,8 @@ public sealed unsafe class FxRenderer : IDisposable
     readonly (ID3D11Query disjoint, ID3D11Query start, ID3D11Query end, bool pending)[] _timers = new (ID3D11Query, ID3D11Query, ID3D11Query, bool)[3];
     int _timer;
     public string CaptureStatus { get; private set; } = "not yet captured";
+    /// What the last frame that needed depth found.
+    public string DepthStatus => _depth?.Status ?? "Not used yet.";
 
     public FxRenderer(IDalamudPluginInterface pi) => _pi = pi;
 
@@ -89,9 +98,13 @@ public sealed unsafe class FxRenderer : IDisposable
         _immediate = _device.ImmediateContext;
         _deferred = _device.CreateDeferredContext();
 
-        string source;
-        using (var stream = typeof(FxRenderer).Assembly.GetManifestResourceStream("Fx.hlsl") ?? throw new InvalidOperationException("Fx.hlsl is not embedded."))
-        using (var reader = new StreamReader(stream, Encoding.UTF8)) source = reader.ReadToEnd();
+        static string Embedded(string name)
+        {
+            using var stream = typeof(FxRenderer).Assembly.GetManifestResourceStream(name) ?? throw new InvalidOperationException(name + " is not embedded.");
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            return reader.ReadToEnd();
+        }
+        string source = Embedded("Fx.hlsl") + "\n" + Embedded("Afflict.hlsl");
 
         ID3D11VertexShader Vs(string e) => _device.CreateVertexShader(GpuRenderer.Compile(source, e, "vs_5_0"));
         ID3D11PixelShader Ps(string e) => _device.CreatePixelShader(GpuRenderer.Compile(source, e, "ps_5_0"));
@@ -100,12 +113,17 @@ public sealed unsafe class FxRenderer : IDisposable
             (FxPipe.Strip, "VSStripFx", "PSStripFx"), (FxPipe.Sprite, "VSSpriteFx", "PSSpriteFx"), (FxPipe.Soft, "VSSpriteFx", "PSSoftFx"),
             (FxPipe.Facet, "VSFacet", "PSFacet"), (FxPipe.Shard, "VSShard", "PSShard"), (FxPipe.Screen, "VSFxScreen", "PSScreenFx"),
             (FxPipe.Fire, "VSFxScreen", "PSFire"), (FxPipe.Frost, "VSFxScreen", "PSFrost"),
+            (FxPipe.Lens, "VSAfflict", "PSLens"), (FxPipe.World, "VSAfflict", "PSWorld"), (FxPipe.Spark, "VSSpark", "PSSpark"),
+            (FxPipe.Liquid, "VSAfflict", "PSLiquid"), (FxPipe.Stone, "VSAfflict", "PSStone"), (FxPipe.Tar, "VSAfflict", "PSTar"),
+            (FxPipe.Rain, "VSAfflict", "PSRain"), (FxPipe.Dust, "VSAfflict", "PSDust"),
         };
         foreach (var (pipe, vs, ps) in pipes) { _vs[(int)pipe] = Vs(vs); _ps[(int)pipe] = Ps(ps); }
         _vsFull = Vs("VSFxFull");
-        _psSoftUp = Ps("PSSoftUp"); _psBlit = Ps("PSBlit"); _psCompose = Ps("PSCompose");
+        _psSoftUp = Ps("PSSoftUp"); _psBlit = Ps("PSBlit"); _psCompose = Ps("PSCompose"); _psSnapshot = Ps("PSSnapshot");
 
         _cb = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
+        _worldCb = _device.CreateBuffer(new BufferDescription(FxBatch.WorldVectors * 16, BindFlags.ConstantBuffer));
+        _depth = new GameDepth();
         _wrap = _device.CreateSamplerState(SamplerDescription.LinearWrap);
         _clamp = _device.CreateSamplerState(SamplerDescription.LinearClamp);
         _over = _device.CreateBlendState(BlendDescription.AlphaBlend);            // premultiplied over
@@ -143,6 +161,11 @@ public sealed unsafe class FxRenderer : IDisposable
         (_sharp, _sharpRtv, _sharpSrv) = Target(w, h, Format.R16G16B16A16_Float);
         (_outUnder, _outUnderRtv, _outUnderSrv) = Target(w, h, Format.R8G8B8A8_UNorm);
         (_outOver, _outOverRtv, _outOverSrv) = Target(w, h, Format.R8G8B8A8_UNorm);
+        for (int i = 0; i < FxBatch.PastSlots; i++)
+        {
+            (_hist[i], _histRtv[i], _histSrv[i]) = Target(w / 2, h / 2, Format.R8G8B8A8_UNorm);
+            _immediate!.ClearRenderTargetView(_histRtv[i]!, new Color4(0f, 0f, 0f, 0f));
+        }
         _w = w; _h = h;
     }
 
@@ -231,13 +254,23 @@ public sealed unsafe class FxRenderer : IDisposable
         var b = Batch;
         var imm = _immediate!; var ctx = _deferred!;
         // a picture may already have been placed this frame: an empty layer must be cleared, not left showing the last one
-        if (!b.HasContent)
+        if (!b.HasContent && b.Snapshot < 0)
         {
             imm.ClearRenderTargetView(_outUnderRtv!, new Color4(0f, 0f, 0f, 0f));
             imm.ClearRenderTargetView(_outOverRtv!, new Color4(0f, 0f, 0f, 0f));
             return;
         }
         bool scene = CaptureScene();
+
+        // the world: camera and body from the batch, the depth image's size from the game
+        _depthSrv = null;
+        if (b.UsesWorld)
+        {
+            uint dw = 0, dh = 0;
+            if (_depth!.TryDepth(_device!, out var view, out dw, out dh)) _depthSrv = view;
+            b.WorldData[9] = new(dw, dh, _depthSrv != null ? 1f : 0f, b.WorldData[9].W);
+            fixed (Vector4* p = b.WorldData) imm.UpdateSubresource(_worldCb!, 0u, null, (IntPtr)p, 0u, 0u);
+        }
 
         // every bucket's instances go up once, one after the other
         int[] baseOf = _baseOf;
@@ -252,6 +285,21 @@ public sealed unsafe class FxRenderer : IDisposable
             _frostSrv?.Dispose(); _frostTex?.Dispose();
             (_frostTex, _frostSrv) = Upload(frost.Pixels, frost.Width, frost.Height);
             _frostBaked = frost;
+        }
+
+        // keep this frame's picture, if an effect wants to remember it
+        if (scene && (uint)b.Snapshot < FxBatch.PastSlots && _histRtv[b.Snapshot] is { } keep)
+        {
+            Begin(ctx);
+            ctx.PSSetShaderResource(6 + (uint)b.Snapshot, null!);
+            ctx.OMSetRenderTargets(keep);
+            ctx.RSSetViewport(0f, 0f, _w / 2, _h / 2);
+            ctx.OMSetBlendState(_opaque);
+            Frame(ctx, time, keyLight, scene, 0, b.Screen.X / (_w / 2));
+            ctx.PSSetShaderResource(2, _sceneSrv!);
+            ctx.VSSetShader(_vsFull); ctx.PSSetShader(_psSnapshot);
+            ctx.Draw(3, 0);
+            Execute(ctx, imm);
         }
 
         Layer(0, b.HasUnder, _outUnderRtv!, _sceneSrv);
@@ -354,6 +402,10 @@ public sealed unsafe class FxRenderer : IDisposable
         ctx.PSSetShaderResource(3, _frostSrv!);
         ctx.PSSetSampler(0, _wrap);
         ctx.PSSetSampler(1, _clamp);
+        ctx.VSSetConstantBuffer(1, _worldCb);
+        ctx.PSSetConstantBuffer(1, _worldCb);
+        ctx.PSSetShaderResource(5, _depthSrv!);
+        for (int i = 0; i < FxBatch.PastSlots; i++) ctx.PSSetShaderResource(6 + (uint)i, _histSrv[i]!);
     }
 
     static void Execute(ID3D11DeviceContext ctx, ID3D11DeviceContext imm)
@@ -401,6 +453,7 @@ public sealed unsafe class FxRenderer : IDisposable
     {
         Drop(ref _softRtv); Drop(ref _softSrv); Drop(ref _soft); Drop(ref _sharpRtv); Drop(ref _sharpSrv); Drop(ref _sharp);
         Drop(ref _outUnderRtv); Drop(ref _outUnderSrv); Drop(ref _outUnder); Drop(ref _outOverRtv); Drop(ref _outOverSrv); Drop(ref _outOver);
+        for (int i = 0; i < FxBatch.PastSlots; i++) { Drop(ref _histRtv[i]); Drop(ref _histSrv[i]); Drop(ref _hist[i]); }
         _w = _h = 0;
     }
 
@@ -408,7 +461,9 @@ public sealed unsafe class FxRenderer : IDisposable
     {
         ReleaseTargets(); ReleaseScene();
         for (int i = 0; i < _vs.Length; i++) { Drop(ref _vs[i]); Drop(ref _ps[i]); }
-        Drop(ref _vsFull); Drop(ref _psSoftUp); Drop(ref _psBlit); Drop(ref _psCompose);
+        Drop(ref _vsFull); Drop(ref _psSoftUp); Drop(ref _psBlit); Drop(ref _psCompose); Drop(ref _psSnapshot);
+        _depth?.Dispose(); _depth = null; _depthSrv = null;
+        Drop(ref _worldCb);
         Drop(ref _cb); Drop(ref _wrap); Drop(ref _clamp); Drop(ref _over); Drop(ref _straight); Drop(ref _opaque); Drop(ref _raster);
         Drop(ref _instSrv); Drop(ref _inst); Drop(ref _noiseSrv); Drop(ref _noise); Drop(ref _frostSrv); Drop(ref _frostTex); _frostBaked = null;
         for (int i = 0; i < _timers.Length; i++) { _timers[i].disjoint?.Dispose(); _timers[i].start?.Dispose(); _timers[i].end?.Dispose(); _timers[i] = default; }

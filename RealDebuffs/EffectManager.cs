@@ -55,6 +55,7 @@ public sealed class EffectManager
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
     private readonly FramePresenter _presenter;
+    private readonly BodySampler _body = new();
 
     internal EffectManager(
         IReadOnlyList<ISceneEffect> effects,
@@ -158,6 +159,9 @@ public sealed class EffectManager
         _presenter.Begin(_scene, screenSize);
         _scene.Overrides = materialOverrides;
         _scene.ModifierColors = modifierColors;
+        _scene.ReducedMotion = _config.ReduceFlashing;
+        _scene.World = null;
+        bool sampled = false;
 
         foreach (var effect in _order)
         {
@@ -185,6 +189,12 @@ public sealed class EffectManager
                 if (effect is IReceivesStacks stacked)
                     stacked.SetStacks(DebugTester.IsForced(effect.Kind) ? DebugTester.GetForcedStacks(effect.Kind) : Math.Max(1, _stacks.GetValueOrDefault(effect.Kind)));
 
+                if (effect is IUsesWorld && !sampled)
+                {
+                    sampled = true;
+                    _scene.World = _body.Sample(player?.Address ?? 0);
+                }
+
                 long probe = FrameProbe.Start();
                 effect.Emit(_scene, screenSize, current * strength, time, dt, color);
                 FrameProbe.Emit(effect.Kind, probe);
@@ -201,7 +211,7 @@ public sealed class EffectManager
     }
 
     /// One line for '/realdebuffs gpu': whether the GPU renderers are running, why not, and their last GPU times.
-    public string GpuStatus => _presenter.Status(_scene.Gpu);
+    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}";
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.
     public void StartGpuSweep() => _presenter.StartSweep();

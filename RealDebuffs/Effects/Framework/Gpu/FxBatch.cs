@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework;
 
 /// Which vertex/pixel pair of Fx.hlsl draws an instance. Order is the renderer's and the lab's table: append only.
-public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Count }
+public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Count }
 
 /// Strip pixel styles.
 public enum FxStrip { Glow, Fracture, Wound, Shade }
@@ -11,6 +11,17 @@ public enum FxSprite { Orb, Crush, Flake, Star, Streak, Flame, Smoke, Bokeh }
 
 /// Full-screen styles of the Screen pipe.
 public enum FxScreen { Wash, Vignette, Shock, Vision, Haze, Edge, Lens, Water, Affliction }
+
+// The three enums below are the style numbers of Afflict.hlsl: append only.
+
+/// Passes that work on the picture as a lens or an eye would (Lens pipe).
+public enum FxLens { Drowse, Concuss, Liquid, Grade, Flush, Stale }
+
+/// Passes that rebuild each pixel's place in the world from the game's depth (World pipe).
+public enum FxWorld { Stone, Tar, Rain, Dust, Light, Scorch, Membrane, Bands, Tag, Echo, Pallor }
+
+/// Small things with a place in the world, hidden by whatever stands in front of them (Spark pipe).
+public enum FxSpark { Arc, Mote, Chip, Vapor, Strand, Ash }
 
 /// One frame of the Fx layer: instances of six float4 each, in two layers (under the strokes, over everything), each drawn in three
 /// steps: the backdrop (washes, vignettes, haze), then soft matter at half resolution (fire, smoke), then the sharp geometry. Harness-safe: the host renderer and gpu_lab both read exactly this.
@@ -35,6 +46,55 @@ public sealed class FxBatch
     /// After the fire's texels: the pool's surface height at WaterTexels columns, written by Underwater.
     public readonly Vector4[] Fire = new Vector4[TableTexels];
 
+    // ---- the world, for the passes that need it (Afflict.hlsl's cbuffer FxWorld, in this order) ----
+    public const int WorldVectors = 72, PastSlots = 4;
+    const int WorldEye = 8, WorldDepth = 9, WorldBody = 10, WorldFwd = 11, WorldCamR = 12, WorldCaps = 15, WorldPast = 51, WorldAnchor = 67;
+    public readonly Vector4[] WorldData = new Vector4[WorldVectors];
+    /// Something this frame reads the game's depth.
+    public bool UsesWorld;
+    /// The frame-history slot to copy this frame's game picture into, or -1.
+    public int Snapshot = -1;
+    /// Bodies, camera and depth are placed here from the view; WorldData[9] (depth size) is the renderer's.
+    public WorldView? View { get; private set; }
+
+    public void SetWorld(WorldView? view)
+    {
+        View = view is { HasCamera: true } ? view : null;
+        Array.Clear(WorldData);
+        if (View is not { } v) return;
+        var m = v.ViewProj; var i = v.InvViewProj;
+        WorldData[0] = new(m.M11, m.M12, m.M13, m.M14); WorldData[1] = new(m.M21, m.M22, m.M23, m.M24);
+        WorldData[2] = new(m.M31, m.M32, m.M33, m.M34); WorldData[3] = new(m.M41, m.M42, m.M43, m.M44);
+        WorldData[4] = new(i.M11, i.M12, i.M13, i.M14); WorldData[5] = new(i.M21, i.M22, i.M23, i.M24);
+        WorldData[6] = new(i.M31, i.M32, i.M33, i.M34); WorldData[7] = new(i.M41, i.M42, i.M43, i.M44);
+        WorldData[WorldEye] = new(v.Eye, 1f);
+        WorldData[WorldCamR] = new(v.Right, v.ProjY);
+        WorldData[WorldCamR + 1] = new(v.Up, 0f);
+        WorldData[WorldCamR + 2] = new(v.Forward, 0f);
+        if (v.Body is not { } b) return;
+        WorldData[WorldDepth].W = b.Root.Y;
+        WorldData[WorldBody] = new(b.Root, b.Height);
+        WorldData[WorldFwd] = new(b.Forward, BodyPose.Capsules);
+        b.Rig(WorldData.AsSpan(WorldCaps, BodyPose.Capsules * 2));
+    }
+
+    /// What the camera was when history slot 'slot' was taken, and the point its subject stood at.
+    public void SetPast(int slot, in Matrix4x4 m, Vector3 anchor)
+    {
+        if ((uint)slot >= PastSlots) return;
+        int at = WorldPast + slot * 4;
+        WorldData[at] = new(m.M11, m.M12, m.M13, m.M14); WorldData[at + 1] = new(m.M21, m.M22, m.M23, m.M24);
+        WorldData[at + 2] = new(m.M31, m.M32, m.M33, m.M34); WorldData[at + 3] = new(m.M41, m.M42, m.M43, m.M44);
+        WorldData[WorldAnchor + slot] = new(anchor, 1f);
+    }
+
+    /// Ask for this frame's game picture to be kept in a history slot (the character is marked in its alpha).
+    public void TakeSnapshot(int slot)
+    {
+        if ((uint)slot >= PastSlots) return;
+        Snapshot = slot; NeedsScene = true; UsesWorld = true;
+    }
+
     /// Materials add to this layer; SceneRenderer sets it (regions under, strokes and particles over).
     public bool Over;
     public bool NeedsScene;
@@ -51,15 +111,32 @@ public sealed class FxBatch
     public void Clear()
     {
         foreach (var b in B) { b.Count = 0; b.Runs.Clear(); }
-        Over = false; NeedsScene = false; Frost = null; Dropped = 0;
+        Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null;
     }
 
     bool _backdrop = true;
 
     /// Reserves one instance and returns its six float4, or an empty span when the bucket is full.
-    Span<Vector4> Add(FxPipe pipe, bool soft = false, bool? over = null)
+    /// Like Add, but ahead of everything already in this layer's backdrop.
+    Span<Vector4> AddFirst(FxPipe pipe)
     {
-        var b = B[((over ?? Over) ? 3 : 0) + (soft ? 1 : pipe == FxPipe.Screen ? (_backdrop ? 0 : 2) : 2)];
+        var b = B[Over ? 3 : 0];
+        if (b.Count >= MaxPerBucket) { Dropped++; return default; }
+        if ((b.Count + 1) * Floats > b.Data.Length) Array.Resize(ref b.Data, b.Data.Length * 2);
+        Array.Copy(b.Data, 0, b.Data, Floats, b.Count * Floats);
+        for (int i = 0; i < b.Runs.Count; i++) { var r = b.Runs[i]; r.First++; b.Runs[i] = r; }
+        if (b.Runs.Count > 0 && b.Runs[0].Pipe == pipe) { var r = b.Runs[0]; r.First = 0; r.Count++; b.Runs[0] = r; }
+        else b.Runs.Insert(0, new Run { Pipe = pipe, First = 0, Count = 1 });
+        b.Count++;
+        var d = b.Data.AsSpan(0, Floats);
+        d.Clear();
+        return d;
+    }
+
+    Span<Vector4> Add(FxPipe pipe, bool soft = false, bool? over = null, bool top = false)
+    {
+        bool wash = pipe == FxPipe.Screen ? _backdrop : pipe is FxPipe.Lens or FxPipe.World or >= FxPipe.Liquid && !top;
+        var b = B[((over ?? Over) ? 3 : 0) + (soft ? 1 : wash ? 0 : 2)];
         _backdrop = true;
         if (b.Count >= MaxPerBucket) { Dropped++; return default; }
         int at = b.Count * Floats;
@@ -235,6 +312,55 @@ public sealed class FxBatch
         d[1] = new(min.X, min.Y, max.X, max.Y);
         d[2] = Col(color);
         d[3] = default; d[4] = default; d[5] = default;
+    }
+
+    // ---- lens, world and spark passes (Afflict.hlsl) ----
+
+    /// A lens or eye pass over the whole screen. top: above the other washes of its layer. first: beneath all of them, for a pass
+    /// that rewrites the whole picture (it works from the captured game, so anything drawn before it would be lost).
+    public void Lens(FxLens style, float alpha, float p0 = 0f, float p1 = 0f, uint color = 0xFFFFFFFF,
+                     Vector4 d3 = default, Vector4 d4 = default, Vector4 d5 = default, bool top = false, bool first = false)
+    {
+        FxPipe pipe = style == FxLens.Liquid ? FxPipe.Liquid : FxPipe.Lens;
+        var d = first ? AddFirst(pipe) : Add(pipe, top: top);
+        if (d.IsEmpty) return;
+        NeedsScene = true;
+        d[0] = new((int)style, alpha, p0, p1);
+        d[1] = new(0f, 0f, Screen.X, Screen.Y);
+        d[2] = Col(color);
+        d[3] = d3; d[4] = d4; d[5] = d5;
+    }
+
+    /// A pass over the screen rectangle lo..hi that reads the game's depth. Nothing is drawn without a camera.
+    public void World(FxWorld style, float alpha, Vector2 lo, Vector2 hi, float p0 = 0f, float p1 = 0f, uint color = 0xFFFFFFFF,
+                      Vector4 d3 = default, Vector4 d4 = default, Vector4 d5 = default, bool top = false)
+    {
+        if (View == null || hi.X <= lo.X || hi.Y <= lo.Y) return;
+        // the heavy styles have shaders of their own
+        var d = Add(style switch { FxWorld.Stone => FxPipe.Stone, FxWorld.Tar => FxPipe.Tar, FxWorld.Rain => FxPipe.Rain,
+                                   FxWorld.Dust => FxPipe.Dust, _ => FxPipe.World }, top: top);
+        if (d.IsEmpty) return;
+        NeedsScene = true; UsesWorld = true;
+        d[0] = new((int)style, alpha, p0, p1);
+        d[1] = new(lo.X, lo.Y, hi.X, hi.Y);
+        d[2] = Col(color);
+        d[3] = d3; d[4] = d4; d[5] = d5;
+    }
+
+    /// A segment (or, with a == b, a point) in the world with radius ra to rb. minPx keeps far ones from vanishing;
+    /// softness is how far behind a surface it takes to hide it; glow widens the drawn halo.
+    public void Spark(FxSpark style, Vector3 a, Vector3 b, float ra, float rb, uint color, float intensity, int seed,
+                      float glow = 1f, float minPx = 0.7f, float softness = 0.04f)
+    {
+        if (View == null || (color >> 24) == 0) return;
+        var d = Add(FxPipe.Spark);
+        if (d.IsEmpty) return;
+        UsesWorld = true;
+        d[0] = new(a, ra); d[1] = new(b, rb);
+        d[2] = Col(color);
+        d[3] = new((int)style, intensity, (seed & 1023) * 0.0137f, minPx);
+        d[4] = new(softness, glow, 0f, 0f);
+        d[5] = default;
     }
 
     /// Harness: build baked textures on the spot instead of on a worker.

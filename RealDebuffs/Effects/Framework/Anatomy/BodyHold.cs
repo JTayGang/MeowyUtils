@@ -1,0 +1,36 @@
+namespace RealDebuffs.Effects.Framework.Anatomy;
+
+/// How one limb is being hauled on: how far it is dragged from where the character's animation wants it (yalms, world), and from where.
+public struct LimbPull
+{
+    public bool Held;
+    public Vector3 Pull, Root;
+}
+
+/// What is being done with a body that at least two limbs are held of.
+public enum HoldTake : byte { Haul, Lift, Pin }
+
+/// What has hold of the character this frame. An effect fills EffectScene.Hold; the host poses the body by it (HauledBody), or ignores it.
+public sealed class BodyHold
+{
+    /// Left forearm, right forearm, left shin, right shin (TentacleHoldController's order).
+    public readonly LimbPull[] Limbs = new LimbPull[TentacleHoldController.Limbs];
+    /// Scales every pull.
+    public float Strength = 1f;
+    /// How much free arms go out for balance, 0..1.
+    public float Balance = 1f;
+
+    /// Only hauled on, taken up into the air, or taken down to the ground; and which posture of those there are (Postures): the same number is the same one.
+    public HoldTake Take;
+    public int Choice;
+    /// It weighs on the character enough that they can only walk; or they are held fast and go nowhere. The host may make that so (MovementGrip).
+    public bool Slows, Stops;
+
+    public bool Any
+    {
+        get { foreach (var l in Limbs) if (l.Held) return true; return false; }
+    }
+
+    public void Clear() { Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; }
+    public void CopyFrom(BodyHold o) { o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; }
+}

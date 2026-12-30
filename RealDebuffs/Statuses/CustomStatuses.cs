@@ -1,0 +1,253 @@
+using System.Numerics;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+using RealDebuffs.Effects;
+using RealDebuffs.Effects.Framework;
+
+// Moodles/Loci return a status over IPC as (Version, GUID, IconID, Title, Description, ...)
+using StatusHead = (int Version, System.Guid GUID, long IconID, string Title, string Description);
+
+namespace RealDebuffs;
+
+[Flags]
+public enum StatusSource { None = 0, Moodles = 1, Loci = 2 }
+
+public sealed record ActiveCustomStatus(
+    string Key, string Name, string Description, StatusSource Sources,
+    ParseResult Language);
+
+public sealed class CustomStatusSnapshot
+{
+    public static readonly CustomStatusSnapshot Empty = new(
+        Array.Empty<ActiveCustomStatus>(),
+        new HashSet<DebuffKind>(),
+        new Dictionary<DebuffKind, Vector4>(),
+        new Dictionary<DebuffKind, Vector4>(),
+        new Dictionary<string, string>(StringComparer.Ordinal));
+
+    private readonly HashSet<string> _keys;
+
+    public IReadOnlyList<ActiveCustomStatus> Statuses { get; }
+    public IReadOnlyCollection<DebuffKind> TooltipKinds { get; }
+    public IReadOnlyDictionary<DebuffKind, Vector4> TooltipColors { get; }
+
+    /// The second colour (modifier layer) from description text.
+    public IReadOnlyDictionary<DebuffKind, Vector4> TooltipModifierColors { get; }
+
+    /// Body and modifier substitutions from description text, keyed as the renderer expects.
+    public IReadOnlyDictionary<string, string> TooltipMaterialOverrides { get; }
+
+    private CustomStatusSnapshot(
+        ActiveCustomStatus[] statuses,
+        HashSet<DebuffKind> tooltipKinds,
+        Dictionary<DebuffKind, Vector4> tooltipColors,
+        Dictionary<DebuffKind, Vector4> tooltipModifierColors,
+        Dictionary<string, string> tooltipMaterials)
+    {
+        Statuses = statuses;
+        _keys = new HashSet<string>(statuses.Select(s => s.Key), StringComparer.Ordinal);
+        TooltipKinds = tooltipKinds;
+        TooltipColors = tooltipColors;
+        TooltipModifierColors = tooltipModifierColors;
+        TooltipMaterialOverrides = tooltipMaterials;
+    }
+
+    /// True if a status with this key is active.
+    public bool Contains(string key) => key.Length > 0 && _keys.Contains(key);
+
+    /// Merges both plugins' statuses by name, then reads each merged description (when tooltipConfig is given) for the Looks it asks for.
+    internal static CustomStatusSnapshot Build(
+        IEnumerable<StatusHead> moodlesStatuses,
+        IEnumerable<StatusHead> lociStatuses,
+        Configuration? tooltipConfig)
+    {
+        var merged = new Dictionary<string, (string Name, string Description, StatusSource Sources)>(StringComparer.Ordinal);
+
+        void Add(string? title, string? description, StatusSource source)
+        {
+            var name = StatusNames.Clean(title);
+            if (name.Length == 0) return;
+            var key = StatusNames.Key(name);
+            var desc = description ?? "";
+            // A non-empty description already on record wins (Loci and Moodles may duplicate a name).
+            merged[key] = merged.TryGetValue(key, out var seen)
+                ? (seen.Name, seen.Description.Length > 0 ? seen.Description : desc, seen.Sources | source)
+                : (name, desc, source);
+        }
+
+        foreach (var status in moodlesStatuses) Add(status.Title, status.Description, StatusSource.Moodles);
+        foreach (var status in lociStatuses) Add(status.Title, status.Description, StatusSource.Loci);
+
+        if (merged.Count == 0) return Empty;
+
+        var built = new List<ActiveCustomStatus>(merged.Count);
+        foreach (var kv in merged)
+        {
+            var language = tooltipConfig is not null && kv.Value.Description.Length > 0
+                ? TooltipLanguage.Parse(kv.Value.Description, tooltipConfig)
+                : ParseResult.Empty;
+            built.Add(new ActiveCustomStatus(kv.Key, kv.Value.Name, kv.Value.Description, kv.Value.Sources, language));
+        }
+
+        var statuses = built
+            .OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(s => s.Key, StringComparer.Ordinal)
+            .ToArray();
+
+        // one Look per effect: the most informative wins, ties to the earlier name, so dictionary order never matters
+        var chosen = new Dictionary<DebuffKind, Look>();
+        foreach (var status in statuses)
+            foreach (var look in status.Language.Looks)
+                if (!chosen.TryGetValue(look.Kind, out var have) || look.Score > have.Score)
+                    chosen[look.Kind] = look;
+
+        var tooltipKinds = new HashSet<DebuffKind>();
+        var tooltipColors = new Dictionary<DebuffKind, Vector4>();
+        var tooltipModifierColors = new Dictionary<DebuffKind, Vector4>();
+        var tooltipMaterials = new Dictionary<string, string>(StringComparer.Ordinal);
+        long now = Environment.TickCount64;
+
+        foreach (var look in chosen.Values)
+        {
+            tooltipKinds.Add(look.Kind);
+            if (look.BodyColor is { } body) tooltipColors[look.Kind] = body.Resolve(now);
+            if (look.ModifierColor is { } mod) tooltipModifierColors[look.Kind] = mod.Resolve(now);
+            LookApply.Overrides(look, tooltipMaterials);
+        }
+
+        return new CustomStatusSnapshot(statuses, tooltipKinds, tooltipColors, tooltipModifierColors, tooltipMaterials);
+    }
+}
+
+/// Reads Moodles/Loci over IPC into a CustomStatusSnapshot about once a second (sooner on settings change)
+public sealed class CustomStatusWatcher : IDisposable
+{
+    private const int HeartbeatMs = 1000;
+    private const int ProbeMs = 2000;
+    private const int MoodlesMinVersion = 4;
+
+    private sealed class Source
+    {
+        public required string Name { get; init; }
+        public required Func<bool> Probe { get; init; }
+        public required Func<List<StatusHead>> Read { get; init; }
+        public bool Available;
+        public bool Failing;
+        public long NextProbeAt;
+    }
+
+    private readonly IFramework _framework;
+    private readonly IObjectTable _objectTable;
+    private readonly IPluginLog _log;
+    private readonly Configuration _config;
+    private readonly Source _moodles;
+    private readonly Source _loci;
+
+    private volatile CustomStatusSnapshot _snapshot = CustomStatusSnapshot.Empty;
+    private bool _updateErrorLogged;
+    private long _nextReadAt;
+    private volatile bool _refreshRequested;
+    private volatile int _tick;
+
+    public CustomStatusSnapshot Snapshot => _snapshot;
+
+    /// Advances once per heartbeat; read BEFORE Snapshot so a beat in between re-syncs next frame.
+    public int Tick => _tick;
+
+    public void RequestRefresh() => _refreshRequested = true;
+    public bool MoodlesAvailable => _moodles.Available;
+    public bool LociAvailable => _loci.Available;
+
+    public CustomStatusWatcher(IDalamudPluginInterface pi, IFramework framework, IObjectTable objectTable, IPluginLog log, Configuration config)
+    {
+        _framework = framework;
+        _objectTable = objectTable;
+        _log = log;
+        _config = config;
+
+        var moodlesVersion = pi.GetIpcSubscriber<int>("Moodles.Version");
+        var moodlesGet = pi.GetIpcSubscriber<List<StatusHead>>("Moodles.GetClientStatusManagerInfoV2");
+        var lociApiVersion = pi.GetIpcSubscriber<(int, int)>("Loci.ApiVersion");
+        var lociEnabled = pi.GetIpcSubscriber<bool>("Loci.IsEnabled");
+        var lociGet = pi.GetIpcSubscriber<List<StatusHead>>("Loci.GetManagerInfo");
+
+        _moodles = new Source
+        {
+            Name = "Moodles",
+            Probe = () => moodlesVersion.InvokeFunc() >= MoodlesMinVersion,
+            Read = () => moodlesGet.InvokeFunc(),
+        };
+        _loci = new Source
+        {
+            Name = "Loci",
+            Probe = () => { lociApiVersion.InvokeFunc(); return lociEnabled.InvokeFunc(); },
+            Read = () => lociGet.InvokeFunc(),
+        };
+
+        _framework.Update += OnUpdate;
+    }
+
+    private void OnUpdate(IFramework framework)
+    {
+        long now = Environment.TickCount64;
+        if (now < _nextReadAt && !_refreshRequested) return;
+        _refreshRequested = false;
+        _nextReadAt = now + HeartbeatMs;
+
+        try { Refresh(now); _updateErrorLogged = false; }
+        catch (Exception ex)
+        {
+            if (!_updateErrorLogged)
+            {
+                _updateErrorLogged = true;
+                _log.Error(ex, "RealDebuffs: updating custom (Moodles/Loci) statuses failed.");
+            }
+        }
+        finally { _tick++; }
+    }
+
+    private void Refresh(long now)
+    {
+        if (_objectTable.LocalPlayer == null) { _snapshot = CustomStatusSnapshot.Empty; return; }
+
+        _snapshot = CustomStatusSnapshot.Build(ReadSource(_moodles, now), ReadSource(_loci, now), _config.ParseCustomStatusTooltips ? _config : null);
+    }
+
+    /// Never throws; logs one warning per failure streak.
+    private IReadOnlyList<StatusHead> ReadSource(Source s, long now)
+    {
+        if (!s.Available)
+        {
+            if (now < s.NextProbeAt) return Array.Empty<StatusHead>();
+            s.NextProbeAt = now + ProbeMs;
+
+            bool found;
+            try { found = s.Probe(); } catch { found = false; }
+            if (!found) return Array.Empty<StatusHead>();
+
+            s.Available = true;
+            if (!s.Failing)
+                _log.Information($"RealDebuffs: {s.Name} detected.");
+        }
+
+        try
+        {
+            var heads = (IReadOnlyList<StatusHead>?)s.Read() ?? Array.Empty<StatusHead>();
+            if (s.Failing) { s.Failing = false; _log.Information($"RealDebuffs: reading {s.Name} statuses works again."); }
+            return heads;
+        }
+        catch (Exception ex)
+        {
+            s.Available = false;
+            s.NextProbeAt = s.Failing ? now + ProbeMs : now;
+            if (!s.Failing)
+            {
+                s.Failing = true;
+                _log.Warning(ex, $"RealDebuffs: couldn't read {s.Name} statuses; will keep retrying quietly.");
+            }
+            return Array.Empty<StatusHead>();
+        }
+    }
+
+    public void Dispose() => _framework.Update -= OnUpdate;
+}

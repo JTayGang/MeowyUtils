@@ -55,6 +55,13 @@ public sealed class ParticleEye : IParticleMaterial
     public static int Held(float open, EyeStyle style = EyeStyle.Watcher, bool mirror = false, float haze = 0f, float forward = 0f)
         => (int)(255f * Saturate(open)) | HeldBit | ((int)style << StyleShift) | (mirror ? MirrorBit : 0) | ((int)(63f * Saturate(haze)) << HazeShift) | ((int)(31f * Saturate(forward)) << ForwardShift);
 
+    /// What Held packed, for another eye that takes the same.
+    internal static void Read(in ParticlePrimitive p, out float open, out EyeStyle style, out bool mirror, out float forward)
+    {
+        style = (EyeStyle)((p.Variant >> StyleShift) & StyleMask); mirror = (p.Variant & MirrorBit) != 0; forward = ((p.Variant >> ForwardShift) & ForwardMask) / 31f;
+        open = (p.Variant & HeldBit) != 0 ? (p.Variant & 0xFF) / 255f : Smooth(p.AgeRatio / 0.16f) * (1f - Smooth((p.AgeRatio - 0.80f) / 0.20f));
+    }
+
     public void Draw(in ParticlePrimitive p, in MaterialContext ctx)
     {
         var gpu = ctx.Gpu;

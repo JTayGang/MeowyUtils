@@ -25,6 +25,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly BodyPoser _poser;
     private readonly PoseShare _share;
     private readonly MovementGrip _grip;
+    private readonly BodyWetness _wetness;
     private readonly EffectManager _effects;
     private readonly WindowSystem _windowSystem = new("RealDebuffs");
     private readonly ConfigWindow _configWindow;
@@ -39,6 +40,7 @@ public sealed class Plugin : IDalamudPlugin
         IObjectTable objectTable,
         IDataManager dataManager,
         ICondition condition,
+        IGameConfig gameConfig,
         IGameGui gameGui,
         IGameInteropProvider hooks,
         ISigScanner scanner,
@@ -71,8 +73,9 @@ public sealed class Plugin : IDalamudPlugin
         _fx = new FxRenderer(_pi);
         _poser = new BodyPoser(objectTable, hooks, scanner, log);
         _share = new PoseShare(pluginInterface, log);
-        _grip = new MovementGrip(hooks, scanner, objectTable, framework, log);
-        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, dataManager);
+        _grip = new MovementGrip(hooks, scanner, objectTable, framework, gameConfig, log);
+        _wetness = new BodyWetness(objectTable, framework, log);
+        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, _wetness, dataManager);
 
         _configWindow = new ConfigWindow(_config, OnConfigEdited, _customStatuses, effects);
         _windowSystem.AddWindow(_configWindow);
@@ -88,6 +91,7 @@ public sealed class Plugin : IDalamudPlugin
 
         _pi.UiBuilder.Draw += OnDraw;
         _pi.UiBuilder.OpenConfigUi += OnOpenConfig;
+        _pi.UiBuilder.HideUi += _wetness.Clear;
         _pi.UiBuilder.HideUi += _share.Clear;     // nothing is drawn from here on, so nobody would take the pose down
 
         _log.Information($"RealDebuffs loaded. {effects.Count} effect(s) discovered.");
@@ -98,12 +102,14 @@ public sealed class Plugin : IDalamudPlugin
         _pi.UiBuilder.Draw -= OnDraw;
         _pi.UiBuilder.OpenConfigUi -= OnOpenConfig;
         _pi.UiBuilder.HideUi -= _share.Clear;
+        _pi.UiBuilder.HideUi -= _wetness.Clear;
         _windowSystem.RemoveAllWindows();
         _cmd.RemoveHandler(CommandName);
         _customStatuses.Dispose();
         _chatBlocker.Dispose();
         _share.Clear();
         _grip.Dispose();
+        _wetness.Dispose();
         _poser.Dispose();
         _gpu.Dispose();
         _fx.Dispose();

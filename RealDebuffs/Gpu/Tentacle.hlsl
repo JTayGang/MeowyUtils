@@ -154,6 +154,19 @@ FV VSCup(uint id : SV_VertexID, uint inst : SV_InstanceID)
 static const float3 Hide = float3(0.070, 0.135, 0.034), HideDark = float3(0.014, 0.034, 0.016), Belly = float3(0.330, 0.400, 0.150),
                     Taut = float3(0.190, 0.265, 0.082), Pus = float3(0.560, 0.540, 0.130), Lip = float3(0.500, 0.530, 0.230), Throat = float3(0.060, 0.052, 0.022);
 
+// The light of the place about an arm, from its surroundings at large. SnowLight keeps the detail of what lies behind the pixel,
+// which is right for a cover on the ground, but on an arm in front of it that detail slides over the hide and looks like glass.
+float3 FleshLight(float2 px)
+{
+    // a ring of wide taps, so that no edge behind the arm is left in it
+    float r = Screen.y * 0.13;
+    float3 l = 0.0;
+    [unroll] for (int k = 0; k < 6; k++) { float a = k * 1.0471976; l += Scene(clamp(px + r * float2(cos(a), sin(a)), 0.0, Screen.xy), 7.0); }
+    l = l / 6.0 * 0.76 + Scene(Screen.xy * float2(0.5, 0.35), 7.0) * 0.24;
+    float lum = max(Luma(l), 1e-4);
+    return lerp(float3(1, 1, 1), l / lum, 0.10) * min(pow(lum, 0.44) * 1.72, 0.98);
+}
+
 float4 PSTentacle(FV i) : SV_Target
 {
     float2 px = i.pos.xy * Misc.w;
@@ -220,7 +233,7 @@ float4 PSTentacle(FV i) : SV_Target
     albedo = lerp(albedo, lum * lerp(hue, float3(1, 1, 1), 0.12), h2.w * 0.88);
 
     if (!screen) ao *= lerp(0.35, 1.0, smoothstep(-0.02, 0.45, i.p.y - h0.w));
-    float3 light = Misc.y > 0.5 ? SnowLight(px) : float3(0.55, 0.55, 0.55);
+    float3 light = Misc.y > 0.5 ? FleshLight(px) : float3(0.55, 0.55, 0.55);
     light = max(light, 0.035);
     float ndl = dot(N, key), ndv = saturate(dot(N, V)), wrap_ = saturate((ndl + 0.30) / 1.30), sky = 0.5 + 0.5 * dot(N, up);
     float3 col = albedo * light * (0.62 * (0.35 + 0.65 * sky) * ao + 1.25 * wrap_ * wrap_ * lerp(ao, 1.0, 0.35));

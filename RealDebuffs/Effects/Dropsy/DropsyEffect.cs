@@ -1,14 +1,15 @@
 namespace RealDebuffs.Effects;
 
-/// Dropsy: water leaking, spraying and pouring in from the top of the screen into a shallow pool.
-public sealed class DropsyEffect : SceneEffect
+/// Dropsy. In the world, water pours out of the air and floods the ground round the character to the shins (Flood), and runs down the glass (Drench); the character is wet through.
+/// Without a camera, the older dropsy: water leaking, spraying and pouring in from the top of the screen into a shallow pool.
+public sealed class DropsyEffect : SceneEffect, IUsesWorld
 {
     // One liquid for everything: swap it ("made of blood") and the streams, pool, splashes and drips all change with it.
     public override IReadOnlyList<SwappableSlot> Slots { get; } =
     [
         Slot.Particle(PrimitiveRole.Goop, "Liquid", "particle.water", hero: true),
-        Slot.Region(RegionKind.EdgeGlow, "Pool and streams", "region.liquid"),
-        Slot.Region(RegionKind.FlatFill, "Flash", "region.flat-fill"),
+        Slot.Region(RegionKind.EdgeGlow, "Water on the glass", "region.liquid"),
+        Slot.Region(RegionKind.FlatFill, "Flood", "region.flood"),
     ];
 
     const float PoolDepth = 0.135f;  // of the screen height
@@ -33,6 +34,11 @@ public sealed class DropsyEffect : SceneEffect
 
     struct Burst { public Vector2 At; public float Angle, Spread, Speed, Radius, Left, Owed, Rate; }
 
+    readonly WorldAura _aura = new();
+    readonly Flood _flood = new();
+    internal Flood Flood => _flood;
+    bool _world;
+
     readonly LiquidField _field = new();
     internal LiquidField Field => _field;
     readonly Leak[] _leaks = new Leak[Leaks];
@@ -41,8 +47,11 @@ public sealed class DropsyEffect : SceneEffect
     float _nextLeak, _nextEvent, _nextDrip, _fill;
     int _target, _spawned;
 
+    /// It runs off, rather than fading.
+    public override float FadeOutSeconds => 4.5f;
+
     public DropsyEffect() : base(DebuffKind.Dropsy, "Dropsy",
-        "Water leaks, sprays and pours in from the top of the screen, running and dripping into a shallow pool that splashes, foams and ripples.",
+        "Water pours out of the air and floods the ground around you to the shins, with waves, wakes and splashes, while you are drenched: it sluices down your screen and soaks your character.",
         PaintOrder.Dropsy, "Dropsy",
         keywords: ["dropsy", "drowning", "drenched", "waterlogged", "flooded"], envelope: true)
     {
@@ -53,7 +62,8 @@ public sealed class DropsyEffect : SceneEffect
     {
         var liquid = Liquid.Resolve(scene, Kind, PrimitiveRole.Goop);
 
-        if (f.Fresh || f.Resized) Lay(scene, in f, liquid);
+        _aura.Update(scene, in f);
+        if (f.Fresh || f.Resized || _aura.On != _world) { _world = _aura.On; Lay(scene, in f, liquid); }
         _field.SetLiquid(liquid);
         _field.Color = f.Color;
 
@@ -66,7 +76,13 @@ public sealed class DropsyEffect : SceneEffect
         }
 
         Mood(scene, in f, liquid);
+        if (_world)
+        {
+            _flood.Update(in f, _aura, liquid);
+            scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _flood });
+        }
         _field.Emit(scene, f.Alpha);
+        scene.Soaked |= f.Age > 0.4f && f.Leave < 0.9f;     // from the first bucketful until the last has run off
     }
 
     /// Starts a cast: how busy it is, and the pool's depth.
@@ -79,7 +95,7 @@ public sealed class DropsyEffect : SceneEffect
         _spawned = 0;
         _target = 4 + (int)(_field.Rand() * 3f);
         _fill = _field.Rand(0.88f, 1.12f);
-        _field.Reservoir = true;
+        _field.Reservoir = !_world; _field.Open = _world;
         _nextLeak = 0f;
         _nextEvent = _field.Rand(2.4f, 4f);
         _nextDrip = 0f;
@@ -90,6 +106,13 @@ public sealed class DropsyEffect : SceneEffect
     {
         float t = f.Age, dt = f.Dt, keep = 1f - f.Leave;
         bool open = f.Leave < 0.01f;
+        if (_world)
+        {
+            for (int i = 0; i < Drips; i++) Drip(i, in f, open);
+            if (open) Events(in f);
+            _field.Chop = 1.3f;     // how many beads land on the glass
+            return;
+        }
 
         // new leaks open at random places whenever fewer than the cast's share are running
         int live = 0;
@@ -219,7 +242,7 @@ public sealed class DropsyEffect : SceneEffect
 
         int running = 0;
         foreach (var o in _field.Seeps) if (o.Live) running++;
-        if (running >= 7) return;
+        if (running >= (_world ? 6 : 7)) return;
 
         var at = Origin(in f, false, out bool side, out _);
         at = side ? new Vector2(at.X < 0f ? 3f * f.Px : f.Size.X - 3f * f.Px, at.Y) : new Vector2(at.X, 0f);
@@ -233,7 +256,7 @@ public sealed class DropsyEffect : SceneEffect
     {
         if (f.Age < _nextEvent) return;
         _nextEvent = f.Age + _field.Rand(2.2f, 5.5f);
-        float px = f.Px, roll = _field.Rand();
+        float px = f.Px, roll = _world ? 1f : _field.Rand();   // in the world, only what lands on the lens
 
         if (roll < 0.45f)
         {
@@ -279,7 +302,7 @@ public sealed class DropsyEffect : SceneEffect
         var look = liquid.Look;
         Vector3 deep = Matcap.ToDisplay(look.Deep * 0.55f), pale = Matcap.ToDisplay(look.Thin * 1.5f);
         float ramp = Saturate(f.Age / 2.4f);
-        scene.RequestVignette(Pack(deep.X * 0.15f, deep.Y * 0.15f, deep.Z * 0.15f), 0.14f, f.Alpha * 0.85f * ramp, priority: 20, f.Color);
+        scene.RequestVignette(Pack(deep.X * 0.15f, deep.Y * 0.15f, deep.Z * 0.15f), 0.14f, f.Alpha * (_world ? 0.45f : 0.85f) * ramp, priority: 20, f.Color);
         scene.Flash(in f, Pack(pale), 0.30f * f.Gate * Exp(-f.Age / 0.22f));
     }
 }

@@ -14,12 +14,14 @@ internal sealed class Prey
     /// In the middle of a jump, or barely down from one: nothing slows them until they land, so whoever has hold gives, and hangs on.
     public bool Leaping;
     public int Taken, Free;
+    /// The limbs any of them may go for, a bit each.
+    public int Sought = 15;
     /// The character is being lifted or held down: whoever has hold keeps it. Drop: everyone lets go, together.
     public bool Kept, Drop;
     /// How thick each limb is, where that was measured.
     public LimbSkinProfile?[]? Skin;
-    /// An arm of theirs is held already.
-    public bool Armed;
+    /// An arm of theirs is held already; and a leg.
+    public bool Armed, Legged;
 }
 
 /// One tentacle waiting under a hole in the ground. It bursts out when someone comes within its reach (Swell) and slides back in when they are gone
@@ -32,6 +34,13 @@ internal sealed class Feeler
     const float WithdrawSecs = 0.75f;
 
     enum Mode : byte { Idle, Reach, Hold, LetGo }
+
+    /// It is an arm with a hand at its end (Hysteria's), which grips rather than winds itself round, and goes for the legs first.
+    public bool Hand;
+    /// How far the hand is closed on the limb it has, 0..1; and where the grip is.
+    float _shut; Vector3 _gripAt, _gripAxis, _gripAway; float _gripGirth;
+    /// A hand's length.
+    float Palm => Thick * 3.9f;
 
     readonly Sinew _sinew = new(Nodes);
     /// Its line for the others to keep clear of; see Elbowroom.
@@ -71,6 +80,8 @@ internal sealed class Feeler
     public bool Rested => Hidden && !Big && _now > Born + 0.3f && _now > _shrunk + 3f;
     /// Told to take over a limb from another that has to stretch for it, and has not yet.
     public bool Relieving => _ordered >= 0;
+    /// The limb it was sent up for.
+    public int Ordered => _ordered;
 
     public void Begin(Vector3 root, float length, float thick, float born, int seed, int stance)
     {
@@ -78,6 +89,7 @@ internal sealed class Feeler
         Root = root; _length = _big = length; Thick = thick; Born = born; _pace = 1f; Seed = seed;
         _burst = -99f; _shrunk = -99f; _from0 = 0f; _stretch = 1f; Big = false; _ordered = -1; _clings = false;
         _striking = false;
+        _shut = 0f; _gripAway = default;
         _mode = Mode.Idle; After = -1; Pull = default; Grown = 0f; _left = 0f; _begun = _faced = false; _tension = _over = _rouse = _bunch = 0f; _agitation = 1f;
         _ready = born + HashRange(seed + 4, 1.0f, 3.0f); _bout = 0;
         _wrap.Reset(); _collider.Reset();
@@ -132,7 +144,7 @@ internal sealed class Feeler
 
     public void Step(float dt, float now, Prey prey, TentacleBodyShape body)
     {
-        _now = now;
+        _now = now; _body = prey.Known ? body : null;
         float last = Grown;
         _length = _big * _stretch;
         Grown = (Big ? Out(now - _burst) : _from0 * (1f - Smooth(Saturate((now - _shrunk - 0.15f) / 0.95f)))) * (_left > 0f ? 1f - Smooth(Saturate((now - _left) / WithdrawSecs)) : 1f);
@@ -140,6 +152,7 @@ internal sealed class Feeler
         _agitation = Max(_agitation * Exp(-dt / 0.8f), Saturate(Abs(Grown - last) / Max(dt, 1e-4f) * 0.5f));
 
         Think(dt, prey);
+        _shut += ((_mode == Mode.Hold ? 1f : 0f) - _shut) * (1f - Exp(-dt * (_mode == Mode.Hold ? 16f : 7f)));
         _bunch += ((_mode == Mode.Hold ? 0.8f + 0.2f * _tension : 0f) - _bunch) * (1f - Exp(-dt * 6f));
         float length = Max(0.10f, _length * Grown);
         float root, tip, glue = 0f;
@@ -212,7 +225,7 @@ internal sealed class Feeler
                     // sent to a free limb rather than to take one over: another may have got there first
                     if (!prey.Kept)
                     {
-                        int free = prey.Holder[_ordered] == null ? _ordered : Pick(prey);
+                        int free = prey.Holder[_ordered] == null && (prey.Sought >> _ordered & 1) != 0 ? _ordered : Pick(prey);
                         _ordered = -1;
                         if (free < 0) { _ready = _now + 0.4f; break; }
                         prey.Holder[free] = this; prey.Free--;
@@ -279,11 +292,11 @@ internal sealed class Feeler
         int best = -1; float least = 99f;
         for (int i = 0; i < Prey.Limbs; i++)
         {
-            if (prey.Holder[i] != null) continue;
+            if (prey.Holder[i] != null || (prey.Sought >> i & 1) == 0) continue;
             // someone running is grabbed where they are about to be
             float d = Vector3.Distance(Root, prey.Running ? prey.To[i] + prey.Velocity * 0.25f : prey.To[i]);
             if (d > _big * Grasp) continue;
-            d += (i < 2 ? 0f : prey.Armed ? 0.1f : 0.7f) + 0.4f * Hash01(Seed + _bout * 7 + i);
+            d += (Hand ? i >= 2 ? 0f : prey.Legged ? 0.1f : 0.7f : i < 2 ? 0f : prey.Armed ? 0.1f : 0.7f) + 0.4f * Hash01(Seed + _bout * 7 + i);
             // not from across the body
             if (Vector3.Dot(prey.To[i] - prey.Root, Root - prey.Root) < -0.02f) d += 0.5f;
             if (d < least) { least = d; best = i; }
@@ -323,9 +336,12 @@ internal sealed class Feeler
 
     /// The ways of standing about, no two neighbours alike and none kept for long: how much of the arm is out of the ground, and at each place along it
     /// how far it leans from upright, which way (from the character round), and how far it is bent to the side.
-    enum Stance { Rearing, Crawling, Corkscrew, Arching, Peeking, Sweeping, Hooked, Coiled }
+    enum Stance { Rearing, Crawling, Corkscrew, Arching, Peeking, Sweeping, Hooked, Coiled, Grasping, Groping, Elbowed, Clawing, Beckoning, Swaying, Peeping, Fanning }
     const int Stances = 8;
-    static readonly float[] StanceOut = [0.58f, 0.92f, 0.66f, 0.92f, 0.27f, 0.62f, 0.60f, 0.78f];
+    static readonly Stance[] HandStances = [Stance.Grasping, Stance.Clawing, Stance.Swaying, Stance.Groping, Stance.Peeping, Stance.Elbowed, Stance.Fanning, Stance.Beckoning];
+    /// How a hand is held in each of those: fingers spread, and curled.
+    static readonly Vector2[] HandHeld = [new(1.0f, 0.10f), new(0.9f, 0.62f), new(0.55f, 0.42f), new(0.95f, 0.16f), new(0.85f, 0.30f), new(0.35f, 0.34f), new(1.0f, 0.06f), new(0.40f, 0.50f)];
+    static readonly float[] StanceOut = [0.58f, 0.92f, 0.66f, 0.92f, 0.27f, 0.62f, 0.60f, 0.78f, 0.58f, 0.78f, 0.72f, 0.92f, 0.62f, 0.68f, 0.30f, 0.70f];
 
     Vector3 Bend(Stance k, float u, float t, float ph, float w)
     {
@@ -346,10 +362,29 @@ internal sealed class Feeler
             case Stance.Sweeping: return new(0.35f + 0.85f * Smooth(Saturate(u / 0.45f)) + 0.4f * end * lively, 1.25f * Sin(0.9f * w * t + ph - 1.5f * u), 0.35f * u * Cos(0.9f * w * t + ph - 1.5f * u));
             // over at the top, its end curled in
             case Stance.Hooked: return new(-0.20f * (1f - u) + 1.25f * u * u + 5.0f * lively * end * end + 0.3f * u * Sin(1.35f * w * t - 5.2f * u + ph), 0.2f * Sin(ph), 0.35f * (0.25f + u) * sway);
+            // a hand's. Straight up, stretching for something overhead
+            case Stance.Grasping: return new(0.10f + 0.16f * sway * u, 0.8f * Sin(0.5f * w * t + ph), 0.16f * Sin(0.8f * w * t + ph));
+            // low and nearly straight out, feeling its way forward
+            case Stance.Groping: return new(Lerp(0.45f, 1.42f, Smooth(Saturate(u / 0.40f))) - 0.30f * end * lively, 0.55f * Sin(0.8f * w * t + ph), 0.12f * sway);
+            // up to an elbow, and the forearm level from there with the hand cocked back
+            case Stance.Elbowed: return new(Lerp(-0.18f, 1.50f, Smooth(Saturate((u - 0.40f) / 0.14f))) + 0.12f * sway - 0.95f * lively * Smooth(Saturate((u - 0.84f) / 0.12f)), 0.7f * Smooth(end) * Sin(0.7f * w * t + ph) + (Seed % 2 == 0 ? 0.6f : -0.6f), 0f);
+            // the elbow up, the hand flat on the ground and dragging at it
+            case Stance.Clawing: return new(u < 0.42f ? 0.55f : Lerp(0.55f, 2.35f, Smooth(Saturate((u - 0.42f) / 0.14f))) - 0.80f * Smooth(Saturate((u - 0.80f) / 0.14f)), 0.35f * Sin(0.6f * w * t + ph), 0.05f * sway);
+            // leaning away, the wrist calling them nearer
+            case Stance.Beckoning: return new(-0.42f + 0.25f * u + (0.75f + 0.55f * Sin(2.4f * w * t + ph)) * Smooth(Saturate((u - 0.80f) / 0.16f)), 0.3f * Sin(0.5f * w * t + ph), 0.10f * sway);
+            // upright in an S, like weed in a current
+            case Stance.Swaying: return new(0.12f, 0.4f * Sin(ph), 0.95f * Sin(6.6f * u - 0.9f * w * t + ph) * (0.45f + 0.55f * u));
+            // little more than the hand out of the hole, looking about
+            case Stance.Peeping: return new(0.15f + 0.45f * u * (1f + Sin(1.2f * w * t + ph)), 1.3f * Sin(0.9f * w * t + ph), 0f);
+            // laid over to one side at a slant, straight, waving slowly
+            case Stance.Fanning: return new(0.62f + 0.30f * Sin(0.8f * w * t + ph), (Seed % 2 == 0 ? 1.35f : -1.35f) + 0.35f * u * sway, 0f);
             // down flat, rolled up like a spring, tightening and slackening
             default: return new(Lerp(0.3f, 1.50f, Smooth(Saturate(u / 0.14f))), (6.5f + 2.2f * lively) * u * (0.55f + 0.75f * u) + ph, 0f);
         }
     }
+
+    /// How much of an arm's idle length shows during one stance: most are short, a few still tall.
+    float Brief(float stance) { float h = Hash01(Seed + 13); return Lerp(0.40f, 0.82f, h * h) * HashRange(Seed + 14 + ((int)stance & 1023) * 31, 0.86f, 1.16f); }
 
     void Free(float length, Prey prey)
     {
@@ -362,12 +397,17 @@ internal sealed class Feeler
         toward = Vector3.Normalize(Vector3.Lerp(own, toward, (0.30f + 0.60f * _rouse) * _keen) + new Vector3(1e-4f, 0f, 0f));
         Vector3 side = Vector3.Cross(Vector3.UnitY, toward);
         float turn = t / HashRange(Seed + 10, 5.5f, 9f) + Hash01(Seed + 11), whole = Floor(turn), into = Smooth(Saturate((turn - whole) / 0.24f));
-        Stance At(float n) => (Stance)(((_first + (int)n * 3) % Stances + Stances) % Stances);
+        int Held(float n) => ((_first + (int)n * 3) % HandStances.Length + HandStances.Length) % HandStances.Length;
+        Stance At(float n) => Hand ? HandStances[Held(n)] : (Stance)(((_first + (int)n * 3) % Stances + Stances) % Stances);
         Stance was = At(whole - 1f), now = At(whole);
+        if (Hand) _held = Vector2.Lerp(HandHeld[Held(whole - 1f)], HandHeld[Held(whole)], into);
         // now and then it feels for something in short jabs
         float b = turn * 2f + 0.3f - Floor(turn * 2f + 0.3f), jab = Smooth(Saturate(b / 0.06f)) * (1f - Smooth(Saturate((b - 0.22f) / 0.10f))) * (0.6f + 0.4f * Sin(t * 9f + ph));
         float recoil = _mode == Mode.LetGo ? 3.0f * (1f - Smooth(Saturate((_now - _since) / 0.8f))) : 0f;
         float outside = Lerp(StanceOut[(int)was], StanceOut[(int)now], into) * HashRange(Seed + 12, 0.85f, 1.12f);
+
+        // an arm that is only looking about keeps short, each to its own length and never quite the same; it draws out when it goes for someone
+        if (Hand) outside *= Lerp(Brief(whole - 1f), Brief(whole), into) * (1f + 0.06f * Sin(0.8f * w * t + ph));
 
         Vector3 p = Root;
         float shown = length * Min(1f, outside), step = shown / (Nodes - 1f);
@@ -387,6 +427,7 @@ internal sealed class Feeler
     /// Straightening from the root outward and unrolling at the end, as an octopus reaches.
     void Reach(Prey prey, float length)
     {
+        if (Hand) { Seize(prey, Smooth(Saturate((_now - _since) / _grab)), Smooth(Saturate((_now - _since) / _grab))); return; }
         float k = Smooth(Saturate((_now - _since) / _grab));
         Vector3 aim = Vector3.Lerp(prey.From[After], prey.To[After], 0.72f) + prey.Velocity * (prey.Running ? 0.18f : 0.10f), d = aim - Root;
         float l = d.Length();
@@ -405,8 +446,41 @@ internal sealed class Feeler
         }
     }
 
+    /// An arm over to the limb and down on it from above, to where its hand closes; k: how much of the way it has come.
+    void Seize(Prey prey, float k, float near)
+    {
+        Vector3 from = prey.From[After], d = prey.To[After] - from; float l = Max(d.Length(), 0.05f); Vector3 axis = d / l;
+        float t = After < 2 ? 0.74f : 0.70f; Vector3 at = from + d * t + (_mode == Mode.Reach ? prey.Velocity * (prey.Running ? 0.18f : 0.08f) : default);
+        Vector3 away = Root + new Vector3(0f, 0.75f + 0.35f * _big, 0f) - at; away -= axis * Vector3.Dot(away, axis);
+        away = TentaclePoseMath.NormalizeOr(away, Vector3.UnitY);
+        // from the open side: not from between the limb and the rest of the body, nor from under it
+        if (_body is { } body)
+        {
+            Vector3 lean = new(0f, 0.9f * Smooth(Saturate(1f - (at.Y - Root.Y) / 0.30f)), 0f);
+            for (int c = 0; c < body.Count; c++)
+            {
+                ref readonly var cap = ref body.Capsules[c]; if (cap.Limb == After || cap.Junction == After) continue;
+                Vector3 e = cap.B - cap.A, off = at - (cap.A + e * Saturate(Vector3.Dot(at - cap.A, e) / Max(e.LengthSquared(), 1e-8f)));
+                lean += TentaclePoseMath.NormalizeOr(off, Vector3.UnitY) * (0.9f * Smooth(Saturate(1f - (off.Length() - cap.Radius) / 0.24f)));
+            }
+            lean -= axis * Vector3.Dot(lean, axis);
+            away = TentaclePoseMath.NormalizeOr(away + lean, away);
+        }
+        // the hand keeps the side it took hold on: it slides round the limb, and does not jump
+        _gripAway = _gripAway == default || _mode != Mode.Hold ? away : TentaclePoseMath.NormalizeOr(Vector3.Lerp(_gripAway - axis * Vector3.Dot(_gripAway, axis), away, 0.06f), away);
+        var skin = prey.Skin?[After] ?? (After < 2 ? Forearm : Shin); float by = skin.ScaleFor(l, 1f);
+        _gripGirth = Max(skin.Deep(t, by), skin.Wide(t, by)); _gripAt = at; _gripAxis = axis;
+        Vector3 wrist = ShadowHand.Wrist(at, _gripAway, _gripGirth, Palm) + _gripAway * (Palm * 0.55f * (1f - near)), over = wrist - Root; over.Y = 0f;
+        float span = Vector3.Distance(Root, wrist);
+        Vector3 flat = TentaclePoseMath.NormalizeOr(over, Vector3.UnitX), side = Vector3.Cross(Vector3.UnitY, flat) * (0.10f * span * Sin(_now * 0.9f + Seed % 11) * (1f - 0.8f * _tension));
+        Vector3 p1 = Root + new Vector3(0f, 0.42f * span + 0.35f - 0.30f * _tension, 0f) - flat * (0.12f * span) + side, p2 = wrist + _gripAway * (0.34f * span * (1f - 0.35f * _tension)) - side * 0.6f;
+        for (int i = 0; i < Nodes; i++) { Vector3 to = TentaclePoseMath.CubicBezier(Root, p1, p2, wrist, i / (Nodes - 1f)); _guide[i] = _mode == Mode.Reach ? Vector3.Lerp(_line[i], to, 0.35f + 0.65f * k) : to; }
+        _guide[0] = Root;
+    }
+
     bool Wrap(Prey prey, float dt)
     {
+        if (Hand) { Seize(prey, 1f, 1f); _coil = Nodes - 3; return true; }
         bool arm = After < 2;
         var limb = new WrapLimb { Start = prey.From[After], End = prey.To[After] };
         // wrists brought together: one is wound about nearer the hand and the other nearer the elbow
@@ -431,6 +505,7 @@ internal sealed class Feeler
     /// Its suckers turn to what it holds, or to whoever it is interested in, or to the inside of its own curl.
     void Face(float dt, Prey prey)
     {
+        _look = prey.Known ? prey.Chest : Root + Vector3.UnitY;
         Span<Vector3> line = stackalloc Vector3[Fine];
         for (int i = 0; i < Fine - 1; i++) line[i] = TentacleStrandFrames.SampleCatmullRom(_line, 1f - i / (Fine - 2f));
         line[Fine - 1] = Root - new Vector3(0f, 0.30f, 0f);             // on down into the hole
@@ -462,6 +537,117 @@ internal sealed class Feeler
     /// Adds it to the frame's meshes; its place there for the shadows, or -1.
     public int Draw(FxBatch fx, float alpha, float ground, uint tint, bool tinted)
         => _faced && Grown > 0.02f ? fx.Tentacle(_at, _radius, _belly, false, alpha, 0.85f, _agitation, ground, tint, tinted, 0xFFFFFFFF, 0f, Seed, 0.012f) : -1;
+
+    Vector3 _look, _thumb;
+    Vector2 _held = new(0.55f, 0.42f);
+
+    const int HandRows = 30;
+    TentacleBodyShape? _body;
+
+    /// Draws it as an arm with a hand. eyes: how open the one in its palm is.
+    public void DrawHand(FxBatch fx, float alpha, uint tint, bool tinted, float eyes)
+    {
+        if (!_faced || Grown < 0.02f || fx.View is not { } view) return;
+        Span<Vector3> line = stackalloc Vector3[HandRows], hand = stackalloc Vector3[ShadowHand.Points];
+        float size = Lay(line, hand, view.Eye, 0.15f);
+        ShadowHand.Draw(fx, line, hand, size, alpha, tint, tinted, Seed, eyes * (1f - _shut), Seed % 5);
+    }
+
+    /// The arm from below the ground to the wrist, and the hand, clear of the body it has hold of. Returns the hand's length. turn: how quickly it comes round to face the eye.
+    float Lay(Span<Vector3> line, Span<Vector3> open, Vector3 eyeAt, float turn)
+    {
+        const int rows = HandRows;
+        Span<Vector3> grip = stackalloc Vector3[ShadowHand.Points];
+        line[0] = Root - new Vector3(0f, 0.22f, 0f);
+        for (int i = 1; i < rows; i++) line[i] = TentacleStrandFrames.SampleCatmullRom(_line, (i - 1) / (rows - 2f));
+        float size = Palm * Lerp(0.55f, 1f, Smooth(Saturate(Grown * 2f)));
+        Vector3 wrist = line[rows - 1], along = TentaclePoseMath.NormalizeOr(wrist - line[rows - 4], Vector3.UnitY);
+        // it shows its flat to whoever looks, and the way it is turned does not flip as it sways
+        Vector3 eye = TentaclePoseMath.NormalizeOr(eyeAt - wrist, Vector3.UnitZ), across = TentaclePoseMath.NormalizeOr(Vector3.Cross(along, eye), Vector3.UnitX) * ((Seed & 2) == 0 ? 1f : -1f);
+        Vector3 thumb = _thumb == default ? across : TentaclePoseMath.NormalizeOr(Vector3.Lerp(_thumb - along * Vector3.Dot(_thumb, along), across, turn), across);
+        if (turn > 0f) _thumb = thumb;
+        Vector3 palm = Vector3.Cross(along, thumb); if (Vector3.Dot(palm, _look - wrist) < 0f) palm = -palm;
+        float reach = _mode == Mode.Reach ? 1f : 0f, k = _gripAway != default && _shut > 0.01f ? Smooth(_shut) : 0f;
+        ShadowHand.Open(open, wrist, along, thumb, palm, size, Lerp(_held.X, 1f, Max(reach, _agitation)), Lerp(_held.Y, 0.18f, reach) + 0.12f * Sin(_now * 0.8f + Seed % 5), 1f, _now, Seed);
+        if (k > 0f)
+        {
+            ShadowHand.Grip(grip, _gripAt, _gripAxis, _gripAway, _gripGirth, size, _tension, Seed);
+            // it closes where the limb is, but never comes away from its arm: the arm gives a little, and beyond that the hand goes with it
+            Vector3 gap = wrist - ShadowHand.Wrist(_gripAt, _gripAway, _gripGirth, size); float apart = gap.Length(), give = Min(apart, 0.30f * size);
+            Vector3 drawn = apart > 1e-4f ? gap * (1f - give / apart) : default, bent = (drawn - gap) * k;
+            for (int i = 0; i < open.Length; i++) open[i] = Vector3.Lerp(open[i], grip[i] + drawn, k);
+            for (int i = 0; i < 8; i++) line[rows - 1 - i] += bent * Smooth(1f - i / 8f);
+        }
+        if (_body is { Count: > 0 } body) { ClearArm(line, body, size); ClearHand(open, body, size, k); }
+        return size;
+    }
+
+    /// What of p, so thick, is inside the capsule, as the way out of it: straight out from its axis, and rather up than down.
+    static Vector3 Out(Vector3 p, float thick, in TentacleBodyShape.Capsule c)
+    {
+        Vector3 d = c.B - c.A; Vector3 off = p - (c.A + d * Saturate(Vector3.Dot(p - c.A, d) / Max(d.LengthSquared(), 1e-8f)));
+        float deep = c.Radius + thick - off.Length();
+        return deep <= 0f ? default : TentaclePoseMath.NormalizeOr(off + new Vector3(0f, 0.25f * c.Radius, 0f), Vector3.UnitY) * deep;
+    }
+
+    /// The arm goes round the whole of the body, the limb it holds too, in a bow rather than a kink.
+    void ClearArm(Span<Vector3> line, TentacleBodyShape body, float size)
+    {
+        int n = line.Length; Span<Vector3> off = stackalloc Vector3[n];
+        for (int pass = 0; pass < 4; pass++)
+        {
+            off.Clear(); bool any = false;
+            for (int i = 2; i < n - 1; i++)
+            {
+                float thick = ShadowHand.Arm(i / (n - 1f)) * size, free = Saturate((n - 1 - i) / 4f);
+                for (int c = 0; c < body.Count; c++)
+                {
+                    Vector3 o = Out(line[i], thick, body.Capsules[c]) * free;
+                    if (o.LengthSquared() > off[i].LengthSquared()) { off[i] = o; any = true; }
+                }
+            }
+            if (!any) return;
+            for (int round = 0; round < 2; round++)
+            {
+                Vector3 last = off[0];
+                for (int i = 1; i < n - 1; i++) { Vector3 here = off[i], mean = (last + here * 2f + off[i + 1]) * 0.25f; off[i] = here.LengthSquared() > mean.LengthSquared() ? here : mean; last = here; }
+            }
+            for (int i = 2; i < n - 1; i++) { line[i] += off[i]; if (line[i].Y < Root.Y + 0.01f) line[i].Y = Root.Y + 0.01f; }
+        }
+    }
+
+    /// Its fingers lie on the limb they close round, and go into nothing else, nor into the ground.
+    void ClearHand(Span<Vector3> hand, TentacleBodyShape body, float size, float shut)
+    {
+        for (int i = 0; i < hand.Length; i++)
+        {
+            int joint = i % ShadowHand.Joints; if (joint == 0) continue;
+            float thick = ShadowHand.Radius(joint, i / ShadowHand.Joints) * size; Vector3 p = hand[i];
+            for (int pass = 0; pass < 2; pass++)
+                for (int c = 0; c < body.Count; c++)
+                {
+                    ref readonly var cap = ref body.Capsules[c];
+                    p += Out(p, thick, in cap) * (cap.Limb >= 0 && cap.Limb == After ? 1f - shut : 1f);
+                }
+            float floor = Root.Y + 0.5f * thick + 0.004f; if (p.Y < floor) p.Y = floor;
+            hand[i] = p;
+        }
+    }
+
+    /// How deep any of it is in the body, for the meter: the arm, and the fingers (but for the limb they are closed round).
+    internal (float Arm, float Hand) Through()
+    {
+        if (!_faced || Grown < 0.02f || _body is not { } body) return default;
+        Span<Vector3> line = stackalloc Vector3[HandRows], hand = stackalloc Vector3[ShadowHand.Points];
+        float size = Lay(line, hand, Root + new Vector3(3f, 3f, 0f), 0f), arm = 0f, fingers = 0f;
+        for (int c = 0; c < body.Count; c++)
+        {
+            ref readonly var cap = ref body.Capsules[c]; bool own = cap.Limb >= 0 && cap.Limb == After;
+            for (int i = 2; i < HandRows - (own ? 2 : 0); i++) arm = Max(arm, Out(line[i], ShadowHand.Arm(i / (HandRows - 1f)) * size, in cap).Length());
+            if (!own) for (int i = 0; i < hand.Length; i++) if (i % ShadowHand.Joints > 0) fingers = Max(fingers, Out(hand[i], 0f, in cap).Length());
+        }
+        return (arm, fingers);
+    }
 
     /// A point along it, 0 at the tip.
     public Vector3 At(float u) => _line[(int)((1f - Saturate(u) * 0.7f) * (Nodes - 1))];

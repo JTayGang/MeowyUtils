@@ -91,6 +91,7 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
         float alpha = s.Brightness * ctx.Alpha;
         if (gpu is not { Ready: true } || s.Path.Count < 2 || alpha <= 0.004f) return;
         if (!Setup(in s, ctx.ScreenScale, ctx.ShortSide, ctx.Time, alpha, out _, out Look look, out Cut cut)) return;
+        if (gpu.Fx is { } mesh) { Laid(mesh, in s, in cut, alpha, coat); return; }
 
         var chartCut = cut;  // the chart's rows: the film is sampled where the coat simulation lives
         float px = ctx.ScreenScale, diameter = cut.Diameter;
@@ -180,6 +181,48 @@ public sealed class StrokeRope : IStrokeMaterial, ICoatLayeredHost, ICoatSurface
             var q = Quaternion.CreateFromYawPitchRoll(HashRange(s.Seed + 61, 0f, Tau), HashRange(s.Seed + 62, 0f, Tau), HashRange(s.Seed + 63, 0f, Tau));
             gpu.AddFist(new(tip, spec.Z), look.Radius * KnotSize, Vector3.Transform(Vector3.UnitZ, q), Vector3.Transform(Vector3.UnitX, q), look.Material, look.Alpha * Saturate(s.TipFlare), tube);
         }
+    }
+
+    readonly Vector3[] _at = new Vector3[MaxPathPoints];
+    readonly float[] _thick = new float[MaxPathPoints], _open = new float[MaxPathPoints], _film = new float[MaxPathPoints];
+
+    /// The rope as a mesh with a depth of its own (Rope.hlsl), the same as hangs in the world.
+    void Laid(FxBatch fx, in StrokePrimitive s, in Cut cut, float alpha, Coat? coat)
+    {
+        var path = s.Path; float r = cut.Diameter * 0.5f, z = 0f;
+        // ropes that say nothing of their depth lie on one another in the order they are drawn
+        if (s.Lift == null) foreach (var q in fx.Cords) if (q.Over == fx.Over) z += 2.4f * r;
+        int n = 0; bool any = false;
+        uint slime = 0xFFFFFFFF; Span<float> thick = stackalloc float[0]; int R = 0, nb = cut.BodyRows + (cut.Closed ? 0 : 1); float hold = 1f;
+        if (coat is { Matter: LiquidMatter lm } && coat.N >= 2 && coat.N <= MaxChartRows && coat.V == Sectors)
+        {
+            R = coat.N; thick = stackalloc float[R * Sectors]; hold = Max(lm.Physics.Hold * coat.Px, 1e-3f);
+            any = CoatDraw.FilmThickness(coat, thick) >= 0.25f * hold;
+            slime = coat.Color is { } w ? Pack(w.X, w.Y, w.Z) : Pack(lm.Look.Deep.X, lm.Look.Deep.Y, lm.Look.Deep.Z);
+        }
+        int row = 0; bool flare = s.TipFlare > 0.001f && !cut.Closed;
+        for (int i = 0; i < cut.Pn; i++)
+        {
+            float arc = path.Arc[i]; Vector2 p = path.Points[i];
+            bool last = arc >= cut.VisibleLen && i > 0;
+            if (last && path.Arc[i] - path.Arc[i - 1] is > 1e-4f and var gap) { p = Vector2.Lerp(path.Points[i - 1], p, Saturate((cut.VisibleLen - path.Arc[i - 1]) / gap)); arc = cut.VisibleLen; }
+            float left = cut.VisibleLen - arc, w = 1f;
+            // a loose end is whipped with twine, and closed
+            if (flare) { float e = left / cut.Diameter; w = Lerp(1f, 1f + 0.42f * Smooth(Saturate(e / 0.35f)) * (1f - Smooth(Saturate((e - 1.1f) / 0.5f))) - (1f - Smooth(Saturate(e / 0.30f))), Saturate(s.TipFlare)); }
+            if (n > 0 && Vector2.DistanceSquared(p, new(_at[n - 1].X, _at[n - 1].Y)) < 0.01f && s.Lift == null) { if (last) break; continue; }
+            _at[n] = new(p, z + (s.Lift?[i] ?? 0f)); _thick[n] = r * Max(w, 0.02f); _open[n] = s.Open?[i] ?? 1f; _film[n] = 0f;
+            if (any)
+            {
+                while (row < R - 1 && cut.Arc(CoatDraw.PickRow(row + 1, R, nb, cut.Closed)) < arc) row++;
+                float sum = 0f; for (int k = 0; k < Sectors; k++) sum += Min(thick[row * Sectors + k], hold * 1.4f);
+                _film[n] = Saturate(sum / (Sectors * hold) * 1.3f);
+            }
+            n++;
+            if (last) break;
+        }
+        fx.Cord(_at.AsSpan(0, n), _thick.AsSpan(0, n), _open.AsSpan(0, n), _film.AsSpan(0, n), Vector3.UnitZ, true, false, FibreVariant(s.Seed) - 1, alpha, 0f,
+                s.ColorOverride is { } o ? Pack(o.X, o.Y, o.Z) : 0xFFFFFFFF, s.ColorOverride.HasValue, slime, s.Seed, cut.Closed);
+        fx.PlaceMeshes();
     }
 
     /// How a rope is cut into cross-sections and how its lay runs: everything drawing and the chart share.

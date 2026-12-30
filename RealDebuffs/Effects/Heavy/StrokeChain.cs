@@ -1,12 +1,13 @@
 namespace RealDebuffs.Effects.Framework.Materials;
 
-/// Iron chain: oval links rolled about the strand; the GPU draws them as lit, interlocking 3D rings (Draw packs them), the coat chart reads the same pose.
+/// Iron chain: oval links rolled about the strand; the GPU draws them as forged iron (Chain.hlsl), the same as stands in the world, or without the Fx layer
+/// as plainer lit rings; the coat chart reads the same pose.
 public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfaceProvider
 {
     public string Name => "stroke.chain";
     public string[] NaturalLanguageWords { get; } = { "chain", "chains", "links" };
 
-    const float MinLinkFrac = 0.030f, MaxLinkFrac = 0.085f;
+    const float MinLinkFrac = 0.030f, MaxLinkFrac = 0.110f;
     const int MaxLinks = 200;
 
     // Link proportions as fractions of outer length L: 5 bar-diameters long, 3.4 wide
@@ -234,6 +235,7 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
     {
         var gpu = ctx.Gpu;
         float alpha = s.Brightness * ctx.Alpha;
+        if (gpu?.Fx is { } fx) { if (s.Path.Count >= 2 && alpha > 0.004f) Forged(fx, in s, in ctx, alpha); return; }
         if (gpu is not { Ready: true } || s.Path.Count < 2 || alpha <= 0.004f) return;
         var sn = Acquire(in s, ctx.ShortSide, ctx.ScreenScale, ctx.Time, ctx.ScreenW, ctx.ScreenH);
         if (sn == null) return;
@@ -276,6 +278,44 @@ public sealed class StrokeChain : IStrokeMaterial, ICoatLayeredHost, ICoatSurfac
             s.Path.SampleAtArc(tipS, out Vector2 tip, out _);
             StrandShading.DrawFlare(tip, sn.Bar, Saturate(s.TipFlare) * alpha, ctx);
         }
+    }
+
+    readonly Vector4[] _forged = new Vector4[MaxLinks * 4];
+
+    /// The chain as solid links over the screen. At this size Chain.hlsl's links bear on each other.
+    void Forged(FxBatch fx, in StrokePrimitive s, in MaterialContext ctx, float alpha)
+    {
+        const float Larger = 1.00f;
+        var sn = Acquire(in s, ctx.ShortSide, ctx.ScreenScale, ctx.Time, ctx.ScreenW, ctx.ScreenH);
+        if (sn == null) return;
+        LiquidMatter? liquid = null; Vector4? own = null; float hold = 1f;
+        if (_coatOn && _sib != null)
+            foreach (var c in _sib) if (c.Matter is LiquidMatter lm) { liquid = lm; own = c.Color; hold = lm.Physics.Hold * c.Px; break; }
+        int over = 0;
+        foreach (var q in fx.Irons) if (q.Over == fx.Over && q.Kind == FxBatch.IronKind.Link) over++;
+        float z = over * 380f;
+        Span<float> grid = stackalloc float[HalfCells];
+        int n = 0;
+        for (int i = 0; i < sn.Count; i++)
+        {
+            ref readonly Link lk = ref sn.Links[i];
+            if (lk.Alpha < 0.5f) continue;
+            float film = 0f;
+            if (liquid != null)
+                for (int h = 1; h <= 2; h++)
+                {
+                    grid.Clear();
+                    if (!FilmGrid(_byId[h + lk.Index * 2], sn, grid)) continue;
+                    float sum = 0f; foreach (float g in grid) sum += g;
+                    film = Max(film, Saturate(sum / (HalfCells * Max(hold, 1e-3f))));
+                }
+            int at = n++ * 4;
+            _forged[at] = new(lk.C, z, sn.L * Larger); _forged[at + 1] = new(lk.T, 0f, Hash01(sn.Seed + lk.Index * 7919) * 40f);
+            _forged[at + 2] = new(lk.N * lk.Cos, lk.Sin, 0.32f + 0.42f * lk.Rust); _forged[at + 3] = new(film, lk.Tone * 1.02f, 0f, 0f);
+        }
+        uint slime = own is { } w ? Pack(w.X, w.Y, w.Z) : liquid != null ? Pack(liquid.Look.Deep.X, liquid.Look.Deep.Y, liquid.Look.Deep.Z) : 0xFFFFFFFF;
+        fx.Iron(FxBatch.IronKind.Link, _forged.AsSpan(0, n * 4), true, alpha, 0f, sn.L, s.ColorOverride is { } o ? Pack(o.X, o.Y, o.Z) : 0xFFFFFFFF, s.ColorOverride.HasValue, slime, sn.Seed);
+        fx.PlaceMeshes();
     }
 
     /// A link half's chart resampled to the GPU's grid (rows along the half from its +T tip, columns across the bar's view-facing half); false if there is no film to show.

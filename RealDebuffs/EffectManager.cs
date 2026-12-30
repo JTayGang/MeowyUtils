@@ -59,6 +59,7 @@ public sealed class EffectManager
     private readonly BodyPoser _poser;
     private readonly PoseShare _share;
     private readonly MovementGrip _grip;
+    private readonly BodyWetness _wetness;
     private int _seenBlocked;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
@@ -73,7 +74,7 @@ public sealed class EffectManager
         IReadOnlyList<ISceneEffect> effects,
         IClientState clientState, IObjectTable objectTable, ICondition condition, IGameGui gameGui,
         StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker,
-        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, IDataManager data)
+        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, BodyWetness wetness, IDataManager data)
     {
         _presenter = new FramePresenter(gpu, fx);
         _order = effects.ToArray();
@@ -87,7 +88,9 @@ public sealed class EffectManager
         _poser = poser;
         _share = share;
         _grip = grip;
-        _body = new BodySampler(new LimbReader(data, log));
+        _wetness = wetness;
+        var limbs = new LimbReader(data, log);
+        _body = new BodySampler(limbs); _poser.Worn = limbs.TakeWorn;
         _customStatuses = customStatuses;
         _log = log;
         DrawGuard.Log = msg => _log.Warning(msg);
@@ -151,9 +154,10 @@ public sealed class EffectManager
         _poser.Set(held && _config.PoseCharacter ? _scene.Hold : null);
         // a drawing that hangs in the air must not slide about; but never at the price of a fight
         bool grips = held && _config.HoldMovement && !_condition[ConditionFlag.InCombat];
-        _grip.Set(grips && _scene.Hold.Slows, grips && (_scene.Hold.Stops || _poser.Aloft));
+        _grip.Set(grips && _scene.Hold.Slows, grips && (_scene.Hold.Stops || _poser.Aloft), _scene.Hold.Tether, grips ? _scene.Hold.Reach : 0f);
         _poser.Share = _config.SharePose && _config.PoseCharacter;
         _share.Update(_poser.Shared);
+        _wetness.Set(player?.Address ?? 0, live && _config.SoakCharacter && _scene.Soaked);
 
         _shed.Update(_scene, time, dt);
         _presenter.Present(_scene, time, _config.GlobalIntensity);
@@ -271,7 +275,7 @@ public sealed class EffectManager
     }
 
     /// One line for '/realdebuffs gpu': whether the GPU renderers are running, why not, and their last GPU times.
-    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; pose sync: {_share.Status}; movement: {_grip.Status}";
+    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; skin: {_poser.SkinStatus}; pose sync: {_share.Status}; movement: {_grip.Status}; wetness: {_wetness.Status}";
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.
     public void StartGpuSweep() => _presenter.StartSweep();

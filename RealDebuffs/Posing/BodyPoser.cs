@@ -56,6 +56,41 @@ internal sealed unsafe class BodyPoser : IDisposable
 
     readonly PoseShareSchedule _schedule = new();
     string?[] _names = [];
+    /// Where the models the character wears come from once they are read (LimbReader), for how thick they are all over.
+    public Func<IReadOnlyList<ModelVertex>?>? Worn { get; set; }
+    TentacleModelPose? _bind;
+    Vector3[] _scales = [];
+    volatile Dressed? _dressed; volatile bool _dressing;
+    sealed record Dressed(nint Skeleton, SkinShape Skin);
+    volatile string _skin = "rounded";
+
+    /// Measures the skin on a worker when there is something new to measure, and puts it on.
+    void Dress(HavokPose* pose, int count)
+    {
+        if (_scales.Length != count) _scales = new Vector3[count];
+        for (int i = 0; i < count; i++)
+        {
+            var s = pose->ModelPose.Data[i].Scale; var v = Vector3.Abs(new Vector3(s.X, s.Y, s.Z));
+            _scales[i] = TentaclePoseMath.IsFinite(v) ? Vector3.Clamp(v, new Vector3(0.3f), new Vector3(3f)) : Vector3.One;
+        }
+        _body.BoneScales = _scales;
+        if (_dressed is { } ready) { _dressed = null; if (ready.Skeleton == _boneData) _body.Skin = ready.Skin; }
+        if (_dressing || _bind == null || _body.Skin == null || Worn?.Invoke() is not { Count: > 0 } worn) return;
+        nint skeleton = _boneData; TentacleModelPose bind = _bind; var bones = new Dictionary<string, int>(_bones, StringComparer.OrdinalIgnoreCase);
+        _dressing = true;
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                int Find(string n) => bones.TryGetValue(n, out int i) ? i : -1;
+                var skin = SkinShape.Worn(SkinShape.Rounded(bind, Find), bind, worn, Find);
+                _dressed = new Dressed(skeleton, skin); _skin = $"measured {skin.MeasuredBones} bones";
+            }
+            catch (Exception ex) { _skin = "rounded, measuring failed: " + ex.Message; _log.Warning(ex, "RealDebuffs: the character's skin could not be measured; rounded shapes are used."); }
+            finally { _dressing = false; }
+        });
+    }
+    public string SkinStatus => _skin;
     volatile bool _share;
     volatile string? _shared;
     /// Copy the pose for others to see (Shared); PoseShare passes it on.
@@ -200,6 +235,7 @@ internal sealed unsafe class BodyPoser : IDisposable
 
         Read(pose, _animated!);
         _work ??= _animated!.Clone();
+        Dress(pose, count);
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         float dt = _lastTicks == 0 ? 1f / 60f : Math.Clamp((float)System.Diagnostics.Stopwatch.GetElapsedTime(_lastTicks, now).TotalSeconds, 0f, 0.05f);
         _lastTicks = now;
@@ -230,6 +266,7 @@ internal sealed unsafe class BodyPoser : IDisposable
         TentacleModelPose bind = _animated.Clone();
         for (int i = 0; i < count; i++)
             if (Reference(pose, i, count, out Vector3 at, out Quaternion turn)) { bind.Position[i] = at; bind.Rotation[i] = turn; }
+        _bind = bind; _skin = "rounded";
         _useless = _body.Learn(_animated, bind, n => _bones.TryGetValue(n, out int i) ? i : -1);
         Status = _useless == null ? "running" : "this skeleton cannot be posed: " + _useless;
         if (_useless != null) _log.Information("RealDebuffs: " + Status);

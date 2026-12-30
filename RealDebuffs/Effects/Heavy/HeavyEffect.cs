@@ -1,13 +1,15 @@
 namespace RealDebuffs.Effects;
 
-/// Heavy: iron chains flung across the screen like arrows, then hanging.
-public sealed class HeavyEffect : SceneEffect
+/// Heavy: forged iron. In the world, a chain out of the ground shuts a cuff on the character's ankle and keeps them by its stake (Shackles); others are
+/// flung across the screen like arrows and hang there.
+public sealed class HeavyEffect : SceneEffect, IUsesWorld
 {
     public override IReadOnlyList<SwappableSlot> Slots { get; } =
     [
         Slot.Stroke(PrimitiveRole.MainStroke, "Chains", "stroke.chain", hero: true),
         Slot.Particle(PrimitiveRole.Dust, "Dust", "particle.dust"),
         Slot.Region(RegionKind.EdgeGlow, "Gloom", "region.edge-glow"),
+        Slot.Region(RegionKind.FlatFill, "Shackles in the world", "region.shackles"),
     ];
 
     const int MaxChains = 5, StrandNodes = 12, PathSamples = 56;
@@ -54,18 +56,36 @@ public sealed class HeavyEffect : SceneEffect
     }
 
     readonly RigSet<Rig> _set = new(MaxChains);
+    readonly WorldAura _aura = new();
+    readonly Shackles _shackles = new();
+    float _left = -1f;      // when the debuff ended
+
+    /// The chains fall and are drawn into the ground; nothing of iron fades.
+    public override float FadeOutSeconds => 2.6f;
+    /// How far into that the last of those on the screen has dropped out of it.
+    const float Fallen = 0.50f;
 
     public HeavyEffect() : base(DebuffKind.Heavy, "Heavy",
-        "Iron chains are flung across the screen and snap taut, then strain under their own weight.",
+        "A heavy iron chain bursts out of the ground and shackles your ankle to the spot, weighing you down, while others are flung across the screen.",
         PaintOrder.Heavy, "Heavy",
-        keywords: ["chains", "shackle", "shackled"]) { }
+        keywords: ["chains", "shackle", "shackled"], envelope: true) { }
 
     protected override void Emit(EffectScene scene, in CastFrame f)
     {
         if (f.Fresh || f.Resized) BuildLayout(f.Seed, f.Size);
+        _aura.Update(scene, in f);
+        // Alpha falls evenly over the whole of the leaving; iron does not turn to glass, so that is taken back out
+        float strength = f.Leave < 0.999f ? Saturate(f.Alpha / (1f - f.Leave)) : 0f;
+        if (_aura.On)
+        {
+            _shackles.Update(scene, in f, _aura, strength);
+            scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _shackles });
+        }
+        _left = !f.Leaving ? -1f : _left < 0f ? f.Time : _left;
 
         scene.Murk(in f, in Mood);
 
+        if (f.Leave > Fallen) return;
         for (int n = 0; n < _set.Count; n++)
         {
             var rig = _set.At(n);
@@ -74,6 +94,7 @@ public sealed class HeavyEffect : SceneEffect
             Step(scene, rig, in f);
 
             if (rig.Path.Count < 2) continue;
+            if (_left >= 0f) Drop(rig, Max(f.Time - _left, f.Leave * FadeOutSeconds), f.Px);
 
             scene.AddStroke(new StrokePrimitive
             {
@@ -81,7 +102,7 @@ public sealed class HeavyEffect : SceneEffect
                 Role = PrimitiveRole.MainStroke,
                 Reveal = 1f,
                 WidthHint = f.Short * rig.LinkFrac,
-                Brightness = f.Alpha,
+                Brightness = strength,
                 Seed = rig.Seed,
                 Phase = rig.Phase,
                 Depth = rig.Depth,
@@ -93,6 +114,19 @@ public sealed class HeavyEffect : SceneEffect
         }
     }
 
+
+    /// One end lets go, then the other, and it falls out of the picture.
+    static void Drop(Rig rig, float since, float px)
+    {
+        var path = rig.Path; int n = path.Count;
+        float wait = 0.22f * Hash01(rig.Seed + 77); bool first = Hash01(rig.Seed + 78) < 0.5f;
+        for (int i = 0; i < n; i++)
+        {
+            float u = i / (n - 1f), t = Max(0f, since - wait - 0.20f * (first ? u : 1f - u));
+            path.Points[i].Y += 0.5f * 4600f * px * t * t;
+        }
+        path.BuildArc();
+    }
 
     static void Step(EffectScene scene, Rig rig, in CastFrame f)
     {
@@ -247,7 +281,7 @@ public sealed class HeavyEffect : SceneEffect
         r.SetChord(a, b);
 
         r.Depth = far ? H(3, 0.55f, 0.90f) : H(3, 0.00f, 0.18f);
-        r.LinkFrac = far ? H(4, 0.034f, 0.044f) : H(4, 0.052f, 0.072f);
+        r.LinkFrac = far ? H(4, 0.044f, 0.054f) : H(4, 0.070f, 0.092f);
         float slack = far ? H(5, 0.04f, 0.09f) : H(5, 0.03f, 0.13f);
         // Spare length becomes sag across a wide span; on a steep one a real chain would just hang straight.
         float horizontal = (b - a).LengthSquared() > 1f ? Abs(r.ChordDir.X) : 1f;

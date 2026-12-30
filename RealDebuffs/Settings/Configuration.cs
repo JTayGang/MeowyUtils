@@ -61,8 +61,11 @@ public class Configuration : IPluginConfiguration
     /// Effects that take hold of the character may pull its limbs about, on this PC only. See Posing/BodyPoser.cs.
     public bool PoseCharacter { get; set; } = true;
 
-    /// What has hold of the character slows them to a walk without jumping, and lifted off the ground they cannot move, jump or turn. Never in combat. See Posing/MovementGrip.cs.
+    /// What has hold of the character slows them to a walk without jumping, a chain keeps them within its reach, and lifted off the ground they cannot move, jump or turn. Never in combat. See Posing/MovementGrip.cs.
     public bool HoldMovement { get; set; } = true;
+
+    /// Dropsy and Misery soak the character with the game's own wet look, on this PC only. See Posing/BodyWetness.cs.
+    public bool SoakCharacter { get; set; } = true;
 
     /// OFF by default: while the character is lifted or held down, show others the pose through SimpleHeels. See Posing/PoseShare.cs.
     public bool SharePose { get; set; }

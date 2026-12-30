@@ -1,21 +1,28 @@
 namespace RealDebuffs.Effects;
 
-/// Haunting: ashen pallor, cold slate through bone to a faintly warm white.
+/// Haunting: ink through violet to a white with a little of it left.
 internal static class HysteriaColor
 {
-    /// Light, dim to hot: 0 = cold slate, 0.3 = grey teal, 0.55 = verdigris, 0.78 = bone, 1 = pale warm white.
+    /// Light, dim to hot: 0 = ink, 0.3 = plum, 0.55 = violet, 0.78 = lilac, 1 = nearly white.
     public static readonly Palette Glow = new(
-        (0.00f, 0.060f, 0.085f, 0.115f),
-        (0.30f, 0.200f, 0.290f, 0.340f),
-        (0.55f, 0.520f, 0.660f, 0.640f),
-        (0.78f, 0.840f, 0.900f, 0.840f),
-        (1.00f, 0.985f, 0.990f, 0.940f));
+        (0.00f, 0.070f, 0.035f, 0.110f),
+        (0.30f, 0.270f, 0.110f, 0.420f),
+        (0.55f, 0.600f, 0.270f, 0.900f),
+        (0.78f, 0.850f, 0.640f, 1.000f),
+        (1.00f, 0.985f, 0.940f, 1.000f));
 
-    /// Edge tint for the screen's vignette: ink with a cold cast.
-    public static readonly uint Vignette = Pack(0.010f, 0.014f, 0.020f);
+    /// Edge tint for the screen's vignette.
+    public static readonly uint Vignette = Pack(0.018f, 0.008f, 0.028f);
+}
 
-    /// The cold flash a haunting lands with (pale cyan-bone, so it stays chromatic under a colour override).
-    public static readonly uint Flash = Pack(0.78f, 0.96f, 0.90f);
+/// What is scrawled in the air.
+internal static class HysteriaScrawl
+{
+    public static readonly string[] Phrases =
+    [
+        "it sees you", "don't look", "behind you", "they are under you", "hold still", "not alone", "stay down", "who is that", "don't move", "look at me", "it was always here",
+        "you let it in", "count the hands", "too many eyes", "it knows your name", "do you hear it", "don't blink", "stop looking", "it's in the floor", "there is no one else here",
+    ];
 }
 
 internal sealed class HysteriaMaterials : IMaterialPack
@@ -25,10 +32,10 @@ internal sealed class HysteriaMaterials : IMaterialPack
         // The dark that comes with a haunting: ink with a cold sheen where something pale catches it
         new ParticlePuff("particle.gloom", new[] { "gloom", "gloaming", "umbra" },
             new ParticlePuff.Look(
-                Warm: Pack(0.16f, 0.24f, 0.26f), Cool: Pack(0.012f, 0.018f, 0.024f), CoolSpan: 0.80f,
+                Warm: Pack(0.22f, 0.13f, 0.30f), Cool: Pack(0.020f, 0.010f, 0.030f), CoolSpan: 0.80f,
                 GrowFrom: 0.60f, GrowBy: 0.60f, FadeIn: 0.25f, FadeOutAt: 0.55f,
                 Alpha: 0.42f, Squash: 0.80f, Irregular: 0.55f, MinSize: 2f,
-                Highlight: Pack(0.55f, 0.72f, 0.70f), Thin: 0.30f),
+                Highlight: Pack(0.66f, 0.48f, 0.80f), Thin: 0.30f),
             new StrokeEmission(Role: PrimitiveRole.Miasma,
                 DensityPer100px: 0.30f,
                 SpeedMin: 4f, SpeedMax: 12f,
@@ -41,6 +48,7 @@ internal sealed class HysteriaMaterials : IMaterialPack
         new StrokeGlow("stroke.hauntglow", HysteriaColor.Glow, "hauntglow", "ghostglow", "pallor"),
         new ParticleRune("particle.omen", HysteriaColor.Glow, 0, RuneGlyphs.FirstSilence, "omen", "omens", "hallucination", "hallucinations"),
         new ParticleMote("particle.spirit", HysteriaColor.Glow, false, "spirit", "spirits", "soul", "souls", "wraith", "wraiths"),
+        new ParticleWhisper("particle.scrawl", HysteriaColor.Glow, HysteriaColor.Vignette, HysteriaScrawl.Phrases, "scrawl", "scrawls", "scribble", "scribbles"),
     };
 }
 

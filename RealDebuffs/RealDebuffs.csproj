@@ -17,6 +17,10 @@
     <EmbeddedResource Include="Gpu\Fx.hlsl" LogicalName="Fx.hlsl" />
     <EmbeddedResource Include="Gpu\Afflict.hlsl" LogicalName="Afflict.hlsl" />
     <EmbeddedResource Include="Gpu\Tentacle.hlsl" LogicalName="Tentacle.hlsl" />
+    <EmbeddedResource Include="Gpu\Flood.hlsl" LogicalName="Flood.hlsl" />
+    <EmbeddedResource Include="Gpu\Chain.hlsl" LogicalName="Chain.hlsl" />
+    <EmbeddedResource Include="Gpu\Rope.hlsl" LogicalName="Rope.hlsl" />
+    <EmbeddedResource Include="Gpu\Shade.hlsl" LogicalName="Shade.hlsl" />
   </ItemGroup>
 
   <ItemGroup>

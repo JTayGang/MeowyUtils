@@ -94,17 +94,22 @@ public sealed class ConfigWindow : Window
             "Uses a deeper game hook to block chat while silenced. Disable it first if a game update " +
             "causes issues; visual effects are unaffected.");
 
-        bool pose = _config.PoseCharacter;
-        if (ImGui.Checkbox("Disease's tentacles pull at your character", ref pose)) { _config.PoseCharacter = pose; changed = true; }
+        bool soak = _config.SoakCharacter;
+        if (ImGui.Checkbox("Dropsy and Misery soak your character", ref soak)) { _config.SoakCharacter = soak; changed = true; }
         ImGui.TextWrapped(
-            "Bends your character's arms, legs and body while something has hold of them, and lifts you off the ground. It is only drawn that way: " +
+            "Gives your character the game's own wet look while they last, the way Glamourer's wetness does. Only you see it.");
+
+        bool pose = _config.PoseCharacter;
+        if (ImGui.Checkbox("Disease, Hysteria, Heavy and Bind pull at your character", ref pose)) { _config.PoseCharacter = pose; changed = true; }
+        ImGui.TextWrapped(
+            "Bends your character's arms, legs and body while tentacles, chains or ropes have hold of them; Disease and Bind also lift you off the ground. It is only drawn that way: " +
             "where you really stand doesn't change. Turn it off if a game update or another posing plugin causes issues.");
 
         bool hold = _config.HoldMovement;
-        if (ImGui.Checkbox("Disease's tentacles hold you back", ref hold)) { _config.HoldMovement = hold; changed = true; }
+        if (ImGui.Checkbox("Disease, Hysteria, Heavy and Bind hold you back", ref hold)) { _config.HoldMovement = hold; changed = true; }
         ImGui.TextWrapped(
-            "While one has hold of you, you can only walk, and can't jump. While they lift you, you can't move, jump or turn. " +
-            "If the debuff ends while they hold you, they hang on for almost 30 seconds more. In combat your controls are always left alone.");
+            "While a tentacle or chain has hold of you, you can only walk, and can't jump. Heavy's chain keeps you in a circle round its pin until the debuff ends. While tentacles or one of Bind's snares lift you, you can't move, jump or turn. " +
+            "If Disease or Bind ends while they hold you, they hang on for almost 30 seconds more. In combat your controls are always left alone.");
 
         if (pose)
         {

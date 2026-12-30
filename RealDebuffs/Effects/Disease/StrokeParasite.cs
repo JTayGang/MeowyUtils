@@ -135,7 +135,7 @@ public sealed class StrokeParasite : IStrokeMaterial, ICoatLayeredHost, ICoatSur
         }
         uint tint = s.ColorOverride is { } o ? Pack(o.X, o.Y, o.Z) : 0xFFFFFFFF;
         fx.Tentacle(_at, _thick, _belly, true, alpha, 1f, s.Agitation, 0f, tint, s.ColorOverride.HasValue, slime, slimed, s.Seed, 1.2f * px);
-        fx.PlaceTentacles();
+        fx.PlaceMeshes();
     }
 
     // Without the Fx layer, the older look. This packs the body's cross-sections, the cups' places and the coat's film for Gpu3D.hlsl.

@@ -1,9 +1,45 @@
 namespace RealDebuffs.Effects;
 
+/// The storm: when lightning last lit the clouds, and from which way.
+internal sealed class MiseryState : AfflictionState
+{
+    public int Strike = -1;
+    public Vector2 From = Vector2.UnitY;
+    /// Which way the bolt of this one runs; 0 when only the clouds light up.
+    public float Bolt;
+}
+
 public sealed class MiseryEffect : AfflictionEffect
 {
-    public MiseryEffect() : base(DebuffKind.Misery, "Misery", "Your own weather: cold rain falls through the world, the ground turns slick and ripples, the light goes slate, and drops run down your sight.",
+    public MiseryEffect() : base(DebuffKind.Misery, "Misery", "Your own weather: cold rain falls through the world, the ground turns slick and ripples, the light goes slate, lightning glows far off, and drops run down your sight.",
         PaintOrder.Misery, "Misery", ["misery", "miserable", "despair", "sorrow"], "region.cold-rain", vignette: 0xFF241810, thickness: 0.28f, strength: 0.55f) { }
+
+    private protected override bool Soaks => true;
+    private protected override AfflictionState CreateState() => new MiseryState();
+
+    const float Every = 21f;     // one in each stretch this long, at no regular time
+
+    /// Lightning far away: a soft swell, and mostly a weaker one on its heels. The scene's limiter has the last word on how bright (FlashLimiter).
+    private protected override float FlashAt(AfflictionState state)
+    {
+        var s = (MiseryState)state;
+        int n = (int)(s.Age / Every), seed = unchecked(s.Seed + n * 7753);
+        float t = s.Age - n * Every - (n == 0 ? 4f + 4f * Hash01(seed) : 2f + 16f * Hash01(seed));
+        if (t is < 0f or > 2.5f) return 0f;
+        if (s.Strike != n)
+        {
+            // mostly somewhere ahead, where it is seen
+            s.Strike = n;
+            var ahead = s.World is { HasCamera: true } w ? w.Forward : Vector3.UnitZ;
+            float a = Atan2(ahead.Z, ahead.X) + (Hash01(seed + 1) - 0.5f) * 2.2f;
+            s.From = new(Cos(a), Sin(a));
+            s.Bolt = Hash01(seed + 2) < 0.45f ? 0.05f + 0.9f * Hash01(seed + 3) : 0f;
+        }
+        float again = Hash01(seed + 4) < 0.7f ? 0.35f + 0.3f * Hash01(seed + 5) : 0f;
+        return 0.085f * (0.65f + 0.35f * Hash01(seed + 6)) * (Swell(t) + again * Swell(t - 0.45f - 0.25f * Hash01(seed + 7))) * (1f - s.Leave);
+
+        static float Swell(float t) => t <= 0f ? 0f : Smooth(Saturate(t / 0.12f)) * Exp(-Max(t - 0.12f, 0f) / 0.24f);
+    }
 }
 
 internal sealed class RegionColdRain : AfflictionLook
@@ -15,20 +51,31 @@ internal sealed class RegionColdRain : AfflictionLook
     {
         float age = s.Age, k = body.Scale;
         float arrive = Smooth(Saturate(age / 1.4f)), soaked = Smooth(Saturate(age / 4f));
-        Vector2 wind = new(1.5f + 0.5f * Sin(age * 0.37f), 0.7f);
+        // the wind sways; what it has carried a drop so far is its sum, so that a drop always moves the way it is drawn
+        Vector2 wind = new(1.5f + 0.5f * Sin(age * 0.37f), 0.7f), carried = new(1.5f * age + 0.5f / 0.37f * (1f - Cos(age * 0.37f)), 0.7f * age);
+        var storm = (MiseryState)s;
         fx.World(FxWorld.Rain, a, Vector2.Zero, s.Size, color: Rgb(s, 255, 255, 255),
-                 d3: new(wind.X, wind.Y, 0f, arrive), d4: new(arrive, soaked, 8.6f, 0f));
+                 d3: new(0f, 0f, 0f, arrive), d4: new(0f, soaked, 0f, 0f), d5: new(storm.From, s.Flash, storm.Bolt));
+        fx.Downpour(a, arrive, wind, carried, 8.6f, age, s.Flash, Rgb(s, 255, 255, 255), s.Seed);
 
-        // drops bursting on your head and shoulders
-        for (int i = 0; i < (s.FirstPerson ? 0 : 26); i++)
+        // drops breaking on your head, shoulders and arms: each throws off two or three hairs of water that arc away and are gone
+        for (int i = 0; i < (s.FirstPerson ? 0 : 23); i++)
         {
-            float u = Life(s, i, 0.34f + 0.2f * Hash01(i * 19), out int seed);
-            Vector3 root = body[(i % 4) switch { 0 => Joint.Head, 1 => Joint.ShoulderL, 2 => Joint.ShoulderR, _ => Joint.Chest }];
-            Vector3 top = root + new Vector3((Hash01(seed) - 0.5f) * 0.16f * k, (i % 4 == 0 ? 0.11f : 0.07f) * k, (Hash01(seed + 1) - 0.5f) * 0.16f * k);
-            Vector3 v = Scatter(seed + 2) * 0.55f; v.Y = Abs(v.Y) * 0.8f + 0.3f;
-            float t = u * 0.16f;
-            Vector3 p = top + (v * t + new Vector3(0f, -4.9f * t * t, 0f)) * k;
-            fx.Spark(FxSpark.Mote, p, p, 0.0055f * k, 0.0055f * k, Raw(196, 214, 236, a * soaked * (1f - u) * 0.9f), 1.0f, seed, glow: 1.6f, minPx: 0.8f);
+            float seconds = 0.40f + 0.35f * Hash01(i * 19), t = Life(s, i, seconds, out int seed) * seconds;
+            const float Flight = 0.16f;
+            if (t >= Flight) continue;
+            Vector3 n = Scatter(seed); n.Y = 0.55f + 0.45f * Abs(n.Y); n = Vector3.Normalize(n);
+            bool left = (i & 1) == 0;
+            Vector3 hit = i % 3 == 0
+                ? body[Joint.Head] + new Vector3(0f, 0.05f * k, 0f) + n * (0.135f * k)
+                : Vector3.Lerp(body[left ? Joint.ShoulderL : Joint.ShoulderR], body[left ? Joint.ElbowL : Joint.ElbowR], 0.6f * Hash01(seed + 3)) + n * (0.075f * k);
+            for (int j = 0; j < (Hash01(seed + 4) < 0.4f ? 3 : 2); j++)
+            {
+                Vector3 way = n * (0.9f + 0.7f * Hash01(seed + 11 + j)) + Scatter(seed + 21 + j * 5) * 0.65f + new Vector3(wind.X, 0f, wind.Y) * 0.12f;
+                Vector3 At(float at) => hit + (way * at + new Vector3(0f, -4.9f * at * at, 0f)) * k;
+                float gone = t / Flight;
+                fx.Spark(FxSpark.Spatter, At(Max(0f, t - 0.042f)), At(t), 0.0005f * k, 0.0010f * k, Raw(188, 204, 224, a * soaked * (1f - gone * gone) * 0.75f), 0.9f, seed + j, minPx: 0.6f, softness: 0.12f);
+            }
         }
         Glass(fx, s, a, 0.70f);
     }
@@ -43,6 +90,7 @@ internal sealed class RegionColdRain : AfflictionLook
         float arrive = Smooth(Saturate(age / 1.5f));
         fx.Drain(a, 0.55f * arrive, 0.2f);
         fx.Full(FxScreen.Wash, Rgb(s, 28, 36, 48), a * 0.26f * arrive);
+        if (s.Flash > 0f) fx.Full(FxScreen.Wash, Raw(206, 222, 255), s.Flash);
         Vector2 fall = new(-0.14f, 0.99f);
         for (int i = 0; i < 240; i++)
         {

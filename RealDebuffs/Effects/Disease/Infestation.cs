@@ -8,8 +8,17 @@ namespace RealDebuffs.Effects.Framework.Materials;
 /// another that comes up beneath the limb. When the debuff ends no more come up, and those there are linger, going back under one after another;
 /// whoever they hold just then stays held until the last moment.
 /// It says what it has hold of in EffectScene.Hold, which the host may pose the character by. RegionInfestation draws it.
-internal sealed class Infestation : IRegionState
+/// With hands (Hysteria) they are the arms of shadows coming out of blots: they take the legs first, and hold whoever they have down on the ground.
+internal sealed class Infestation(bool hands = false) : IRegionState
 {
+    readonly bool _hands = hands;
+    /// The limbs of which one must be held before they can do that, and the one after which there is no more to do.
+    int Needs => _hands ? 12 : 3;
+    HoldTake Taken => _hands ? HoldTake.Pin : HoldTake.Lift;
+    /// How far the eyes in the blots and the palms are open, 0..1: the effect's to say.
+    public float Eyes = 1f;
+    /// Some have hold of them now, and keep them down or up.
+    public bool Has => _take != HoldTake.Haul;
     /// Yalms: one nest to a square of ground this wide, out to this far from the character.
     const float Cell = 2.25f, Far = 11f;
     /// Full-grown arms at a time, and how near the character must come for one to burst up, and how far off it gives up again.
@@ -20,6 +29,9 @@ internal sealed class Infestation : IRegionState
     const float LonelyFor = 1.4f;
     /// How far into its going away everything lets go of whoever is still held.
     const float LastHold = 0.92f;
+    /// Arms of Hysteria's that stand about farther off, out to so far, long before anyone comes near; and past where they go under again.
+    const int MostAfar = 9;
+    const float Afar = 9f, BeyondAfar = 10.5f;
     const float Near = 3.1f, Beyond = 4.8f, TooNear = 0.75f;
     /// Round the spot where the debuff struck there are no holes for this far, which is farther than an arm can grab; and whoever keeps within Still of it
     /// is not grabbed at all. The holes at the rim stir all the same (NearRim, BeyondRim in place of Near and Beyond).
@@ -37,7 +49,7 @@ internal sealed class Infestation : IRegionState
         public readonly Feeler Arm = new();
     }
 
-    readonly Nest[] _nests = new Nest[MostNests];
+    readonly Nest[] _nests = Make(hands);
     readonly List<Rope> _ropes = new();
     readonly int[] _firsts = new int[1];
     readonly TentacleBodyShape _shape = new();
@@ -57,13 +69,13 @@ internal sealed class Infestation : IRegionState
     // being lifted, or dragged down
     HoldTake _take;
     int _choice, _takes;
-    float _nextStrike, _ripe, _takeEnds, _nextTake, _breather, _liftedAt;
+    float _nextAfar, _nextStrike, _ripe, _takeEnds, _nextTake, _breather, _liftedAt;
     bool _wasLeaving;
     int _reliefs;
     float _lonely, _summoned;
     readonly float[] _limbRests = new float[Prey.Limbs];
 
-    public Infestation() { for (int i = 0; i < _nests.Length; i++) _nests[i] = new(); }
+    static Nest[] Make(bool hands) { var all = new Nest[MostNests]; for (int i = 0; i < all.Length; i++) { all[i] = new(); all[i].Arm.Hand = hands; } return all; }
 
     /// strength 0..1 of the debuff, which is how hard they pull.
     public void Update(EffectScene scene, in CastFrame f, WorldAura aura, float strength)
@@ -72,7 +84,7 @@ internal sealed class Infestation : IRegionState
         if (f.Fresh || Vector3.Distance(aura.Root, _root) > 30f)
         {
             _seed = f.Seed; _since = f.Age; _fast = 0f;
-            _take = HoldTake.Haul; _ripe = 0f; _takes = 0; _breather = _nextStrike = 0f; _nextTake = f.Age + 2.5f; _wasLeaving = false; _reliefs = 0; _lonely = 0f; _summoned = -9f;
+            _take = HoldTake.Haul; _ripe = 0f; _takes = 0; _breather = _nextStrike = _nextAfar = 0f; _nextTake = f.Age + 2.5f; _wasLeaving = false; _reliefs = 0; _lonely = 0f; _summoned = _fetched = -9f;
             Array.Clear(_limbRests); _leapt = 9f;
             foreach (var n in _nests) n.On = false;
             Array.Clear(_prey.Holder);
@@ -113,14 +125,15 @@ internal sealed class Infestation : IRegionState
         Elbowroom.Part(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_ropes), f.Dt);
         foreach (Nest n in _nests) if (n.On) n.Arm.Settle(f.Dt, _prey);
 
-        // what they have hold of
+        // what they have hold of; lifted, they alone have
+        if (_take != HoldTake.Haul) Array.Clear(scene.Hold.Limbs);
         for (int i = 0; i < Prey.Limbs; i++)
             if (_prey.Holder[i] is { Holding: true } h) scene.Hold.Limbs[i] = new LimbPull { Held = true, Pull = h.Pull, Root = h.Root };
         scene.Hold.Strength = strength;
         scene.Hold.Balance = 1f - 0.7f * aura.Hurry;    // a runner's arms are busy
         scene.Hold.Take = _take; scene.Hold.Choice = _choice;
-        scene.Hold.Slows = scene.Hold.Any;
-        scene.Hold.Stops = _take != HoldTake.Haul || !f.Leaving && _ripe > 0.35f && f.Age > _nextTake;
+        scene.Hold.Slows |= scene.Hold.Any;
+        scene.Hold.Stops |= _take != HoldTake.Haul || !f.Leaving && _ripe > 0.35f && f.Age > _nextTake;
     }
 
     /// Where a runner will be; a jump's rise and fall is not on the way there.
@@ -133,6 +146,34 @@ internal sealed class Infestation : IRegionState
         return _aloft && Abs(y - _aura.Root.Y) < 1e-3f ? _root.Y : y;
     }
 
+    int _had, _nextOf = int.MinValue, _nextHad, _next;      // which pins there have been, kept from one cast to the next
+    /// How they will be laid out next: every way comes round before any does again.
+    int Next()
+    {
+        int from = (_seed + (_takes + 1) * 6151) & 0xFFFF;
+        if (from != _nextOf || _had != _nextHad) { _nextOf = from; _nextHad = _had; _next = Posture.Fresh(from, _had); }
+        return _next;
+    }
+
+    /// The ways they have been lifted so far, a bit for each of Posture.All.
+    int _lifted;
+
+    /// How they will be lifted by these limbs: every way that suits them comes round before any does again.
+    int Lifting(int from, int mask)
+    {
+        for (int round = 0; round < 2; round++)
+        {
+            for (int k = 0; k < 64; k++)
+            {
+                int choice = from + k * 6151 & 0xFFFF, way = 1 << Array.IndexOf(Posture.All, Posture.Pick(HoldStyle.Suspend, mask, choice));
+                if ((_lifted & way) == 0) { _lifted |= way; return choice; }
+            }
+            // all of them had: from the start, for these limbs
+            for (int i = 0; i < Posture.All.Length; i++) if (Posture.All[i].Suits(mask)) _lifted &= ~(1 << i);
+        }
+        return from;
+    }
+
     /// Two limbs held for a while are enough to take someone off their feet. It lasts some ten seconds, or until they run; then all let go at once and rest.
     void Take(float dt, float speed)
     {
@@ -142,15 +183,18 @@ internal sealed class Infestation : IRegionState
         float now = _f.Age;
         if (_take == HoldTake.Haul)
         {
-            _ripe = held >= 2 && (mask & 3) != 0 && speed < 3f && !_f.Leaving ? _ripe + dt * (held > 2 ? 1.6f : 1f) : 0f;
-            if (_ripe > 0.9f && now > _nextTake && !_aloft)
+            // hands have settled on how they will lay someone out, and take hold of just the limbs that needs
+            int next = _hands ? Next() : 0, want = _hands ? Posture.Wanted(next) : 0; _prey.Sought = _hands ? want : 15;
+            _ripe = held >= 2 && (mask & Needs) != 0 && speed < 3f && !_f.Leaving ? _ripe + dt * (held > 2 ? 1.6f : 1f) : 0f;
+            if (_ripe > (!_hands ? 0.9f : (mask & want) == want ? 0.55f : 3.4f) && now > _nextTake && !_aloft)
             {
                 int s = _seed + ++_takes * 6151;
-                _take = HoldTake.Lift; _liftedAt = now;
-                _choice = s & 0xFFFF; _takeEnds = now + HashRange(s + 1, 11f, 16f);
+                if (_hands) { int pin = 1 << Posture.PinOf(next); _had |= pin; if (_had == (1 << Posture.Pins.Length) - 1) _had = pin; }
+                _take = Taken; _liftedAt = now;
+                _choice = _hands ? next : Lifting(s & 0xFFFF, mask); _takeEnds = now + HashRange(s + 1, 11f, 16f);
             }
         }
-        else if ((_f.Leaving ? _f.Leave > LastHold : now > _takeEnds) || held < 2 || (mask & 3) == 0 || _fast > 0.3f)
+        else if ((_f.Leaving ? _f.Leave > LastHold : now > _takeEnds) || held < 2 || (mask & Needs) == 0 || _fast > 0.3f)
         {
             _take = HoldTake.Haul; _ripe = 0f; _prey.Drop = true; _breather = now + 5.8f;      // it lies there, and gets up
             _nextTake = now + HashRange(_seed + _takes * 71, 8.5f, 12f);
@@ -200,7 +244,8 @@ internal sealed class Infestation : IRegionState
     /// Someone lifted by a tentacle rooted far off to the side gets another beneath that limb, which wraps on before the far one lets go.
     void Relieve()
     {
-        if (_take != HoldTake.Lift || _f.Age < _liftedAt + ReliefAfter || _f.Leave > 0.75f)
+        if (_hands && _take == HoldTake.Haul) Fetch();
+        if (_take != Taken || _f.Age < _liftedAt + (_hands ? 1.7f : ReliefAfter) || _f.Leave > 0.75f)
         {
             foreach (var n in _nests) if (n.On && n.Arm.Relieving && _f.Age > _summoned + 2.5f) n.Arm.Shrink();
             Summon();
@@ -208,6 +253,7 @@ internal sealed class Infestation : IRegionState
         }
         int under = 0;
         foreach (var n in _nests) if (n.On && n.Arm.Relieving) under++;
+        if (_hands) { if (under < 2) Neaten(); return; }
         if (under >= MostRelief) return;
         int limb = -1; float farthest = Stretched;
         for (int i = 0; i < Prey.Limbs; i++)
@@ -228,15 +274,61 @@ internal sealed class Infestation : IRegionState
         free.Arm.Relieve(limb, _f.Age);
     }
 
+    /// Once someone is down, a hand whose arm lies across them, or comes from the wrong side of the limb it holds, is relieved by one that comes up just outside it.
+    void Neaten()
+    {
+        int limb = -1; float worst = 0.30f;
+        for (int i = 0; i < Prey.Limbs; i++)
+        {
+            if (_f.Age < _limbRests[i] || _prey.Holder[i] is not { Holding: true } h) continue;
+            float bad = Awkward(i, h.Root); if (bad > worst) { worst = bad; limb = i; }
+        }
+        if (limb < 0) return;
+        _limbRests[limb] = _f.Age + 2.5f;
+        Nest? free = null; foreach (var n in _nests) if (!n.On) { free = n; break; }
+        if (free == null || Beneath(limb, _prey.Holder[limb]!.Root) is not { } foot || Awkward(limb, foot) > worst - 0.2f) return;
+        _reliefs++;
+        Plant(free, int.MinValue + _reliefs, 0, foot, (_seed + _reliefs * 9173) | 1, _f.Age);
+        free.Arm.Relieve(limb, _f.Age);
+    }
+
+    /// How badly an arm rooted there would hold that limb: through the body, across it, or from far off.
+    float Awkward(int limb, Vector3 foot)
+    {
+        Vector3 at = Vector3.Lerp(_prey.From[limb], _prey.To[limb], 0.7f), middle = (_joints[(int)BodyJoint.Pelvis] + _joints[(int)BodyJoint.Chest]) * 0.5f, off = foot - at, out_ = at - middle; off.Y = out_.Y = 0f;
+        Vector3 p1 = foot + new Vector3(0f, 0.6f, 0f), p2 = at + TentaclePoseMath.NormalizeOr(off, Vector3.UnitX) * 0.15f + new Vector3(0f, 0.25f, 0f), last = foot; float through = 0f;
+        for (int i = 1; i <= 10; i++) { Vector3 next = TentaclePoseMath.CubicBezier(foot, p1, p2, at, i / 10f); through += _shape.Penetration(last, next, 0.03f, limb); last = next; }
+        float inner = Max(0f, -Vector3.Dot(TentaclePoseMath.NormalizeOr(off, Vector3.Zero), TentaclePoseMath.NormalizeOr(out_, Vector3.Zero)));
+        return 5f * through + 0.5f * inner + 0.35f * Max(0f, off.Length() - 0.85f);
+    }
+
+    /// Someone hands have hold of is held fast; what the pin they settled on still wants, another comes up for, one after the other.
+    void Fetch()
+    {
+        if (_ripe <= 0.05f || _f.Leaving || _f.Age < _fetched + 0.24f) return;
+        int coming = 0; foreach (var n in _nests) if (n.On && n.Arm.Relieving) coming |= 1 << n.Arm.Ordered;
+        Nest? free = null; foreach (var n in _nests) if (!n.On) { free = n; break; }
+        for (int i = 0; i < Prey.Limbs && free != null; i++)
+        {
+            int limb = (i + 2) % Prey.Limbs;
+            if ((_prey.Sought >> limb & 1) == 0 || _prey.Holder[limb] != null || (coming >> limb & 1) != 0 || Beneath(limb, _root + _prey.Forward) is not { } foot) continue;
+            _fetched = _summoned = _f.Age; _reliefs++;
+            Plant(free, int.MinValue + _reliefs, 0, foot, (_seed + _reliefs * 9173) | 1, _f.Age);
+            free.Arm.Relieve(limb, _f.Age);
+            return;
+        }
+    }
+    float _fetched;
+
     /// One or two that cannot lift someone by themselves, with nothing else in reach, are joined by another that comes up beneath a free limb.
     void Summon()
     {
         int held = 0; bool arm = false;
-        for (int i = 0; i < Prey.Limbs; i++) if (_prey.Holder[i] is { Holding: true }) { held++; arm |= i < 2; }
+        for (int i = 0; i < Prey.Limbs; i++) if (_prey.Holder[i] is { Holding: true }) { held++; arm |= (Needs >> i & 1) != 0; }
         _lonely = _take == HoldTake.Haul && !_safe && !_f.Leaving && !_aloft && !_prey.Running && _f.Age > _nextTake && (held < 2 || !arm) ? _lonely + _f.Dt : 0f;
         if (_lonely < LonelyFor || _f.Age < _summoned + 2.5f) return;
         int limb = -1;
-        for (int i = 0; i < Prey.Limbs && limb < 0; i++) if (_prey.Holder[i] == null) limb = i;
+        for (int k = 0; k < Prey.Limbs && limb < 0; k++) { int i = _hands ? (k + 2) % Prey.Limbs : k; if (_prey.Holder[i] == null) limb = i; }
         Nest? free = null;
         foreach (var n in _nests) if (!n.On) { free = n; break; }
         Vector3 on = _way * 0.8f;       // where a walker will have got to
@@ -285,7 +377,7 @@ internal sealed class Infestation : IRegionState
     /// Out of the nearest holes within reach they come, as many as may be out at once; the ones left behind go back under.
     void Rouse()
     {
-        int big = 0;
+        int big = 0, afar = 0; float near = _safe ? NearRim : Near;
         // a runner is met by what is ahead
         Vector3 soon = Vector3.Lerp(_root, Ahead, 0.55f);
         Vector3 eye = _aura.View.Eye - _root; eye.Y = 0f;
@@ -294,10 +386,11 @@ internal sealed class Infestation : IRegionState
         {
             if (!n.On) continue;
             float d = Min(Flat(n.Foot, _root), Flat(n.Foot, soon));
-            n.Bored = d > (_safe ? BeyondRim : Beyond) ? n.Bored + _f.Dt : 0f;
+            n.Bored = d > (_hands ? BeyondAfar : _safe ? BeyondRim : Beyond) ? n.Bored + _f.Dt : 0f;
             if (_prey.Running && !n.Arm.Holding && Vector3.Dot(n.Foot - _root, _way) < -1.5f * _way.Length()) n.Bored = 1f;      // run past
             if (n.Bored > 0.35f) n.Arm.Shrink();
-            if (n.Arm.Big || n.Arm.Grown > 0.6f) big++;     // one sliding back under makes room for the next
+            if (!(n.Arm.Big || n.Arm.Grown > 0.6f)) continue;
+            if (_hands && d > near && !n.Arm.Holding) afar++; else big++;     // one sliding back under makes room for the next
         }
         if (_prey.Running && !_f.Leaving && _prey.Free > 0) Waylay();
         while (big < MostBig && !_f.Leaving && _f.Age > _since + 0.9f)
@@ -314,6 +407,20 @@ internal sealed class Infestation : IRegionState
             next.Swell(1f - 0.5f * _aura.Hurry); big++;
             if (!next.Big) break;
         }
+        if (!_hands || afar >= MostAfar || _f.Leaving || _f.Age < _nextAfar) return;
+        // one at a time, and any of those in sight rather than the nearest
+        Feeler? far = null; float best = 0f; Vector3 look = _aura.View.Forward;
+        foreach (var n in _nests)
+        {
+            if (!n.On || n.Left > 0f || !n.Arm.Rested || Abs(n.Foot.Y - _root.Y) > 3f) continue;
+            float d = Min(Flat(n.Foot, _root), Flat(n.Foot, soon));
+            if (d <= near || d > Afar || Vector3.Dot(n.Foot - _root, eye) > 0.70f * Flat(n.Foot, _root)) continue;
+            if (_prey.Running && Vector3.Dot(n.Foot - _root, _way) < 0f) continue;
+            Vector3 from = n.Foot - _aura.View.Eye; float score = Hash01(n.Seed + 27) + (Vector3.Dot(from, look) > 0.6f * from.Length() ? 1f : 0.01f);
+            if (score > best) { best = score; far = n.Arm; }
+        }
+        if (far == null) return;
+        far.Swell(1.1f); _nextAfar = _f.Age + (_prey.Running ? 0.10f : HashRange(_seed + (int)(_f.Age * 10f), 0.12f, 0.45f));
     }
 
     /// Someone running would be past before one could rise and look about: the hole they are about to pass closest to strikes, timed to meet them.
@@ -343,7 +450,7 @@ internal sealed class Infestation : IRegionState
         _prey.Speed = speed; _prey.Velocity = _way; _prey.Leaping = _leapt < 0.9f; _prey.Running = _fast > 0.25f;
         _prey.Taken = 0;
         for (int i = 0; i < Prey.Limbs; i++) { if (_prey.Holder[i] is { After: var a } && a != i) _prey.Holder[i] = null; if (_prey.Holder[i] != null) _prey.Taken++; }
-        _prey.Armed = _prey.Holder[0] != null || _prey.Holder[1] != null;
+        _prey.Armed = _prey.Holder[0] != null || _prey.Holder[1] != null; _prey.Legged = _prey.Holder[2] != null || _prey.Holder[3] != null;
         // resting between two lifts only one goes on tugging, so that one can walk away
         int most = _f.Age < _breather || _safe ? 0 : _f.Leaving ? _f.Leave < 0.5f ? 1 : 0 : _take == HoldTake.Haul && _takes > 0 && _f.Age < _nextTake - 0.8f ? 1 : Prey.Limbs;
         _prey.Free = most - _prey.Taken;
@@ -366,7 +473,66 @@ internal sealed class Infestation : IRegionState
         At(BodyJoint.KneeL, b[Joint.KneeL]); At(BodyJoint.KneeR, b[Joint.KneeR]);
         At(BodyJoint.AnkleL, b[Joint.FootL]); At(BodyJoint.AnkleR, b[Joint.FootR]);
         At(BodyJoint.ToeL, b[Joint.FootL] + b.Forward * (0.13f * s)); At(BodyJoint.ToeR, b[Joint.FootR] + b.Forward * (0.13f * s));
+        if (_hands)
+        {
+            // someone lying down has their hips and feet as their trunk is turned
+            Vector3 left = TentaclePoseMath.NormalizeOr(b[Joint.ShoulderL] - b[Joint.ShoulderR], b.Left), front = TentaclePoseMath.NormalizeOr(Vector3.Cross(left, b[Joint.Neck] - pelvis), b.Forward);
+            At(BodyJoint.HipL, pelvis + left * (0.085f * s)); At(BodyJoint.HipR, pelvis - left * (0.085f * s));
+            void Toe(BodyJoint j, Joint knee, Joint foot)
+            {
+                Vector3 shin = TentaclePoseMath.NormalizeOr(b[foot] - b[knee], -Vector3.UnitY), way = TentaclePoseMath.NormalizeOr(front - shin * Vector3.Dot(front, shin) + shin * 0.35f, b.Forward);
+                Vector3 toe = b[foot] + way * (0.13f * s); toe.Y = Max(toe.Y, _root.Y + 0.03f * s); At(j, toe);
+            }
+            Toe(BodyJoint.ToeL, Joint.KneeL, Joint.FootL); Toe(BodyJoint.ToeR, Joint.KneeR, Joint.FootR);
+        }
         _shape.Build(_joints, 1.1f);
+    }
+
+    /// As shadows: blots of ink with eyes in them, and out of some an arm.
+    public void RenderHands(float alpha, in MaterialContext ctx)
+    {
+        if (ctx.Gpu?.Fx is not { View: { } view } fx || _aura is not { On: true }) return;
+        float strength = _f.Leave < 0.999f ? Saturate(_f.Alpha / (1f - _f.Leave)) : 0f, a = strength * Saturate(alpha * ctx.Alpha), sink = 1f - Smooth(Saturate((_f.Leave - 0.94f) / 0.06f));
+        bool tinted = _f.Color.HasValue; uint tint = _f.Color is { } o ? Pack(o.X, o.Y, o.Z) : 0xFFFFFFFF;
+        float bearing = Atan2(view.Right.Z, view.Right.X);
+        foreach (var n in _nests)
+        {
+            if (!n.On || _f.Age < n.Born) continue;
+            float age = _f.Age - n.Born, shut = n.Left > 0f ? 1f - Smooth(Saturate((_f.Age - n.Left - 0.4f) / 0.6f)) : 1f, full = Smooth(Saturate(n.Arm.Grown * 1.6f));
+            float open = (1f - Exp(-age * 5f) * Cos(age * 9f)) * shut * sink, size = Lerp(0.34f, 0.44f, Hash01(n.Seed + 21)) * Lerp(1f, 1.35f, full);
+            // each opens its eye for a while, shuts it, and opens it again; none while an arm stands in it
+            float beat = _f.Age * HashRange(n.Seed + 22, 0.10f, 0.19f) + Hash01(n.Seed + 23), u = beat - Floor(beat), blink = Smooth(Saturate(u / 0.03f)) * (1f - Smooth(Saturate((u - 0.62f) / 0.03f))) * (1f - Exp(-Abs(u - 0.33f) * 60f));
+            Vector3 to = _root - n.Foot; Vector2 flat = new(to.X, to.Z), look = flat.LengthSquared() > 1e-4f ? Vector2.Normalize(flat) : default;
+            float c = Cos(bearing), s = Sin(bearing);
+            fx.ShadeBlot(n.Foot, size, a, Saturate(open), new(Hash01(n.Seed + 24) < 0.6f ? blink * Eyes * (1f - full) * Saturate(age - 0.8f) : 0f, look.X * c + look.Y * s, -look.X * s + look.Y * c, -bearing), n.Seed % 5, tint, tinted, n.Seed);
+        }
+        // the farthest arm first
+        _ropes.Clear(); Span<int> order = stackalloc int[MostNests]; Span<float> far = stackalloc float[MostNests]; int count = 0;
+        for (int i = 0; i < _nests.Length; i++)
+        {
+            var n = _nests[i]; if (!n.On || _f.Age < n.Born || n.Arm.Hidden) continue;
+            float d = Vector3.Distance(n.Arm.At(0.4f), view.Eye); int j = count++;
+            for (; j > 0 && far[j - 1] < d; j--) { far[j] = far[j - 1]; order[j] = order[j - 1]; }
+            far[j] = d; order[j] = i;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            var n = _nests[order[i]];
+            n.Arm.DrawHand(fx, a, tint, tinted, Hash01(n.Seed + 25) < 0.45f ? Eyes : 0f);
+        }
+        foreach (var n in _nests)
+        {
+            if (!n.On) continue;
+            // flakes of it thrown up as one comes out
+            float t = _f.Age - n.Arm.Burst; if (t is < 0f or > 1.5f) continue;
+            for (int i = 0; i < 12; i++)
+            {
+                int s = n.Seed + i * 53; float dir = Hash01(s) * Tau, up = HashRange(s + 2, 1.4f, 3.6f), out_ = HashRange(s + 1, 0.3f, 1.5f), drag = (1f - Exp(-t * 2.2f)) / 2.2f;
+                Vector3 at = n.Foot + new Vector3(Cos(dir) * (0.08f + out_ * drag), Max(0.01f, up * drag - 0.9f * t * t), Sin(dir) * (0.08f + out_ * drag));
+                if (!view.TryProject(at, fx.Screen, out var px, out float w) || w < 0.4f) continue;
+                fx.ShadeScrap(px, HashRange(s + 3, 0.018f, 0.050f) * view.PixelsAt(w, fx.Screen), dir + t * HashRange(s + 4, -7f, 7f), Cos(t * HashRange(s + 5, 4f, 9f) + dir), a * (1f - Smooth(Saturate((t - 0.9f) / 0.6f))), w, tint, tinted, s);
+            }
+        }
     }
 
     public void Render(float alpha, in MaterialContext ctx)
@@ -386,7 +552,7 @@ internal sealed class Infestation : IRegionState
             float age = _f.Age - n.Born, shut = n.Left > 0f ? 1f - Smooth(Saturate((_f.Age - n.Left - 0.5f) / 0.7f)) : 1f;
             fx.Burrow(n.Foot, thick * Lerp(1.35f, 2.35f, Smooth(Saturate(full * 1.6f))), a * sink * shut, Smooth(Saturate(age / 0.4f)) * (0.80f + 0.20f * full), (1f - Exp(-age / 1.6f)) * (0.70f + 0.30f * full), _firsts, tint, tinted, n.Seed);
         }
-        fx.PlaceTentacles();
+        fx.PlaceMeshes();
         foreach (var n in _nests)
             if (n.On) Debris(fx, n, n.Arm, a, tinted ? _f.Color : null);
     }
@@ -436,6 +602,14 @@ internal sealed class Infestation : IRegionState
             if (fall <= 0f) fx.Spark(FxSpark.Mote, at, tip, 0.003f, 0.004f, slime, 0.5f, s);
         }
     }
+}
+
+/// Draws an Infestation as shadows with hands; any other region is a plain wash of its tint.
+internal sealed class RegionHaunting : RegionMaterial<Infestation>
+{
+    public override string Name => "region.haunting";
+    protected override void Draw(Infestation state, in RegionPrimitive r, in MaterialContext ctx) => state.RenderHands(r.Alpha, in ctx);
+    protected override void DrawWithoutState(in RegionPrimitive r, in MaterialContext ctx) => FlatFill(in r, in ctx);
 }
 
 /// Draws an Infestation; any other region is a plain wash of its tint.

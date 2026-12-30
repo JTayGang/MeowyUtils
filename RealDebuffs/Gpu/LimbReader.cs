@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
@@ -9,6 +10,7 @@ namespace RealDebuffs.Gpu;
 
 /// Measures the character's forearms and shins as they are dressed, once each time it is asked to: which models are worn is noted at once, and the files
 /// (a mod's own ones too) are read and measured on a worker, a few milliseconds of its time. Nine radii a limb are kept, so using them costs nothing.
+/// The vertices themselves are handed to the poser (TakeWorn), which keeps the skin of whoever is pinned out of the floor with them.
 /// A limb whose models cannot be read, or that comes out another length than its bones are, stays null: the rounded shape is used for it.
 internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
 {
@@ -18,6 +20,10 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
     volatile LimbSkinProfile?[]? _found;
     volatile bool _busy;
     RaceDeformer? _deformer;
+
+    List<ModelVertex>? _worn;
+    /// What was last read, once: on the character's own race's skeleton as it was modelled.
+    public IReadOnlyList<ModelVertex>? TakeWorn() => Interlocked.Exchange(ref _worn, null);
 
     public LimbSkinProfile?[]? Found => _found;
     public string Status { get; private set; } = "not measured yet";
@@ -65,7 +71,7 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
 
         // a mod's file need not say which race it was made for: whichever makes the limbs the right length
         ushort own = (ushort)(race % 200 / 100 == 1 ? 101 : 201);
-        LimbSkinProfile?[]? best = null; int most = 0;
+        LimbSkinProfile?[]? best = null; int most = 0; List<ModelVertex>? worn = null;
         foreach (ushort unnamed in parts.Any(p => p.Made == 0) && race != own ? new[] { race, own } : [race])
         {
             var all = new List<ModelVertex>();
@@ -78,10 +84,10 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
             }
             var limbs = LimbGauge.Measure(all, length);
             int n = limbs.Count(l => l != null);
-            if (n > most) { most = n; best = limbs; }
+            if (n > most) { most = n; best = limbs; worn = all; }
         }
         for (int i = 0; best != null && i < best.Length; i++) best[i] = best[i]?.Thicker(girth[i]);
-        _found = best;
+        _found = best; Interlocked.Exchange(ref _worn, worn);
         static string Mm(LimbSkinProfile? p, float t) => p == null ? "rounded" : $"{p.Wide(t, 1f) * 2000f:0} mm";
         Status = best == null ? $"nothing usable in {parts.Count} of {paths.Count} models, using rounded shapes"
             : $"measured {most} of {best.Length} from {parts.Count} models (wrists {Mm(best[0], 1f)}, {Mm(best[1], 1f)}; ankles {Mm(best[2], 1f)}, {Mm(best[3], 1f)})";

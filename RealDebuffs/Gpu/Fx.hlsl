@@ -7,7 +7,7 @@ cbuffer FxFrame : register(b0)
     float4 Screen;   // layout width, height, 1/width, 1/height (pixels)
     float4 Misc;     // time, 1 if the scene was captured, first instance of this draw, layout pixels per target pixel
     float4 KeyDir;   // toward the light on screen (x right, y down, z to viewer), strength
-    float4 Misc2;    // fire row of Inst, frost texel size x, y, unused
+    float4 Misc2;    // fire row of Inst, frost texel size x, y, first texel of the water's header (Flood.hlsl)
 };
 
 Texture2D<float4> Inst     : register(t0);   // 1024 wide, six texels an instance

@@ -682,35 +682,26 @@ float4 Tar(float2 px, float alpha, float wet, float3 tint, float4 d3, float4 d4)
 
 // ---- Misery: rain that falls through the world, and a world that is wet with it ----
 
-float RainSheet(float3 rd, float surfaceDist, float layer, float2 wind, float speed, float pxAngle)
+// lightning far off behind the clouds: how bright the sky is that way, from where it stands (dir, in xz)
+float StormGlow(float3 r, float2 dir)
 {
-    float radius = layer < 0.5 ? 1.5 : layer < 1.5 ? 3.2 : layer < 2.5 ? 6.4 : layer < 3.5 ? 12.5 : 24.0;
-    float flat = length(rd.xz);
-    float t = radius / max(flat, 0.08);
-    if (t > surfaceDist || flat < 0.08) return 0.0;
-    float y = WEye.y + rd.y * t;
-    float around = atan2(rd.z, rd.x) / 6.28318531 + 0.5;
-    float columns = floor(6.28318531 * radius / (0.085 + 0.022 * layer));
-    // the slant: wind carries each drop sideways as it falls, seen along the cylinder
-    float2 tangent = float2(-rd.z, rd.x) / flat;
-    float slant = dot(wind, tangent) / speed;
-    float x = (around + y * slant / (6.28318531 * radius)) * columns;
-    float id = floor(x);
-    float wrapped = fmod(id + columns * 4.0, columns);
-    float h1 = H31(float3(wrapped, layer, 1.0)), h2 = H31(float3(wrapped, layer, 2.0));
-    float spacing = 0.9 + 0.8 * h2;
-    float v = (y + Misc.x * speed * (0.9 + 0.2 * h1)) / spacing + h1 * 17.0;
-    float row = floor(v), f = frac(v);
-    float h3 = H31(float3(wrapped, row, layer + 3.0));
-    if (h3 > 0.62) return 0.0;
-    float at = 0.18 + 0.64 * H31(float3(wrapped, row, layer + 5.0));
-    float dx = abs(frac(x) - at) * (6.28318531 * radius / columns);
-    float len = (0.20 + 0.30 * h3) / spacing;
-    float tail = smoothstep(0.0, len * 0.25, f) * smoothstep(len, len * 0.35, f);
-    float pixel = t * pxAngle;
-    float width = 0.0013 + 0.0006 * h2;
-    float line_ = saturate((width + pixel * 0.7 - dx) / max(pixel, 1e-4)) * saturate(width / pixel * 1.5 + 0.34);
-    return line_ * tail;
+    float2 flat = normalize(r.xz + 1e-5);
+    float low = smoothstep(-0.12, 0.10, r.y) * exp(-saturate(r.y) * 1.9);
+    float cloud = 0.35 + 1.3 * Noise4(r.xz / (max(r.y, 0.0) + 0.35) * 0.09).r;
+    return pow(saturate(dot(flat, dir) * 0.5 + 0.5), 7.0) * low * cloud;
+}
+// now and then the bolt itself, thin and distant, forking once
+float StormBolt(float3 r, float2 dir, float seed)
+{
+    float2 flat = normalize(r.xz + 1e-5);
+    if (seed <= 0.0 || r.y < 0.0 || r.y > 0.42 || dot(flat, dir) < 0.8) return 0.0;
+    float off = dir.x * flat.y - dir.y * flat.x, y = r.y;
+    float path = (Noise4(float2(y * 0.42, seed)).r - 0.5) * 0.22 + (Noise4(float2(y * 1.9, seed + 0.31)).g - 0.5) * 0.07;
+    float fork = path + (0.24 - y) * (0.35 + 0.4 * frac(seed * 7.3)) * (frac(seed * 3.7) < 0.5 ? -1.0 : 1.0) + (Noise4(float2(y * 2.3, seed + 0.63)).r - 0.5) * 0.06;
+    float a = abs(off - path), b = abs(off - fork), px = 1.6 / (CamR.w * Screen.y * 0.5);
+    float lit = saturate(1.6 - a / px) + exp(-a * 46.0) * 0.16;
+    if (y < 0.24) lit += (saturate(1.3 - b / px) * 0.55 + exp(-b * 60.0) * 0.07) * smoothstep(0.05, 0.16, y);
+    return lit * smoothstep(0.42, 0.30, y);
 }
 
 float3 RippleNormal(float2 xz, float rate, out float ring)
@@ -735,8 +726,8 @@ float3 RippleNormal(float2 xz, float rate, out float ring)
     return normalize(float3(-grad.x * 0.55, 1.0, -grad.y * 0.55));
 }
 
-// d3: wind xz, seed, grade. d4: rain density, wetness, fall speed
-float4 Rain(float2 px, float alpha, float3 tint, float4 d3, float4 d4)
+// What the rain does to the world; the drops themselves are VSDownpour's. d3.w grade. d4.y wetness. d5: lightning: the way it stands xz, how bright, its bolt (0 none)
+float4 Rain(float2 px, float alpha, float4 d3, float4 d4, float4 d5)
 {
     float3 p;
     bool hit = SurfaceAt(px, p);
@@ -745,12 +736,20 @@ float4 Rain(float2 px, float alpha, float3 tint, float4 d3, float4 d4)
     float grade = d3.w, wet = d4.y;
     float3 col = Scene(px, 0.0);
 
-    float upward = 0.0;
+    float upward = 0.0, mirror = 0.0;
+    float3 n = float3(0, 1, 0), seen = rd;
     if (hit && dist < 55.0)
     {
-        float3 n = NormalAt(px, p);
+        n = NormalAt(px, p);
+        n = normalize(lerp(n, float3(0, 1, 0), smoothstep(0.970, 0.994, n.y)));       // level ground is level: depth is too coarse to say so, line by line
         upward = smoothstep(0.72, 0.90, n.y);
         float far = smoothstep(55.0, 28.0, dist);
+        // the character is soaked by the game itself (EffectScene.Soaked): nothing is painted on them
+        [branch] if (WBody.w > 0.0 && length(p - WBody.xyz - float3(0, WBody.w * 0.5, 0)) < WBody.w * 0.95)
+        {
+            float3 local;
+            wet *= smoothstep(0.03, 0.08, p.y < WBody.y + 0.04 ? 1.0 : BodyDist(p, local));
+        }
         if (upward > 0.0)
         {
             float pooled = smoothstep(0.50, 0.60, Fbm3(float3(p.xz * 0.55, 4.0)));
@@ -763,6 +762,7 @@ float4 Rain(float2 px, float alpha, float3 tint, float4 d3, float4 d4)
             col *= 1.0 - w * (0.26 + 0.22 * pooled);                           // wet stone is darker
             float gloss = saturate(fres * (0.55 + 0.9 * pooled)) * w;
             [branch] if (gloss > 0.035) col = lerp(col, Mirror(p, reflect(rd, nr)), gloss);
+            mirror = gloss; seen = reflect(rd, nr);
             col += ring * (0.05 + 0.10 * pooled) * w * float3(0.65, 0.75, 0.9);
             // crowns thrown up where drops land
             float2 g = floor(p.xz / 0.11);
@@ -788,15 +788,17 @@ float4 Rain(float2 px, float alpha, float3 tint, float4 d3, float4 d4)
     float haze = hit ? 1.0 - exp(-max(dist - 7.0, 0.0) * 0.022) : 0.62;
     col = lerp(col, float3(0.105, 0.132, 0.175) * (0.85 + 0.3 * Noise4(px / 700.0 + float2(Misc.x * 0.012, 0)).r), haze * 0.78 * grade);
 
-    // the rain: five sheets about the eye, each hidden by whatever stands nearer than it
-    float pxAngle = length(RayDir(px + float2(1, 0)) - rd);
-    float fall = d4.z;
-    float acc = 0.0;
-    [loop] for (int i = 0; i < 5; i++)
-        acc += RainSheet(rd, dist, float(i), d3.xy, fall, pxAngle) * (i == 0 ? 0.42 : i == 1 ? 0.50 : i == 2 ? 0.46 : i == 3 ? 0.38 : 0.28);
-    float middle = smoothstep(0.02, 0.30, length((px - Screen.xy * 0.5) / Screen.y));
-    float3 drop = lerp(float3(0.34, 0.42, 0.55), Scene(float2(px.x, px.y * 0.4), 5.0) * 1.3 + 0.18, 0.45);
-    col += drop * acc * d4.x * (0.55 + 0.45 * middle) * tint;
+    [branch] if (d5.z > 0.0005)
+    {
+        const float3 pale = float3(0.80, 0.88, 1.0);
+        if (hit)
+        {
+            float facing = saturate(dot(n, normalize(float3(d5.x, 0.55, d5.y)))), near = exp(-dist * 0.012);
+            col += (col * 5.5 + 0.10) * d5.z * (0.25 + 0.95 * facing) * near * pale;
+            col += StormGlow(seen, d5.xy) * mirror * d5.z * 6.0 * pale;
+        }
+        else col += (StormGlow(rd, d5.xy) * 5.0 + 0.35 + StormBolt(rd, d5.xy, d5.w) * 9.0) * d5.z * pale;
+    }
     float k = alpha;
     return float4(col * k, k);
 }
@@ -1178,7 +1180,7 @@ float4 PSTar(VA i) : SV_Target
 float4 PSRain(VA i) : SV_Target
 {
     if (Misc.y < 0.5 || WEye.w < 0.5) return 0;
-    return Rain(i.pos.xy * Misc.w, Row(i.inst, 0).y, Lin(Row(i.inst, 2).rgb), Row(i.inst, 3), Row(i.inst, 4));
+    return Rain(i.pos.xy * Misc.w, Row(i.inst, 0).y, Row(i.inst, 3), Row(i.inst, 4), Row(i.inst, 5));
 }
 float4 PSDust(VA i) : SV_Target
 {
@@ -1310,6 +1312,12 @@ float4 PSSpark(VS2 i) : SV_Target
         float fres = pow(1.0 - z, 3.0);
         float a = m * alpha;
         o = float4((col * (0.35 + 0.65 * saturate(dot(n, key))) + spec * intensity + fres * 0.09) * a, a);
+    }
+    else if (style == 6)   // spatter: a hair of water in flight from a to b, with no glow about it
+    {
+        float m = saturate(r - length(q) + 0.5) * smoothstep(0.0, 0.7, h) * alpha;
+        m *= lerp(0.45, 1.0, saturate(Luma(Scene(px, 6.0)) * 5.0));
+        o = float4(col * intensity, 0.35) * m;
     }
     else                   // ash: a thin flake that turns as it drifts
     {
@@ -1974,6 +1982,57 @@ float4 PSFlurry(VS2 i) : SV_Target
     float3 tint = lerp(float3(1, 1, 1), Lin(i.c.rgb) / max(Luma(Lin(i.c.rgb)), 0.05), 0.55 * i.c.a);
     float3 col = Shoulder(SnowLight(px) * tint * 1.05 + 0.02);
     return float4(col * m, m);
+}
+
+// Falling rain: three boxes of air about the eye, as the flurry's. A drop has a place in the world and falls along one line, and what is drawn is the
+// piece of that line it covers while the eye takes it in: so it leans and shortens as a real one does, wherever one looks.
+// d3 wind xz, fall speed, seed. d4 how thick it falls, seconds, lightning. d5 how far the wind has carried it xz
+static const uint DownpourEach = 9000;
+VS2 VSDownpour(uint id : SV_VertexID, uint inst : SV_InstanceID)
+{
+    VS2 o;
+    o.pos = float4(2, 2, 2, 1); o.a = o.b = o.c = o.d = 0;
+    float4 A = Row(inst, 0), D = Row(inst, 3), E = Row(inst, 4), F = Row(inst, 5);
+    uint n = id / 6, box = n / DownpourEach;
+    float2 q = Quad[id % 6];
+    float3 h = float3(H31(float3(n, D.w, 1.0)), H31(float3(n, D.w, 5.0)), H31(float3(n, D.w, 9.0)));
+    float hs = frac(h.x * 57.3 + h.y * 31.7), hl = frac(h.z * 91.1 + h.x * 13.9);
+    if (h.y * 0.999 > E.x || WEye.w < 0.5) return o;
+    float3 span = box == 0 ? float3(11, 9, 11) : box == 1 ? float3(24, 16, 24) : float3(50, 28, 50);
+    // no two fall quite alike: each has a pace and a slant of its own, and keeps them
+    float pace = 0.90 + 0.20 * hs;
+    float2 own = (float2(frac(h.x * 83.7 + h.z * 19.3), frac(h.y * 67.9 + h.x * 41.1)) - 0.5) * 2.6;
+    float3 way = float3(D.x + own.x, -D.z, D.y + own.y) * pace, gone = float3(F.x + own.x * E.y, -D.z * E.y, F.y + own.y * E.y) * pace;
+    float3 rel = frac(h.yzx * 7.31 + h) * span + gone - WEye.xyz;
+    rel -= span * floor(rel / span + 0.5);
+    float3 e = abs(rel) / span * 2.0;
+    float4 c0 = ClipOf(WEye.xyz + rel), c1 = ClipOf(WEye.xyz + rel - way * (0.026 + 0.022 * hl));   // where it is, and where it was
+    float w = min(c0.w, c1.w);
+    if (w < 0.6) return o;
+    float2 p0 = PxOf(c0), p1 = PxOf(c1), along = p1 - p0;
+    float len = length(along), most = Screen.y * 0.20;                          // one that falls past the eye is not a bar across the screen
+    along = len > 0.01 ? along / len : float2(0, -1);
+    len = min(len, most);
+    float r = (0.0011 + 0.0007 * h.z) * CamR.w * Screen.y * 0.5 / c0.w, drawn = max(r, 0.55 * Misc.w);
+    float fade = saturate((1.0 - max(e.x, max(e.y, e.z))) * 5.0) * smoothstep(0.7, 2.0, w) * saturate(r / drawn + 0.16);
+    if (fade < 0.01) return o;
+    float reach = drawn + 1.0, at = lerp(-reach, len + reach, q.x);
+    o.pos = ToClip(p0 + along * at + float2(-along.y, along.x) * (q.y * reach));
+    o.a = float4(q.y * reach, at, len, drawn);
+    o.b = float4(fade * A.y, c0.w, c1.w, E.z);
+    o.c = Row(inst, 2);
+    return o;
+}
+float4 PSDownpour(VS2 i) : SV_Target
+{
+    float2 px = i.pos.xy * Misc.w;
+    float u = saturate(i.a.y / max(i.a.z, 1.0)), over = i.a.y - clamp(i.a.y, 0.0, i.a.z);
+    float m = saturate(i.a.w - length(float2(i.a.x, over)) + 0.5) * smoothstep(1.0, 0.55, u) * smoothstep(-0.02, 0.12, u) * i.b.x;
+    m *= Seen(px, lerp(i.b.y, i.b.z, u), 0.06) * (0.60 + 0.40 * smoothstep(0.02, 0.30, length((px - Screen.xy * 0.5) / Screen.y)));
+    if (m < 0.003) discard;
+    float3 col = lerp(float3(0.34, 0.42, 0.55), Scene(float2(px.x, px.y * 0.4), 5.0) * 1.3 + 0.18, 0.45) * Lin(i.c.rgb) * (1.0 + i.b.w * 5.0);
+    col *= lerp(0.50, 1.0, saturate(Luma(Ambient(px)) * 5.0));                 // less of it shows in the dark
+    return float4(col * m * 0.40, m * 0.10);
 }
 
 // d3 foot, height of its tallest crystal. d4 how far it has come up, how many, snow on it, sideways shake. d5 lean x z, spread, seed. a.z: light running through it

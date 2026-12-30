@@ -14,6 +14,9 @@ namespace RealDebuffs.Posing;
 /// fast lets them neither move nor turn. It works on the player's own input, after the game has read it. Position, speed and collision are never written, and knockbacks,
 /// duty mechanics and other scripted movement go through. Facing is only ever written to put back what a right-mouse turn has just changed.
 ///
+/// Made fast to a place, they go where they like within its reach: at the end of it only the part of a step that leads farther out is taken away,
+/// so they slide round the circle and can always come back in.
+///
 /// Set says each frame what is wanted; without hearing from it for a moment (the game's UI is hidden, drawing stopped) everything is let go.
 /// Every part is hooked by itself, the first time it is needed, and lets input through if anything about it fails.
 ///
@@ -116,6 +119,10 @@ internal sealed unsafe class MovementGrip : IDisposable
     const double Silence = 0.3;
     readonly IObjectTable _objects;
     readonly IFramework _framework;
+    readonly IGameConfig _gameConfig;
+    Vector3 _tether, _at;           // the place, and where the character is
+    float _reach, _turned;          // 0: not tethered; which way the character faces
+    bool _tethered, _legacy;
     bool _slow, _stop, _walking, _walkedBefore;
     long _heardAt;
 
@@ -123,16 +130,17 @@ internal sealed unsafe class MovementGrip : IDisposable
     bool IsAvailable => _rmiWalkHook != null && _rmiFlyHook != null;
     public string Status { get; private set; } = "not used yet";
 
-    public MovementGrip(IGameInteropProvider interop, ISigScanner sigScanner, IObjectTable objects, IFramework framework, IPluginLog log)
+    public MovementGrip(IGameInteropProvider interop, ISigScanner sigScanner, IObjectTable objects, IFramework framework, IGameConfig gameConfig, IPluginLog log)
     {
+        _gameConfig = gameConfig;
         _interop = interop; _sigScanner = sigScanner; _objects = objects; _framework = framework; _log = log;
         _framework.Update += Tick;
     }
 
-    /// Once a frame. slow: they can only walk, and not jump. stop: they are held where they are.
-    public void Set(bool slow, bool stop)
+    /// Once a frame. slow: they can only walk, and not jump. stop: they are held where they are. reach: how far from tether they get, or 0.
+    public void Set(bool slow, bool stop, Vector3 tether = default, float reach = 0f)
     {
-        _slow = slow; _stop = stop;
+        _slow = slow; _stop = stop; _tether = tether; _reach = reach;
         _heardAt = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
@@ -148,12 +156,19 @@ internal sealed unsafe class MovementGrip : IDisposable
             Volatile.Write(ref _grounded, grounded ? 1 : 0);
             if (stopped || IsLocked) stopped = SetLocked(stopped) && stopped;
             if (stopped) KeepFacing(player!.Address);
+            bool tethered = heard && _reach > 0f && !stopped && EnsureHooks();
+            if (tethered)
+            {
+                _at = player!.Position; _turned = player.Rotation;
+                if (!_tethered) _legacy = _gameConfig.UiControl.TryGetUInt("MoveMode", out uint mode) && mode == 1;
+            }
+            _tethered = tethered;
             // held fast there is nothing to slow, and what they were doing before is theirs again
             Walk(heard && _slow && !stopped);
         }
         catch (Exception ex)
         {
-            Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0);
+            Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0); _tethered = false;
             try { Walk(false); } catch { }
             _log.Warning(ex, "RealDebuffs: holding the character's movement failed; it is let go.");
         }
@@ -362,7 +377,8 @@ internal sealed unsafe class MovementGrip : IDisposable
 
         if (additiveInput != 0 || sumLeft == null || sumForward == null || sumTurnLeft == null)
             return;
-        if (Volatile.Read(ref _lockActive) == 0)
+        bool locked = Volatile.Read(ref _lockActive) != 0;
+        if (!locked && !_tethered)
             return;
 
         try
@@ -373,6 +389,12 @@ internal sealed unsafe class MovementGrip : IDisposable
             if (_walkInputEnabled1 == null || _walkInputEnabled2 == null
                 || !_walkInputEnabled1(self) || !_walkInputEnabled2(self))
                 return;
+
+            if (!locked)
+            {
+                Tethered(ref *sumLeft, ref *sumForward);
+                return;
+            }
 
             *sumLeft = 0f;
             *sumForward = 0f;
@@ -385,6 +407,22 @@ internal sealed unsafe class MovementGrip : IDisposable
             // Fail open: never suppress input if a game-side predicate unexpectedly faults.
             _log.Warning(ex, "RealDebuffs: movement grip's ground-input check failed; passing input through.");
         }
+    }
+
+    /// Takes the way out of a step at the end of the tether. The input is relative to the way the character faces, or with legacy movement to the way the camera looks.
+    void Tethered(ref float left, ref float forward)
+    {
+        if (left == 0f && forward == 0f) return;
+        float facing = _turned;
+        if (_legacy)
+        {
+            var manager = FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager.Instance();
+            var camera = manager == null ? null : manager->GetActiveCamera();
+            if (camera == null) return;
+            Vector3 eye = camera->CameraBase.SceneCamera.Object.Position, to = camera->CameraBase.SceneCamera.LookAtVector;
+            facing = MathF.Atan2(to.X - eye.X, to.Z - eye.Z);
+        }
+        (left, forward) = Effects.Framework.Anatomy.Tether.Limit(left, forward, facing, _at - _tether, _reach);
     }
 
     void RmiFlyDetour(void* self, PlayerMoveControllerFlyInput* result)
@@ -406,6 +444,7 @@ internal sealed unsafe class MovementGrip : IDisposable
         if (_disposed) return;
         _disposed = true;
         _framework.Update -= Tick;
+        _tethered = false;
         Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0);
         try { Walk(false); } catch { }
         try { _rmiWalkHook?.Disable(); } catch { }

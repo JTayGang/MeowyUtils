@@ -80,6 +80,9 @@ public struct StrokePrimitive
     /// How brightly that surge lights the strand: 0 none, ~1 a clear run, 2+ blinding.
     public float SurgeGain;
 
+    /// How far toward the viewer each point of Path is (px), for a strand that winds round others; and how open to the light it is there, 0..1. Null: flat, and open.
+    public float[]? Lift, Open;
+
     /// False when there is nothing worth drawing (under two points, too faint or too little revealed); otherwise the alpha and reveal.
     public readonly bool Visible(in MaterialContext ctx, out float alpha, out float reveal)
     {
@@ -386,6 +389,9 @@ public sealed class EffectScene
     /// What has hold of the character's limbs this frame, for the host to pose the body by (nothing, unless an effect says so).
     public readonly Anatomy.BodyHold Hold = new();
 
+    /// The character is wet through this frame; the host may have the game show them so.
+    public bool Soaked;
+
     /// Resolves slots to materials under this frame's overrides, for the renderer, the shed and effects whose physics depends on a slot.
     public readonly MaterialResolver Materials = new();
 
@@ -438,6 +444,7 @@ public sealed class EffectScene
         Gpu.Clear();
         Flashes.NextFrame();
         Hold.Clear();
+        Soaked = false;
         Vignette = default;
         CurrentOwner = default;
     }

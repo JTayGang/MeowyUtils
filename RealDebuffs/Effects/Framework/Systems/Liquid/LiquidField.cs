@@ -361,6 +361,7 @@ public sealed class LiquidField : IRegionState
         float responseTime = target > Level ? PoolRiseTime : PoolFallTime;
         Level += (target - Level) * (1f - Exp(-dt / responseTime));
     }
+    public bool Open;  // no pool: what falls past the bottom edge is gone, without a splash
     public float Chop;  // extra choppiness on the surface and spatter on the lens, 0..
 
     public IReadOnlyList<LiquidJet> Jets => _jets;
@@ -577,6 +578,7 @@ public sealed class LiquidField : IRegionState
         public LiquidField F;
         public bool Hit(ref DropPool.Drop d)
         {
+            if (F.Open) return d.Pos.Y > F.Size.Y + 40f * F.Px;
             if (d.Vel.Y <= 0f || d.Pos.Y + 0.35f * d.Size < F.SurfaceY(d.Pos.X)) return false;
             F.Deposit(d.Pos.X, d.Amount);
             if (F._splatCount < MaxHits) F._splats[F._splatCount++] = new() { X = d.Pos.X, V = d.Vel.Length(), R = d.Size };

@@ -90,9 +90,10 @@ public sealed class ParticleFibre : IParticleMaterial
         {
             // A rope's shed fibres inherit its surface material rather than using the generic beige lint palette.
             Vector3 baseColour = RealDebuffs.Effects.Framework.Materials.StrokeRope.FibreColor(p.Variant);
-            lit = Pack(Vector3.Min(Vector3.One, baseColour * 1.85f + new Vector3(0.025f)));
+            baseColour = Vector3.Lerp(baseColour, new Vector3(Vector3.Dot(baseColour, new Vector3(0.30f, 0.59f, 0.11f))), 0.35f);      // thin and lit through: paler than the rope, not more orange
+            lit = Pack(Vector3.Min(Vector3.One, baseColour * 1.5f + new Vector3(0.025f)));
             dull = Pack(Vector3.Min(Vector3.One, baseColour * 1.12f));
-            glint = Pack(Vector3.Min(Vector3.One, baseColour * 2.35f + new Vector3(0.10f)));
+            glint = Pack(Vector3.Min(Vector3.One, baseColour * 1.75f + new Vector3(0.05f)));
         }
         uint col = LerpColor(Hash01(seed + 5) < 0.6f ? lit : dull, glint, tumble.Glint * 0.7f);
         float dye = ColorOverrideChroma;

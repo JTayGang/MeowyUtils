@@ -7,8 +7,8 @@ public struct LimbPull
     public Vector3 Pull, Root;
 }
 
-/// What is being done with a body that at least two limbs are held of.
-public enum HoldTake : byte { Haul, Lift, Pin }
+/// What is being done with a body: hauled on where it stands; with at least two limbs held, lifted or taken to the ground; or hung on a line by whatever has hold, be it one foot.
+public enum HoldTake : byte { Haul, Lift, Pin, Hang }
 
 /// What has hold of the character this frame. An effect fills EffectScene.Hold; the host poses the body by it (HauledBody), or ignores it.
 public sealed class BodyHold
@@ -25,12 +25,15 @@ public sealed class BodyHold
     public int Choice;
     /// It weighs on the character enough that they can only walk; or they are held fast and go nowhere. The host may make that so (MovementGrip).
     public bool Slows, Stops;
+    /// They are made fast to a place, and get no farther from it than Reach (yalms, level); 0: they are not.
+    public Vector3 Tether;
+    public float Reach;
 
     public bool Any
     {
         get { foreach (var l in Limbs) if (l.Held) return true; return false; }
     }
 
-    public void Clear() { Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; }
-    public void CopyFrom(BodyHold o) { o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; }
+    public void Clear() { Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; Tether = default; Reach = 0f; }
+    public void CopyFrom(BodyHold o) { o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; Tether = o.Tether; Reach = o.Reach; }
 }

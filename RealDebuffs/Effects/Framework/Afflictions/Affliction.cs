@@ -51,6 +51,9 @@ public abstract class AfflictionEffect : SceneEffect, IUsesWorld
     /// A white flash this effect wants right now, as opacity; its look draws what it is given (AfflictionState.Flash).
     private protected virtual float FlashAt(AfflictionState s) => 0f;
 
+    /// The character ends up wet through (EffectScene.Soaked).
+    private protected virtual bool Soaks => false;
+
     protected override void Emit(EffectScene scene, in CastFrame f)
     {
         var s = _state ??= CreateState();
@@ -58,6 +61,7 @@ public abstract class AfflictionEffect : SceneEffect, IUsesWorld
         s.World = scene.World; s.Color = f.Color;
         s.FirstPerson = s.World is { HasCamera: true, Body: { } seen } w && Vector3.Distance(w.Eye, seen[Joint.Head]) < 0.55f * seen.Girth;
         Step(s, f);
+        scene.Soaked |= Soaks && f.Age > 0.8f && f.Leave < 0.9f;
         s.Flash = scene.Flashes.Take(FlashAt(s), 0xFFFFFFFF, f.Dt);
         float a = Saturate(f.Alpha);
         scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = a, Tint = _vignette, ColorOverride = f.Color, State = s });

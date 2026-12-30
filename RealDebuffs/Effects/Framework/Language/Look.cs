@@ -155,7 +155,7 @@ internal static class CodeIds
         "stroke.blood", "stroke.brand", "stroke.chain", "stroke.corona", "stroke.glow", "stroke.haunt",
         "stroke.hauntglow", "stroke.hellglow", "stroke.horn", "stroke.lightning", "stroke.magma", "stroke.parasite",
         "stroke.rope", "stroke.sigil", "stroke.simple", "stroke.wisp",
-        "stroke.glasscrack", "stroke.gash",
+        "stroke.glasscrack", "stroke.gash", "stroke.shadowhand",
     };
 
     public static readonly string[] Particle =
@@ -167,7 +167,7 @@ internal static class CodeIds
         "particle.pearlfog", "particle.rosefog", "particle.rune", "particle.slime", "particle.smoke",
         "particle.snow", "particle.snowflake", "particle.spark", "particle.spirit", "particle.stardust",
         "particle.static", "particle.thunderhead", "particle.twinkle", "particle.water", "particle.whisper",
-        "particle.shard",
+        "particle.shard", "particle.inkeye", "particle.scrap", "particle.scrawl",
     };
 
     public static readonly string[] Region =
@@ -177,7 +177,7 @@ internal static class CodeIds
         "region.glass",
         "region.concussion", "region.drowse", "region.venom", "region.stone-skin", "region.drained", "region.arc-storm",
         "region.refused-healing", "region.cold-rain", "region.binding-calm", "region.amber-drag", "region.tar-mire", "region.wind-scour",
-        "region.hellscape", "region.icescape", "region.infestation",
+        "region.hellscape", "region.icescape", "region.infestation", "region.flood", "region.shackles", "region.snares", "region.haunting", "region.papercut",
     };
 
     public static readonly string[] Color =

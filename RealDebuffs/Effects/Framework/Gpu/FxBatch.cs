@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework;
 
 /// Which vertex/pixel pair of Fx.hlsl draws an instance. Order is the renderer's and the lab's table: append only.
-public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Count }
+public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Drench, Downpour, Shackle, Shade, Count }
 
 /// Strip pixel styles.
 public enum FxStrip { Glow, Fracture, Wound, Shade }
@@ -21,7 +21,7 @@ public enum FxLens { Drowse, Concuss, Liquid, Grade, Flush, Stale }
 public enum FxWorld { Stone, Tar, Rain, Dust, Light, Scorch, Membrane, Bands, Tag, Echo, Pallor }
 
 /// Small things with a place in the world, hidden by whatever stands in front of them (Spark pipe).
-public enum FxSpark { Arc, Mote, Chip, Vapor, Strand, Ash }
+public enum FxSpark { Arc, Mote, Chip, Vapor, Strand, Ash, Spatter }
 
 /// One frame of the Fx layer: instances of six float4 each, in two layers (under the strokes, over everything), each drawn in three
 /// steps: the backdrop (washes, vignettes, haze), then soft matter at half resolution (fire, smoke), then the sharp geometry. Harness-safe: the host renderer and gpu_lab both read exactly this.
@@ -115,7 +115,7 @@ public sealed class FxBatch
     {
         foreach (var b in B) { b.Count = 0; b.Runs.Clear(); }
         Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null; ViewDepth = 0f;
-        FleshUsed = 0; Arms.Clear();
+        FleshUsed = 0; Arms.Clear(); HasWater = false; Streams.Clear(); Crowns = Droplets = default; _crowns.Clear(); _droplets.Clear(); Irons.Clear(); Cords.Clear(); Outlines = false;
     }
 
     bool _backdrop = true;
@@ -386,6 +386,18 @@ public sealed class FxBatch
         d[3] = d3; d[4] = d4; d[5] = d5;
     }
 
+    /// Water running down the glass (Flood.hlsl). A douse: seconds since it came (below 0: none), strength, seed.
+    public void Drench(float alpha, float wet, float age, float seed, Vector3 thin, float opacity, float viscosity, Vector4 douseA, Vector4 douseB)
+    {
+        var d = Add(FxPipe.Drench);
+        if (d.IsEmpty) return;
+        NeedsScene = true;
+        d[0] = new(Saturate(alpha), wet, viscosity, opacity);
+        d[1] = new(0f, 0f, Screen.X, Screen.Y);
+        d[2] = new(thin, 1f);
+        d[3] = new(age, seed, 0f, 0f); d[4] = douseA; d[5] = douseB;
+    }
+
     /// A pass over the screen rectangle lo..hi that reads the game's depth. Nothing is drawn without a camera.
     public void World(FxWorld style, float alpha, Vector2 lo, Vector2 hi, float p0 = 0f, float p1 = 0f, uint color = 0xFFFFFFFF,
                       Vector4 d3 = default, Vector4 d4 = default, Vector4 d5 = default, bool top = false)
@@ -482,6 +494,17 @@ public sealed class FxBatch
         d[3] = new(wind.X, wind.Z, gust, (seed & 1023) * 0.0371f); d[4] = new(Saturate(thick), 0f, 0f, 0f); d[5] = default;
     }
 
+    /// Rain, drop by drop, falling at so many yalms a second, each a little its own way. wind: as it blows now; carried: how far it has blown since the rain began. seconds: how long it has been falling. light: lightning on it.
+    public void Downpour(float alpha, float thick, Vector2 wind, Vector2 carried, float fall, float seconds, float light, uint tint, int seed)
+    {
+        if (View == null || thick <= 0.002f || alpha <= 0.002f) return;
+        var d = Add(FxPipe.Downpour);
+        if (d.IsEmpty) return;
+        NeedsScene = true; UsesWorld = true;
+        d[0] = new(0f, Saturate(alpha), 0f, 0f); d[1] = default; d[2] = Col(tint);
+        d[3] = new(wind.X, wind.Y, fall, (seed & 1023) * 0.0371f); d[4] = new(Saturate(thick), seconds, light, 0f); d[5] = new(carried, 0f, 0f);
+    }
+
     /// A cluster of ice crystals standing at foot, its tallest height yalms: grown 0..1 out of the ground, lean the way it bows (x, z), snow lodged on it, charge a light that runs up through it.
     public void IceCluster(Vector3 foot, float height, float grown, int count, float snow, Vector2 lean, float spread, float alpha, float charge, uint tint, bool tinted, int seed)
     {
@@ -520,7 +543,7 @@ public sealed class FxBatch
 
     // ---- tentacles: meshes with a depth buffer of their own (Tentacle.hlsl) ----
 
-    public const int FleshTexels = 1024 * 12, ArmRows = 64;
+    public const int FleshTexels = 1024 * 24, ArmRows = 64;
     const int MaxCups = 176;
     /// One arm to draw: which layer, where its header is in FleshData, and how many cups it has.
     /// Size: half its thickness in pixels where that is greatest; 0 when none of it is on the screen, and then only its shadow is drawn.
@@ -580,8 +603,265 @@ public sealed class FxBatch
         return first;
     }
 
-    /// Lays this layer's tentacles into it here, all of them together. Once a layer and frame is enough; more does nothing.
-    public void PlaceTentacles()
+    // ---- forged iron: meshes in the same pass and depth buffer (Chain.hlsl) ----
+
+    public enum IronKind : byte { Link, Cuff, Stake }
+    /// Some pieces of iron to draw: which layer, where their header is in FleshData, how many; Fine: large enough on the screen for the full mesh.
+    public readonly record struct Forged(bool Over, IronKind Kind, int First, int Count, bool Fine);
+    public readonly List<Forged> Irons = new(32);
+
+    /// Pieces of one kind, four float4 each as Chain.hlsl lays them out; in the world, or on the screen when `screen` (pixels, z toward the viewer). size: a piece's, in pixels.
+    public void Iron(IronKind kind, ReadOnlySpan<Vector4> pieces, bool screen, float alpha, float ground, float size, uint tint, bool tinted, uint slime, int seed)
+    {
+        int n = Math.Min(pieces.Length, FleshTexels - FleshUsed - 4) / 4;
+        if (n <= 0 || alpha <= 0.004f || !screen && View == null) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        int first = FleshUsed;
+        FleshData[first] = new(n, (seed & 1023) * 0.0137f, screen ? 1f : 0f, ground);
+        FleshData[first + 1] = new(Saturate(alpha), 0f, 0f, 0f);
+        FleshData[first + 2] = Col(tint) with { W = tinted ? 1f : 0f };
+        FleshData[first + 3] = Col(slime);
+        pieces[..(n * 4)].CopyTo(FleshData.AsSpan(first + 4));
+        FleshUsed += 4 + n * 4;
+        Irons.Add(new Forged(Over, kind, first, n, size > 46f));
+        if (!screen) UsesWorld = true;
+        NeedsScene = true;
+    }
+
+    // ---- rope, and the poles it hangs from: meshes in the same pass and depth buffer (Rope.hlsl) ----
+
+    /// One rope or pole to draw: where its header is, how many stray fibres it has, and which of the meshes it needs.
+    public readonly record struct Laid(bool Over, int First, int Hairs, bool Long, bool Round);
+    public readonly List<Laid> Cords = new(48);
+
+    /// A rope along these points, or with `wood` a pole; in the world, or on the screen when `screen` (pixels, z toward the viewer). side: any way across it where it begins, that
+    /// does not turn from one frame to the next. open: how much light reaches each point, film: how wet it is with slime; either may be empty. turns: a closed loop, whose lay must meet.
+    public void Cord(ReadOnlySpan<Vector3> at, ReadOnlySpan<float> radius, ReadOnlySpan<float> open, ReadOnlySpan<float> film, Vector3 side, bool screen, bool wood, int fibre,
+                     float alpha, float ground, uint tint, bool tinted, uint slime, int seed, bool closed = false)
+    {
+        int n = at.Length;
+        if (n < 3 || alpha <= 0.004f || !screen && View == null || FleshUsed + 4 + 3 * n > FleshTexels) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        int first = FleshUsed; var d = FleshData.AsSpan(first);
+        float k = 0f, size = 0f, total = 0f, thick = 0f; bool seen = false;
+        for (int i = 0; i < n; i++) thick = Max(thick, radius[i]);
+        if (closed)
+        {
+            for (int i = 1; i < n; i++) total += Vector3.Distance(at[i], at[i - 1]) / (2f * thick);
+            const float lay = 3.5f; total = Max(1f, Round(total / lay)) * lay / Max(total, 1e-3f);
+        }
+        else total = 1f;
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 along = at[Math.Min(i + 1, n - 1)] - at[Math.Max(i - 1, 0)];
+            float l = along.Length(); along = l > 1e-6f ? along / l : Vector3.UnitX;
+            Vector3 y = screen ? Vector3.UnitZ - along * along.Z : side - along * Vector3.Dot(side, along);
+            if (screen && y.LengthSquared() < 0.05f) y = side - along * Vector3.Dot(side, along);
+            if (y.LengthSquared() < 1e-8f) y = Vector3.Cross(along, Abs(along.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX);
+            side = Vector3.Normalize(y);
+            if (i > 0) k += Vector3.Distance(at[i], at[i - 1]) / (2f * thick) * total;
+            Vector2 px = new(at[i].X, at[i].Y); float scale = 1f; bool here = screen;
+            if (!screen) { here = View!.TryProject(at[i], Screen, out px, out float w); scale = here ? View.PixelsAt(w, Screen) : 0f; }
+            float reach = Screen.Y * 0.12f + radius[i] * scale * 3f;
+            if (here && px.X > -reach && px.Y > -reach && px.X < Screen.X + reach && px.Y < Screen.Y + reach) { seen = true; size = Max(size, radius[i] * scale); }
+            d[4 + i * 3] = new(at[i], radius[i]); d[5 + i * 3] = new(side, k);
+            d[6 + i * 3] = new(open.IsEmpty ? 1f : Saturate(open[i]), film.IsEmpty ? 0f : film[i], 0f, 0f);
+        }
+        if (!seen) return;
+        d[0] = new(n, (seed & 1023) * 0.0137f, screen ? 1f : 0f, ground);
+        d[1] = new(Saturate(alpha), wood ? 1f : 0f, Math.Clamp(fibre, 0, 2), k);
+        d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = Col(slime);
+        FleshUsed += 4 + 3 * n;
+        int hairs = wood || size < 2.2f ? 0 : (int)Min(k * (size > 6f ? 7f : 4f), 900f);
+        Cords.Add(new Laid(Over, first, hairs, k > 34f && size > 4f, size > 4f));
+        if (!screen) UsesWorld = true;
+        NeedsScene = true;
+    }
+
+    /// The broken ground about a stake (broken 0..1) and the shadow a chain casts on it; line: points along the chain, wide: half its width.
+    public void Shackle(Vector3 foot, float reach, float alpha, float broken, ReadOnlySpan<Vector3> line, float wide, int seed)
+    {
+        if (line.Length < 2 || FleshUsed + line.Length > FleshTexels || FleshData.Length == 0) return;
+        Vector3 lo = foot - new Vector3(reach * 2.8f, 0f, reach * 2.8f), hi = foot + new Vector3(reach * 2.8f, 0f, reach * 2.8f);
+        foreach (var p in line) { Vector3 q = p with { Y = foot.Y }; lo = Vector3.Min(lo, q - new Vector3(0.12f)); hi = Vector3.Max(hi, q + new Vector3(0.12f)); }
+        var d = Placed(FxPipe.Shackle, (lo + hi) * 0.5f, Vector3.Distance(lo, hi) * 0.5f);
+        if (d.IsEmpty) return;
+        d[0] = new(0f, Saturate(alpha), 0f, 0f); d[2] = default;
+        // no more of the screen than it can reach
+        Vector2 a = new(float.MaxValue), b = new(float.MinValue); bool whole = true;
+        void Reach(Vector3 p, float by)
+        {
+            if (!View!.TryProject(p, Screen, out var px, out float w) || w < 0.4f) { whole = false; return; }
+            Vector2 r = new(by * View.PixelsAt(w, Screen) * 1.15f + 2f);
+            a = Vector2.Min(a, px - r); b = Vector2.Max(b, px + r);
+        }
+        Reach(foot, reach * (broken > 0.01f ? 2.8f : 1f));
+        foreach (var p in line) Reach(p with { Y = foot.Y }, wide * 2f + 0.45f * Max(0f, p.Y - foot.Y));
+        if (whole) d[1] = new(Max(a.X, d[1].X), Max(a.Y, d[1].Y), Max(Min(b.X, d[1].Z), a.X), Max(Min(b.Y, d[1].W), a.Y));
+        d[3] = new(foot, reach); d[4] = new(broken, (seed & 1023) * 0.0171f, FleshUsed, line.Length); d[5] = new(wide, 0f, 0f, 0f);
+        foreach (var p in line) FleshData[FleshUsed++] = new(p, 0f);
+    }
+
+    // ---- water in the world: meshes in the same pass and depth buffer (Flood.hlsl) ----
+
+    public const int WaterSide = 128;
+    /// The flood's surface: height above the header's, how full the cell is, foam, height of the ground.
+    public Vector4[] WaterGrid = [];
+    public bool HasWater { get; private set; }
+    /// The layer it is in, and its header's place in FleshData.
+    public bool WaterOver { get; private set; }
+    public int WaterFirst { get; private set; }
+    /// The streams' places in FleshData; and where the crowns and drops lie there, and how many.
+    public readonly List<int> Streams = new(8);
+    public (int First, int Count) Crowns, Droplets;
+    readonly List<Vector4> _crowns = new(64), _droplets = new(1024);
+
+    /// Starts this frame's water: fill WaterGrid, add streams, crowns and drops, then EndWater. False when there was no room, or there is water already.
+    public bool BeginWater(Vector2 first, float cell, float from, float depth, float alpha, Vector3 thin, Vector3 deep, float opacity, float viscosity)
+    {
+        if (View == null || HasWater || FleshUsed + 4 > FleshTexels) return false;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        if (WaterGrid.Length == 0) WaterGrid = new Vector4[WaterSide * WaterSide];
+        HasWater = true; WaterOver = Over; WaterFirst = FleshUsed;
+        FleshData[FleshUsed++] = new(first, cell, from);
+        FleshData[FleshUsed++] = new(Saturate(alpha), depth, viscosity, opacity);
+        FleshData[FleshUsed++] = new(thin, 0f);
+        FleshData[FleshUsed++] = new(deep, 0f);
+        NeedsScene = true; UsesWorld = true;
+        return true;
+    }
+
+    /// A stream from its source down: at each row its place and radius, then the way it moves and the moment it left.
+    public void WaterStream(ReadOnlySpan<Vector4> rows, float alpha, float seed, float radius)
+    {
+        if (FleshUsed + 4 + rows.Length > FleshTexels) return;
+        Streams.Add(FleshUsed);
+        FleshData[FleshUsed] = new(rows.Length / 2, seed, 0f, 0f); FleshData[FleshUsed + 1] = new(alpha, radius, 0f, 0f);
+        FleshData[FleshUsed + 2] = FleshData[FleshUsed + 3] = default;
+        rows.CopyTo(FleshData.AsSpan(FleshUsed + 4));
+        FleshUsed += 4 + rows.Length;
+    }
+
+    /// The sheet thrown up in a ring where something lands; age 0..1.
+    public void WaterCrown(Vector3 at, float radius, float height, float age, float seed) { _crowns.Add(new(at, radius)); _crowns.Add(new(height, age, seed, 0f)); }
+    public void WaterDrop(Vector3 at, Vector3 way, float radius) { _droplets.Add(new(at, radius)); _droplets.Add(new(way, 0f)); }
+
+    public void EndWater()
+    {
+        Crowns = Lay(_crowns); Droplets = Lay(_droplets);
+        (int, int) Lay(List<Vector4> from)
+        {
+            int first = FleshUsed, n = Math.Min(from.Count, FleshTexels - FleshUsed) & ~1;
+            for (int i = 0; i < n; i++) FleshData[first + i] = from[i];
+            FleshUsed += n;
+            return (first, n / 2);
+        }
+    }
+
+    // ---- shadow hands and what goes with them: flat silhouettes worked out per pixel (Shade.hlsl) ----
+
+    public const int HandPoints = 25;
+    /// A hand's outline is in FleshData this frame.
+    public bool Outlines { get; private set; }
+
+    Span<Vector4> Paper(int kind, float alpha, Vector2 lo, Vector2 hi, uint tint, bool tinted, bool top)
+    {
+        lo = Vector2.Max(lo, Vector2.Zero); hi = Vector2.Min(hi, Screen);
+        if (hi.X <= lo.X || hi.Y <= lo.Y || alpha <= 0.004f) return default;
+        var d = Add(FxPipe.Shade, top: top);
+        if (d.IsEmpty) return default;
+        d[0] = new(kind, Saturate(alpha), 0f, 0f); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = d[4] = d[5] = default;
+        return d;
+    }
+
+    /// An arm and the hand at its end: points in pixels with their radius, and how far away they are (0: on the screen). fingers: five of five points, from the wrist to the tip, the farthest finger first.
+    /// unit: the hand's length in pixels; near: how much nearer than its bones it is drawn (yalms). eye: where one is in the palm (x, y, half its width, open); look: where it looks, its roll and its style.
+    public void ShadeHand(ReadOnlySpan<Vector4> arm, ReadOnlySpan<Vector4> fingers, float unit, float near, float alpha, uint tint, bool tinted, int seed, Vector4 eye = default, Vector4 look = default)
+    {
+        int n = arm.Length;
+        if (n < 2 || fingers.Length != HandPoints || unit < 3f || alpha <= 0.004f || FleshUsed + 4 + n + HandPoints > FleshTexels) return;
+        float glow = Max(unit * 0.15f, 3f), line = Max(unit * 0.017f, 1.1f);
+        Vector2 lo = new(float.MaxValue), hi = new(float.MinValue);
+        foreach (var p in arm) { Vector2 c = new(p.X, p.Y), r = new(p.Z); lo = Vector2.Min(lo, c - r); hi = Vector2.Max(hi, c + r); }
+        foreach (var p in fingers) { Vector2 c = new(p.X, p.Y), r = new(p.Z); lo = Vector2.Min(lo, c - r); hi = Vector2.Max(hi, c + r); }
+        Vector2 margin = new(glow + unit * 0.04f); lo = Vector2.Max(lo - margin, Vector2.Zero); hi = Vector2.Min(hi + margin, Screen);
+        if (hi.X <= lo.X || hi.Y <= lo.Y) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        int first = FleshUsed; bool screen = arm[0].W <= 0f; var d = FleshData.AsSpan(first);
+        d[0] = new(n, screen ? 1f : 0f, (seed & 1023) * 0.0137f, unit); d[1] = new(glow, line, near, 0f); d[2] = eye; d[3] = look;
+        arm.CopyTo(d[4..]); fingers.CopyTo(d[(4 + n)..]); FleshUsed += 4 + n + HandPoints; Outlines = true;
+        if (!screen) UsesWorld = true;
+        NeedsScene = true;
+        // only the squares it comes near, and in each only the part of the arm that does
+        float step = Ceiling(Max(40f, Max(hi.X - lo.X, hi.Y - lo.Y) / 14f)), half = step * 0.7072f;
+        for (float y = Floor(lo.Y); y < hi.Y; y += step)
+            for (float x = Floor(lo.X); x < hi.X; x += step)
+            {
+                Vector2 c = new(x + step * 0.5f, y + step * 0.5f); int from = -1, to = -1; bool hand = false;
+                for (int i = 1; i < n; i++) if (Off(c, arm[i - 1], arm[i]) < half + margin.X) { if (from < 0) from = i - 1; to = i; }
+                for (int i = 0; i < HandPoints && !hand; i++) if (i % 5 != 0) hand = Off(c, fingers[i - 1], fingers[i]) < half + margin.X;
+                if (from < 0 && !hand) continue;
+                var q = Paper(0, alpha, new(x, y), new(x + step, y + step), tint, tinted, top: true);
+                if (q.IsEmpty) continue;
+                q[0].Z = first; q[3] = new(Math.Max(from, 0), Math.Max(to, 0), hand ? 1f : 0f, 0f);
+            }
+        static float Off(Vector2 p, Vector4 a, Vector4 b)
+        {
+            Vector2 s = new(a.X, a.Y), e = new Vector2(b.X, b.Y) - s;
+            return Vector2.Distance(p, s + e * Saturate(Vector2.Dot(p - s, e) / Max(e.LengthSquared(), 1e-3f))) - Max(a.Z, b.Z);
+        }
+    }
+
+    /// The splash of ink on the ground a hand comes out of; open 0..1. eye: how open the one in it is, where it looks, and its roll.
+    public void ShadeBlot(Vector3 foot, float reach, float alpha, float open, Vector4 eye, int style, uint tint, bool tinted, int seed)
+    {
+        if (open <= 0.01f || alpha <= 0.004f) return;
+        var d = Placed(FxPipe.Shade, foot, reach * 2.25f);
+        if (d.IsEmpty) return;
+        d[0] = new(1f, Saturate(alpha), open, (seed & 1023) * 0.0137f); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = new(foot, reach); d[4] = eye; d[5] = new(style, 0f, 0f, 0f);
+    }
+
+    /// An eye; half: half its width in pixels, dist how far away it is (0: on the screen).
+    public void ShadeEye(Vector2 at, float half, float roll, float alpha, float open, Vector2 gaze, int style, float dist, float beat, bool mirror, uint tint, bool tinted, int seed)
+    {
+        Vector2 r = new(half * 2.05f);
+        var d = Paper(2, alpha, at - r, at + r, tint, tinted, top: true);
+        if (d.IsEmpty) return;
+        d[0].W = (seed & 1023) * 0.0137f; d[3] = new(at, half, roll); d[4] = new(Saturate(open), gaze.X, gaze.Y, style); d[5] = new(dist, beat, mirror ? 1f : 0f, 0f);
+        UsesWorld |= dist > 0f;
+    }
+
+    /// Torn paper closing in from the edges of the screen; close 0..1.
+    public void ShadeBorder(float alpha, float close, float beat, uint tint, bool tinted, int seed)
+    {
+        var d = Paper(3, alpha, Vector2.Zero, Screen, tint, tinted, top: false);
+        if (d.IsEmpty) return;
+        d[0].Z = close; d[0].W = (seed & 1023) * 0.0137f; d[3] = new(beat, 0f, 0f, 0f);
+    }
+
+    /// Darkness standing off: clear for so many yalms round the character, thick so many farther on, and how thick at most. Only where there is a camera: it reads the game's depth.
+    public void ShadeFog(float alpha, float clear, float range, float most, uint tint, bool tinted, int seed)
+    {
+        var d = Paper(5, alpha, Vector2.Zero, Screen, tint, tinted, top: false);
+        if (d.IsEmpty) return;
+        d[0].W = (seed & 1023) * 0.0137f; d[3] = new(clear, Max(range, 0.1f), most, 0f);
+    }
+
+    /// A scrap of the same paper; flat -1..1: how far it is turned toward the viewer.
+    public void ShadeScrap(Vector2 at, float size, float turn, float flat, float alpha, float dist, uint tint, bool tinted, int seed)
+    {
+        Vector2 r = new(size * 2.1f);
+        var d = Paper(4, alpha, at - r, at + r, tint, tinted, top: true);
+        if (d.IsEmpty) return;
+        d[0].W = (seed & 1023) * 0.0137f; d[3] = new(at, size, turn); d[4] = new(dist, flat, 0f, 0f);
+        UsesWorld |= dist > 0f;
+    }
+
+    /// Lays this layer's meshes (tentacles, iron, water) into it here, all of them together. Once a layer and frame is enough; more does nothing.
+    public void PlaceMeshes()
     {
         foreach (var r in B[Over ? 5 : 2].Runs) if (r.Pipe == FxPipe.Flesh) return;
         var d = Add(FxPipe.Flesh, top: true);

@@ -1,11 +1,16 @@
 namespace RealDebuffs.Effects.Framework.Anatomy;
 
+/// A vertex of a worn model, on the character's own skeleton in its reference pose (model space).
+public readonly record struct SkinVertex(int Bone, Vector3 Position);
+
 /// Ground contact against the body's surface rather than its joints: a few outline points per bone, in that bone's own space,
-/// rounded limbs worked out from the skeleton. After posing, anything that would be under the floor is brought up (SkinContact).
+/// measured from what the character wears where that can be read, otherwise rounded limbs worked out from the skeleton. After posing, anything that would be under the floor is brought up (SkinContact).
 public sealed class SkinShape
 {
     /// Points per bone index, in bone space; null for a bone with no skin of its own.
     public readonly Vector3[]?[] Points;
+
+    public int MeasuredBones { get; private set; }
 
     SkinShape(int bones) => Points = new Vector3[]?[bones];
 
@@ -101,6 +106,123 @@ public sealed class SkinShape
 
         for (int b = 0; b < bind.Count; b++) shape.Points[b] = raw[b]?.ToArray();
         return shape;
+    }
+
+    // ------------------------------------------------------------ measured from the worn models
+
+    static readonly Vector3[] Directions = BuildDirections();
+
+    static Vector3[] BuildDirections()
+    {
+        var list = new List<Vector3>(26);
+        for (int x = -1; x <= 1; x++)
+        for (int y = -1; y <= 1; y++)
+        for (int z = -1; z <= 1; z++)
+            if (x != 0 || y != 0 || z != 0)
+                list.Add(Vector3.Normalize(new Vector3(x, y, z)));
+        return list.ToArray();
+    }
+
+    /// Replaces the rounded points of every bone that has enough believable vertices with the outermost of them.
+    /// plausible: whether a vertex can really be that bone's skin; see Plausible.
+    public static SkinShape Measured(SkinShape rounded, TentacleModelPose bind, IReadOnlyList<SkinVertex> vertices, Func<SkinVertex, bool> plausible)
+    {
+        var shape = new SkinShape(rounded.Points.Length);
+        Array.Copy(rounded.Points, shape.Points, rounded.Points.Length);
+        var perBone = new Dictionary<int, List<Vector3>>();
+        foreach (SkinVertex v in vertices)
+        {
+            if ((uint)v.Bone >= (uint)bind.Count || !TentaclePoseMath.IsFinite(v.Position)) continue;
+            if (!plausible(v)) continue;
+            Vector3 offset = v.Position - bind.Position[v.Bone];
+            if (!perBone.TryGetValue(v.Bone, out var list)) perBone[v.Bone] = list = new List<Vector3>();
+            list.Add(offset);
+        }
+
+        foreach (var (bone, offsets) in perBone)
+        {
+            if (offsets.Count < 12) continue;
+            var chosen = new HashSet<int>();
+            foreach (Vector3 direction in Directions)
+            {
+                int best = 0;
+                float far = float.MinValue;
+                for (int i = 0; i < offsets.Count; i++)
+                {
+                    float d = Vector3.Dot(offsets[i], direction);
+                    if (d > far) { far = d; best = i; }
+                }
+                chosen.Add(best);
+            }
+            Quaternion toBone = Quaternion.Conjugate(bind.Rotation[bone]);
+            shape.Points[bone] = chosen.Select(i => Vector3.Transform(offsets[i], toBone)).ToArray();
+            shape.MeasuredBones++;
+        }
+        return shape;
+    }
+
+    // How far skin can be from the stretch of a bone (to the named next one), in metres for a middling body. Generous for
+    // real flesh, far short of what hangs off it.
+    static readonly (string Bone, string? Next, float Reach)[] Thickness = BuildThickness();
+
+    static (string, string?, float)[] BuildThickness()
+    {
+        var list = new List<(string, string?, float)>
+        {
+            ("j_kosi", "j_sebo_a", 0.22f), ("j_sebo_a", "j_sebo_b", 0.22f), ("j_sebo_b", "j_sebo_c", 0.22f), ("j_sebo_c", "j_kubi", 0.23f),
+            ("j_kubi", "j_kao", 0.11f), ("j_kao", null, 0.20f),
+        };
+        foreach (string s in new[] { "_l", "_r" })
+        {
+            list.AddRange(new (string, string?, float)[]
+            {
+                ("j_mune" + s, null, 0.20f), ("j_sako" + s, "j_ude_a" + s, 0.18f), ("j_ude_a" + s, "j_ude_b" + s, 0.11f),
+                ("j_ude_b" + s, "j_te" + s, 0.09f), ("j_te" + s, "j_naka_a" + s, 0.08f), ("j_asi_a" + s, "j_asi_c" + s, 0.18f),
+                ("j_asi_b" + s, null, 0.13f), ("j_asi_c" + s, "j_asi_d" + s, 0.11f), ("j_asi_d" + s, "j_asi_e" + s, 0.16f), ("j_asi_e" + s, null, 0.11f),
+            });
+            foreach (string finger in new[] { "j_hito", "j_naka", "j_kusu", "j_ko", "j_oya" })
+            {
+                list.Add((finger + "_a" + s, finger + "_b" + s, 0.04f));
+                list.Add((finger + "_b" + s, null, 0.05f));
+            }
+        }
+        return list.ToArray();
+    }
+
+    /// A test for measured vertices: near enough to its bone to be body, not hair, a ribbon or a trailing coat. Bones not
+    /// listed (mods' own) get a small reach. scale: the body's height against a middling one.
+    public static Func<SkinVertex, bool> Plausible(TentacleModelPose bind, Func<string, int> find, float scale)
+    {
+        var known = new Dictionary<int, (int Next, float Reach)>();
+        foreach (var (bone, next, reach) in Thickness)
+            if (find(bone) is var index and >= 0 && index < bind.Count)
+                known[index] = (next == null ? -1 : find(next), reach);
+
+        return v =>
+        {
+            if ((uint)v.Bone >= (uint)bind.Count) return false;
+            var (next, reach) = known.TryGetValue(v.Bone, out var found) ? found : (-1, 0.15f);
+            Vector3 start = bind.Position[v.Bone], span = next >= 0 && next < bind.Count ? bind.Position[next] - start : Vector3.Zero;
+            float t = span.LengthSquared() > 1e-8f ? Saturate(Vector3.Dot(v.Position - start, span) / span.LengthSquared()) : 0f;
+            return Vector3.Distance(v.Position, start + span * t) <= reach * scale;
+        };
+    }
+
+    /// The same from vertices as a model file has them, by bone name. Hair, skirts, capes and other loose cloth move on their own and must not hold
+    /// anyone off the floor; the head keeps its rounded shape, since only a collar or a hood of what is measured hangs on it.
+    public static SkinShape Worn(SkinShape rounded, TentacleModelPose bind, IReadOnlyList<ModelVertex> worn, Func<string, int> find)
+    {
+        int head = find("j_kao"), ankle = find("j_asi_d_l");
+        float k = head >= 0 && ankle >= 0 ? Math.Clamp((bind.Position[head].Y - bind.Position[ankle].Y) / 1.42f, 0.4f, 1.8f) : 1f;
+        var vertices = new List<SkinVertex>(worn.Count);
+        foreach (ModelVertex v in worn)
+        {
+            if (v.Bone.StartsWith("j_kami", StringComparison.Ordinal) || v.Bone.StartsWith("j_sk", StringComparison.Ordinal) || v.Bone.StartsWith("j_ex", StringComparison.Ordinal)
+                || v.Bone.StartsWith("n_sippo", StringComparison.Ordinal)) continue;
+            int bone = find(v.Bone);
+            if (bone >= 0 && bone != head) vertices.Add(new SkinVertex(bone, v.Position));
+        }
+        return Measured(rounded, bind, vertices, Plausible(bind, find, k));
     }
 
     /// The lowest point of one bone's skin as posed; +infinity when it has none. stretch: the bone's own scale.

@@ -18,6 +18,8 @@ public sealed class TentacleSuspensionSettings
     public bool Travel = true;
     /// How much of it the arms take part in: bound behind the back they have nowhere to go, and would work themselves over the shoulder.
     public float ArmsStruggle = 1f;
+    /// The same for the back, and for the neck and head.
+    public float TrunkStruggle = 1f, HeadStruggle = 1f;
     public float LimpTorso = 0.55f, LimpArms = 0.85f;
     public readonly float LimpHead = 0.25f, LimpLegs = 0.85f, LimpFeet = 0.8f;
     /// Air drag per second. Higher settles swings faster.
@@ -675,7 +677,7 @@ public sealed class TentacleRagdoll
                 16 or 17 => new Vector3(.30f * Wave(1.5f, side), 0f, 0f),
                 _ => Vector3.Zero,
             };
-            offset *= fight * Saturate(Influence[c]) * (c is >= 6 and <= 11 ? s.ArmsStruggle : 1f); // only what is actually being simulated struggles
+            offset *= fight * Saturate(Influence[c]) * (c is >= 6 and <= 11 ? s.ArmsStruggle : c <= 3 ? s.TrunkStruggle : c <= 5 ? s.HeadStruggle : 1f); // only what is actually being simulated struggles
             if (jerk > 0f) offset += jerk * (c == 1 ? new Vector3(-.16f, .16f, .06f) : new Vector3(.12f, -.12f, -.04f));     // one rolls against the other
             Quaternion animated = Quaternion.Conjugate(a.Frame[ParentOf[c]] * j.Neutral) * a.Frame[c];
             j.Target = Decompose(Quaternion.Normalize(FromVector(offset) * animated));
@@ -1206,7 +1208,10 @@ public sealed class TentacleRagdollRig
                 Vector3 girdle = Vector3.Transform(body.GirdleShift(i), toModel) / rootScale * blend;
                 if (clavicle >= 0) RotateClavicle(work, clavicle, bone, i, body, blend);
                 else work.TranslateSubtree(bone, girdle);
-                Shrug(work, clavicle, bone, Vector3.Transform(body.Shrug(i), toModel) / rootScale * blend - girdle);
+                // an arm held taut rattles in the give of its shoulder: that much is let through only slowly, where it is asked for
+                Vector3 give = body.Shrug(i) - body.GirdleShift(i);
+                _give[i - 6] = _gave ? Vector3.Lerp(give, _give[i - 6], SteadyShoulders) : give;
+                Shrug(work, clavicle, bone, Vector3.Transform(_give[i - 6] + body.GirdleShift(i), toModel) / rootScale * blend - girdle);
             }
             Quaternion wanted = Quaternion.Normalize(Turn(i) * baseline.Rotation[bone]);
             Quaternion change = Quaternion.Normalize(wanted * Quaternion.Conjugate(work.Rotation[bone]));
@@ -1214,6 +1219,8 @@ public sealed class TentacleRagdollRig
             if (kneeBone >= 0 && kneeShare > 0f) BendKnee(work, i, kneeBone, change, Saturate(kneeShare));
             else work.RotateSubtree(bone, work.Position[bone], change);
         }
+
+        _gave = true;
 
         // Reconcile each arm against the actual character skeleton after the clavicle and shoulder have moved. The
         // ragdoll's elbow is a preference for the bend plane; its wrist is the desired endpoint. Bone lengths and the
@@ -1232,6 +1239,10 @@ public sealed class TentacleRagdollRig
             worst = Max(worst, Vector3.Distance(work.Position[_rig[j]], ToModel(body.JointPosition(j))));
         return worst;
     }
+
+    /// How much of last frame's give in the shoulders is kept, 0..1; 0 leaves them as the solver has them.
+    public float SteadyShoulders;
+    readonly Vector3[] _give = new Vector3[2]; bool _gave;
 
     void RetargetArm(TentacleModelPose work, TentacleModelPose baseline, TentacleRagdoll body,
         BodyJoint shoulderJoint, BodyJoint elbowJoint, BodyJoint wristJoint, Quaternion rootTurn,

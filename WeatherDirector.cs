@@ -1,0 +1,131 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+using RealWeathers.Game;
+using RealWeathers.Gpu;
+
+namespace RealWeathers;
+
+/// Watches the game's weather, asks Forecast what it turns into, and has it drawn. One Draw a frame.
+internal sealed class WeatherDirector : IDisposable
+{
+    /// Squares of the map of roofs and water asked about in a frame, at three collision rays each.
+    const int Rays = 48;
+
+    readonly IClientState _client;
+    readonly ICondition _condition;
+    readonly IGameGui _gui;
+    readonly IPluginLog _log;
+    readonly Configuration _config;
+    readonly WeatherCatalog _catalog;
+    readonly WorldReader _reader;
+    readonly GameFrame _frame;
+    readonly WeatherRenderer _renderer;
+    readonly SceneCapture _capture;
+    readonly Conductor _sky = new();
+    readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    float _last, _ease = 1f;
+    uint _territory;
+    bool _arrived = true, _captureNext, _errorLogged;
+    string? _shown;                     // the variation the sky is turning into, null for the game's own weather
+    long _previewUntil;
+
+    public WeatherDirector(IDalamudPluginInterface pi, IClientState client, ICondition condition, IGameGui gui, IObjectTable objects, IDataManager data, IPluginLog log, Configuration config)
+    {
+        _client = client; _condition = condition; _gui = gui; _log = log; _config = config;
+        _catalog = new(data, log); _reader = new(objects); _frame = new(pi); _capture = new(pi, _frame);
+        _renderer = new(_frame, Path.Combine(pi.GetPluginConfigDirectory(), "shaders"));
+    }
+
+    // ---- for the settings window ----
+
+    public string GameWeather { get; private set; } = "";
+    public WeatherKind Kind { get; private set; }
+    public Biome Biome { get; private set; }
+    public Variant? Current => _shown == null ? null : Roster.Find(_shown);
+    public Variant? Preview { get; private set; }
+    /// Why nothing is shown, or null.
+    public string? Quiet { get; private set; }
+    public string? Error => _renderer.Error;
+
+    /// Shows one variation whatever the weather, for a minute and a half; null ends it.
+    public void Show(Variant? v) { Preview = v; _previewUntil = Environment.TickCount64 + 90_000; }
+    public void Capture() => _captureNext = true;
+
+    public string Status => $"{_catalog.NameOf(WorldReader.WeatherId())} -> {Current?.Name ?? "unchanged"}{(Preview != null ? " (preview)" : "")}; climate {Biome}; {(Quiet == null ? "showing" : Quiet)}; "
+        + $"renderer {_renderer.Error ?? _renderer.Status}, GPU {_renderer.GpuMs:0.00} ms; roofs {(_sky.Shelter.Complete ? "mapped" : "being mapped")}";
+
+    // ---- the frame ----
+
+    public void Draw()
+    {
+        float now = (float)_clock.Elapsed.TotalSeconds, dt = Math.Clamp(now - _last, 0f, 0.25f);
+        _last = now;
+        if (Preview != null && Environment.TickCount64 > _previewUntil) Preview = null;
+
+        if (_client.TerritoryType != _territory) { _territory = _client.TerritoryType; _arrived = true; _sky.Shelter.Clear(); }
+        var zone = _catalog.ZoneOf(_territory);
+        Quiet = WhyQuiet(zone);
+        if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51]) _arrived = true;
+        if (Quiet != null && !_captureNext) return;
+
+        var world = _reader.Sample();
+        if (world == null) return;
+        if (_captureNext)
+        {
+            _captureNext = false;
+            try { _log.Information($"RealWeathers: capturing to {_capture.Take(world, m => _log.Information("RealWeathers: " + m))}"); }
+            catch (Exception ex) { _log.Error(ex, "RealWeathers: capture failed."); }
+            if (Quiet != null) return;
+        }
+
+        Decide(zone);
+        _ease += ((_config.EaseInCombat && _condition[ConditionFlag.InCombat] ? 0.5f : 1f) - _ease) * Math.Min(1f, dt * 0.8f);
+        _sky.Step(world, dt, _config.Strength * _ease, _config.LensDrops);
+        if (!_sky.Visible) return;
+        _sky.Shelter.Update(world.Eye, WorldReader.Under, Rays);
+
+        var size = ImGui.GetIO().DisplaySize;
+        if (_renderer.Render((int)size.X, (int)size.Y, _sky, _config.KeepInterface))
+        {
+            // under every Dalamud window
+            nint picture = _renderer.Picture;
+            ImGui.GetBackgroundDrawList().AddImage(Unsafe.As<nint, ImTextureID>(ref picture), Vector2.Zero, size, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
+        }
+        else if (_renderer.Error is { } error && !_errorLogged) { _errorLogged = true; _log.Error($"RealWeathers: drawing stopped for this session: {error}"); }
+    }
+
+    /// Which variation this stretch of weather gets, and the turn toward it when that changes.
+    void Decide(WeatherCatalog.Zone zone)
+    {
+        uint id = WorldReader.WeatherId();
+        GameWeather = _catalog.NameOf(id); Kind = _catalog.KindOf(id); Biome = zone.Biome;
+        long period = Forecast.PeriodAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var want = Preview ?? (Kind == WeatherKind.None ? null : Forecast.Roll(Kind, zone.Biome, period, _config.Salt, _config.ChanceOf));
+        if (want?.Id == _shown && !_arrived) return;
+        _shown = want?.Id;
+        // at once after a loading screen; quickly for someone trying one out
+        _sky.Turn(want?.Air ?? Atmosphere.Calm, (int)(period & 0xFFFFFF), _arrived ? 0f : Preview != null ? 3f : Conductor.TurnSeconds);
+        _arrived = false;
+    }
+
+    string? WhyQuiet(WeatherCatalog.Zone zone)
+    {
+        if (!_config.Enabled) return "switched off";
+        if (!_client.IsLoggedIn) return "not logged in";
+        if (_gui.GameUiHidden) return "interface hidden";
+        if (_client.IsGPosing) return "group pose";
+        if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51]) return "between areas";
+        if (_condition[ConditionFlag.Diving]) return "under water";
+        if (_config.HideDuringCutscenes && (_condition[ConditionFlag.WatchingCutscene] || _condition[ConditionFlag.WatchingCutscene78] || _condition[ConditionFlag.OccupiedInCutSceneEvent])) return "cutscene";
+        if (zone.Room) return "indoors";
+        if (!zone.Outdoor && !(_config.ShowInDuties && _condition[ConditionFlag.BoundByDuty])) return _condition[ConditionFlag.BoundByDuty] ? "in a duty" : "indoors";
+        return null;
+    }
+
+    public void Dispose() { _renderer.Dispose(); _frame.Dispose(); }
+}

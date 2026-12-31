@@ -1,0 +1,40 @@
+# Real Weathers
+
+A Dalamud plugin that gives FFXIV's weathers natural variations. Each time the game brings a weather there is a chance that it turns into something more: half of all Rain becomes a thunderous downpour, Fog may roll past in banks, Snow may come in squalls. 63 variations of 16 weathers.
+
+What comes next and what is unproven: [`docs/ROADMAP.md`](docs/ROADMAP.md). Tests and the offline viewer: `../RealWeathers-dev/`.
+
+## Use
+
+Add `bin\Release\RealWeathers.dll` to Dalamud's dev plugin locations (`/xlsettings`, Experimental), then enable it in `/xlplugins`.
+
+| Command | Does |
+| --- | --- |
+| `/realweathers` | Settings: the chance of every variation, a **Show** button to try one for 90 seconds, strength, lens drops |
+| `/realweathers toggle` | On or off |
+| `/realweathers reroll` | Another outcome for the present weather and all that follow |
+| `/realweathers status` | Logs what is shown, why not, and its GPU cost |
+| `/realweathers capture` | Saves the current scene for the offline viewer. Shows chat and names: do not share |
+
+It shows outdoors only: cities, open world, residential districts, field operations, the island. Duties are off unless asked for. Never in group pose, under water or on loading screens. It halves itself in combat (a setting).
+
+## Architecture
+
+**It reads the game and never writes to it.** The weather is painted over the finished picture, using the scene's depth to put it in the world.
+
+| Step | Owner | Does |
+| --- | --- | --- |
+| What the game says | `Game/WorldReader`, `WeatherCatalog` | Weather, camera, sun, collision; which zones are outdoors and what climate they have |
+| What it turns into | `Weathers/Forecast` | One roll per eight Eorzean hours, from the period, the weather and a salt. No state: reloading or changing zone gives the same answer |
+| When | `WeatherDirector` | Turns the sky toward the outcome, keeps quiet where it should |
+| How it moves | `Weathers/Conductor` | Blends two `Atmosphere`s, wind and gusts, wetting and drying, lightning; packs the shader's constants |
+| What is under a roof | `Weathers/ShelterMap` | Height of the topmost thing over each square yalm, from a few collision rays a frame |
+| Drawing | `Gpu/WeatherRenderer`, `Gpu/Weather.hlsl` | World pass (cloud, wet ground, snow, haze), particles, final pass (shimmer, lens, interface mask) |
+
+`Weathers/**` must not reference Dalamud, game structs or D3D: the tests compile it as is.
+
+## Adding a variation
+
+Add a `new(...)` to an array in `Weathers/Variants/`; it is found by reflection. An `Atmosphere` is a set of amounts, all zero in calm air. `Hours` and `Only` limit it to a time of day or a climate. Ids are saved in settings: never rename one. Then `bash rw.sh check` and `bash rw.sh view sheet your.id 6 work/out.png`.
+
+Keep wind and fall uneven (`Gust`, `Spells`, `Sheets`): even motion looks false. Lightning goes through `FlashLimiter` and nothing else may flash.

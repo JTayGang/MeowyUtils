@@ -112,7 +112,7 @@ public sealed class Bearing
     }
 
     /// Bends a limb at its middle joint, the way it is bent already, until its end is at `to`, or as near as its length allows. bulge: which way that joint points when it is straight; only: and it never points the other way. soft: how gently it comes to its full length, 0..1.
-    static void Reach(TentacleModelPose pose, int a, int b, int c, Vector3 to, Vector3 bulge, bool only, float soft = 0f)
+    internal static void Reach(TentacleModelPose pose, int a, int b, int c, Vector3 to, Vector3 bulge, bool only, float soft = 0f)
     {
         Vector3 pa = pose.Position[a], pb = pose.Position[b], pc = pose.Position[c];
         float l1 = Vector3.Distance(pa, pb), l2 = Vector3.Distance(pb, pc), was = Vector3.Distance(pa, pc);

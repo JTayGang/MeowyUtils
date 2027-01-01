@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework.Materials;
 
 /// Doom's things in the world. The burning circle and its candles stay where the character was doomed. Horns break out of the ground before
-/// them, sink back once passed, and others come up ahead. Skulls come up once, tear loose, and from then on hang in the air about the character. RegionHellscape draws it, beneath the sigil on the glass.
+/// them, sink back once passed, and others come up ahead. Skulls come up once, tear loose, and from then on drift about the character in the air, each by itself. RegionHellscape draws it, beneath the sigil on the glass.
 internal sealed class Hellscape : IRegionState
 {
     public const float Radius = 1.65f;                          // the star's, yalms
@@ -26,6 +26,7 @@ internal sealed class Hellscape : IRegionState
         public float Bearing, Aloft;
         public bool Turning;
         public int Seed;
+        public float Retry;      // no ground for it: looked for again then
     }
 
     struct Circle { public bool On; public Vector3 Centre; public Vector2 Slope; public float Born, Turn; public int Seed; }
@@ -38,6 +39,7 @@ internal sealed class Hellscape : IRegionState
     readonly List<Vector3> _waxAt = new(9);
     readonly List<(float Dist, int Relic, int Candle)> _order = new(24);
     int _made, _starN, _starK, _castSeed;
+    float _redraw;
     Vector3 _root;
 
     // this frame
@@ -50,7 +52,7 @@ internal sealed class Hellscape : IRegionState
     public void Begin(int seed, int starN, int starK)
     {
         _castSeed = seed; _starN = starN; _starK = starK; _made = 0;
-        _c = default;
+        _c = default; _redraw = 0f;
         Array.Clear(Relics);
     }
 
@@ -76,7 +78,8 @@ internal sealed class Hellscape : IRegionState
         // it is drawn once and stays; only being carried off to another place altogether draws it anew
         bool carried = _c.On && Vector3.Distance(_aura.Root, _root) > 30f;
         _root = _aura.Root;
-        if ((!_c.On || carried) && !_f.Leaving) Draw();
+        if (carried) { _c.On = false; _redraw = 0f; }
+        if (!_c.On && !_f.Leaving && age >= _redraw && !Draw()) _redraw = age + 0.5f;
 
         float t = age - _c.Born, leave = Smooth(_f.Leave * 1.5f);
         _rings = Smooth(Saturate((t - RingsFrom) / RingsSecs)); _star = Smooth(Saturate((t - StarFrom) / StarSecs));
@@ -87,26 +90,34 @@ internal sealed class Hellscape : IRegionState
         _circleAlpha = _c.On ? _f.Alpha : 0f;
     }
 
-    void Draw()
+    /// Round the character; near an edge to one side of them, so that all of it is on solid ground. False where there is no room for it.
+    bool Draw()
     {
         int s = _castSeed + 501 + _made * 7919;
-        Vector3 at = _aura.Root;
+        var w = _aura.View; Vector3 at = default; bool room = false;
+        for (int k = 0; k < 17 && !room; k++)
+        {
+            float way = k * Tau / 8f, off = k == 0 ? 0f : k < 9 ? 0.45f * Radius : 0.9f * Radius;
+            at = _aura.Root + new Vector3(Cos(way) * off, 0f, Sin(way) * off); room = w.GroundBy(at) != null;
+            for (int i = 0; i < 8 && room && w.Ground != null; i++) { float a = i * Tau / 8f; room = w.GroundBy(at + new Vector3(Cos(a), 0f, Sin(a)) * (1.1f * Radius)) is { } y && Abs(y - _aura.Root.Y) < 1.5f; }
+        }
+        if (!room) return false;
         _c = new() { On = true, Centre = at, Born = _f.Age, Seed = s };
         // a point of the star toward the camera's left or right of straight away, never the same way twice
         _c.Turn = Hash01(s) * Tau;
         // the ground under each candle, and the slope they add up to (a circle's points are balanced, so each axis fits alone)
-        var w = _aura.View;
-        _c.Centre.Y = w.GroundAt(at);
+        _c.Centre.Y = w.GroundBy(at) ?? at.Y;
         float gx = 0f, gz = 0f;
         for (int i = 0; i < _starN; i++)
         {
-            Vector3 p = Corner(i);
-            _candleY[i] = w.GroundAt(p);
+            Vector3 p = Corner(i) with { Y = at.Y };
+            _candleY[i] = w.GroundBy(p) ?? _c.Centre.Y;
             gx += (p.X - at.X) * (_candleY[i] - _c.Centre.Y); gz += (p.Z - at.Z) * (_candleY[i] - _c.Centre.Y);
         }
         float norm = _starN * 0.5f * Radius * Radius;
         _c.Slope = new(Math.Clamp(gx / norm, -0.8f, 0.8f), Math.Clamp(gz / norm, -0.8f, 0.8f));
         _made++;
+        return true;
     }
 
     Vector3 Corner(int i)
@@ -186,7 +197,7 @@ internal sealed class Hellscape : IRegionState
             ref Relic r = ref Relics[i];
             if (!r.On)
             {
-                if (_f.Leaving) continue;
+                if (_f.Leaving || _f.Age < r.Retry) continue;
                 bool first = r.Seed == 0;
                 Raise(ref r, i, ahead, _f.Age + (first ? Ignite + 0.25f + 0.16f * i : 0.05f + 0.35f * Hash01(_castSeed + i + _f.Age.GetHashCode())));
                 continue;
@@ -208,8 +219,10 @@ internal sealed class Hellscape : IRegionState
         var (skull, angle, away, size) = Places[i];
         if (Abs(angle) < 40f) angle += (angle < 0f ? -34f : 34f) * _aura.Hurry;   // out of a runner's way
         float a = Atan2(ahead.X, ahead.Z) - (angle + HashRange(s + 1, -7f, 7f)) * PI / 180f;
-        Vector3 off = new Vector3(Sin(a), 0f, Cos(a)) * (away * HashRange(s + 2, 0.94f, 1.12f)), foot = _aura.Ahead(1f) + off;
-        foot.Y = _aura.View.GroundAt(foot);
+        Vector3 off = new Vector3(Sin(a), 0f, Cos(a)) * (away * HashRange(s + 2, 0.94f, 1.12f)), foot = default; float? floor = null;
+        for (int k = 0; k < 4 && floor == null; k++) { foot = Vector3.Lerp(_aura.Root, _aura.Ahead(1f), 1f - k / 3f) + off * (1f - 0.12f * k); floor = _aura.View.Solid(foot, 0.30f * size); }
+        if (floor == null) { r.Retry = _f.Age + 0.6f; return; }
+        foot.Y = floor.Value;
         r = new()
         {
             On = true, Skull = skull, Foot = foot, Born = born, Seed = s, Size = size * HashRange(s + 3, 0.88f, 1.12f),
@@ -224,7 +237,8 @@ internal sealed class Hellscape : IRegionState
     static float Around(float a) => a - Tau * Floor(a / Tau + 0.5f);
 
     /// A skull after it is out: it hangs a moment, tears loose, and floats along with the character. It lags when they run and drifts back to
-    /// its place before them; small turns of the camera leave it where it is, larger ones bring it slowly round.
+    /// its place before them; small turns of the camera leave it where it is, larger ones bring it slowly round. Each has its own pace and
+    /// its own mind about where that place is, so no two of them keep the same distance for long; only too close together they part.
     void Fly(ref Relic r, int i)
     {
         var w = _aura.View;
@@ -235,10 +249,20 @@ internal sealed class Hellscape : IRegionState
 
         var (_, angle, away, _) = Places[i];
         float off = Around(Atan2(w.Forward.X, w.Forward.Z) - angle * PI / 180f - r.Bearing);
-        r.Turning = Abs(off) > (r.Turning ? 0.08f : 0.55f);
-        if (r.Turning) r.Bearing += off * (1f - Exp(-1.5f * dt));
-        float loose = Smooth(Saturate(t / LoftSecs)), pull = 0.4f + 2.3f * loose;
-        Vector3 goal = _aura.Root + _aura.Velocity * 0.62f + new Vector3(Sin(r.Bearing) * away, 0.95f - 0.25f * r.Size + 0.25f * Hash01(r.Seed + 8), Cos(r.Bearing) * away);
+        int s = r.Seed + 500;
+        r.Turning = Abs(off) > (r.Turning ? 0.08f : HashRange(s, 0.35f, 0.85f));
+        if (r.Turning) r.Bearing += off * (1f - Exp(-HashRange(s + 1, 0.8f, 1.9f) * dt));
+        float loose = Smooth(Saturate(t / LoftSecs)), pull = 0.4f + HashRange(s + 2, 1.3f, 2.5f) * loose;
+        float way = r.Bearing + 0.42f * loose * Wander(s + 10, t / HashRange(s + 3, 4.5f, 7.5f)), far = away * (1f + 0.24f * loose * Wander(s + 11, t / HashRange(s + 4, 3.8f, 6.5f)));
+        // its middle over their head, whoever they are, and over most of the horns: it looks on from above
+        float over = Max(1.62f * (0.95f + 0.30f * r.Size + 0.25f * Hash01(r.Seed + 8)), (w.Body?.Height ?? 1.7f) + 0.30f) - 0.55f * r.Size;
+        Vector3 goal = _aura.Root + _aura.Velocity * HashRange(s + 5, 0.35f, 0.80f) + new Vector3(Sin(way) * far, over + 0.26f * loose * Wander(s + 12, t / HashRange(s + 6, 3.0f, 5.5f)), Cos(way) * far);
+        for (int j = 0; j < Relics.Length; j++)
+        {
+            ref readonly Relic o = ref Relics[j]; if (j == i || !o.On || !o.Skull || o.Aloft <= 0f) continue;
+            Vector3 from = r.At - o.At; from.Y = 0f; float gap = from.Length(), room = 0.95f * (r.Size + o.Size);
+            if (gap < room) goal += (gap > 0.05f ? from / gap : new Vector3(Cos(i), 0f, Sin(i))) * (1.6f * (room - gap));
+        }
         if (Vector3.Distance(goal, r.At) > 16f) { r.At = goal; r.Speed = Vector3.Zero; }
         r.Speed += (pull * pull * (goal - r.At) - 2f * pull * r.Speed) * dt;
         r.At += r.Speed * dt;
@@ -251,11 +275,32 @@ internal sealed class Hellscape : IRegionState
         r.Facing += Around(Atan2(look.X, look.Z) - r.Facing) * (1f - Exp(-2.2f * loose * dt));
     }
 
+    /// A way between -1 and 1 that never repeats: to somewhere new at each whole x, easing in and out.
+    static float Wander(int seed, float x)
+    {
+        int n = (int)Floor(x); float a = 2f * Hash01(seed * 31 + n * 7919) - 1f, b = 2f * Hash01(seed * 31 + (n + 1) * 7919) - 1f;
+        return Lerp(a, b, Smooth(x - n));
+    }
+
+    /// How one that floats is turned: glancing aside, tilting back and forth, rolling; and it leans into the way it goes.
+    (float Twist, float Tilt, float Roll) Tumble(in Relic r)
+    {
+        float k = Smooth(Saturate(r.Aloft / LoftSecs)), t = r.Aloft; if (k <= 0f) return default;
+        int s = r.Seed + 700; Vector3 z = new(Sin(r.Facing), 0f, Cos(r.Facing)), x = new(z.Z, 0f, -z.X);
+        float ahead = Math.Clamp(Vector3.Dot(r.Speed, z) * 0.07f, -0.25f, 0.25f), aside = Math.Clamp(Vector3.Dot(r.Speed, x) * 0.09f, -0.30f, 0.30f);
+        return (k * (0.34f * Wander(s, t / HashRange(s + 1, 2.6f, 4.6f)) + 0.05f * Sin(t * HashRange(s + 2, 0.9f, 1.5f) + s % 7)),
+                k * (0.17f * Wander(s + 3, t / HashRange(s + 4, 2.0f, 3.6f)) + 0.05f * Sin(t * HashRange(s + 5, 1.0f, 1.7f) + s % 11) - ahead - 0.17f),      // and it looks down at them
+                k * (0.24f * Wander(s + 6, t / HashRange(s + 7, 2.2f, 4.0f)) + 0.06f * Sin(t * HashRange(s + 8, 0.8f, 1.4f) + s % 13) - aside));
+    }
+
     /// The bob and sway of one that floats, and its fall as the doom lifts.
     Vector3 Bob(in Relic r)
     {
-        float k = Smooth(Saturate(r.Aloft / LoftSecs)), ph = r.Seed % 89;
-        return new Vector3(0.03f * Sin(_f.Age * 0.71f + ph), 0.075f * Sin(_f.Age * 1.55f + ph) + 0.02f * Sin(_f.Age * 2.7f + ph * 1.7f), 0.03f * Cos(_f.Age * 0.63f + ph)) * k
+        float k = Smooth(Saturate(r.Aloft / LoftSecs)), ph = r.Seed % 89, t = _f.Age; int s = r.Seed + 900;
+        // from side to side as it looks at you, and a little to and fro
+        float side = 0.11f * Sin(t * HashRange(s, 0.75f, 1.25f) + ph) + 0.08f * Wander(s + 1, t / 1.9f), deep = 0.05f * Cos(t * HashRange(s + 2, 0.5f, 0.8f) + ph);
+        float high = HashRange(s + 3, 0.06f, 0.10f) * Sin(t * HashRange(s + 4, 1.25f, 1.85f) + ph) + 0.02f * Sin(t * 2.7f + ph * 1.7f) + 0.05f * Wander(s + 5, t / 2.3f), sin = Sin(r.Facing), cos = Cos(r.Facing);
+        return new Vector3(cos * side + sin * deep, high, cos * deep - sin * side) * k
              - new Vector3(0f, r.Aloft > 0f ? 0.8f * _f.Leave * _f.Leave : 0f, 0f);
     }
 
@@ -325,7 +370,7 @@ internal sealed class Hellscape : IRegionState
             path.Count = n; path.BuildArc();
             _scene.AddStroke(new StrokePrimitive
             {
-                Path = path, Role = PrimitiveRole.Horn, Reveal = 1f, WidthHint = 2f * r.Root * r.Size * _aura.View.PixelsAt(dist, _f.Size), Brightness = _f.Alpha,
+                Path = path, InWorld = true, Role = PrimitiveRole.Horn, Reveal = 1f, WidthHint = 2f * r.Root * r.Size * _aura.View.PixelsAt(dist, _f.Size), Brightness = _f.Alpha,
                 Seed = r.Seed & 0xFFFF, Agitation = Saturate(_heat * 0.5f), ColorOverride = _f.Color,
             });
         }
@@ -365,10 +410,17 @@ internal sealed class Hellscape : IRegionState
                 float jolt = Min(1.2f, shudder), t = _f.Age * 31f + r.Seed % 97;
                 if (r.Aloft > 0f) { g = 1f; jolt *= Exp(-r.Aloft * 2f); }
                 Vector3 foot = r.At + Bob(in r) + new Vector3(Sin(t), 0f, Cos(t * 1.31f)) * (0.013f * jolt * r.Size);
-                float ground = r.Skull ? 1f - Smooth(Saturate(r.Aloft / 0.45f)) : 1f, nod = r.Aloft > 0f ? 0.05f * Sin(_f.Age * 1.1f + r.Seed % 31) : 0f, gone = r.Aloft > 0f ? Smooth(Saturate(_f.Leave * 1.3f)) : 0f;
+                float ground = r.Skull ? 1f - Smooth(Saturate(r.Aloft / 0.45f)) : 1f, gone = r.Aloft > 0f ? Smooth(Saturate(_f.Leave * 1.3f)) : 0f;
                 float eyes = Saturate((_f.Age - r.Born - 1.2f) / 1.0f) * (0.55f + 0.25f * Sin(_f.Age * 1.7f + r.Seed % 13) + 0.9f * _hit + 0.7f * _urgency) * (1f - Smooth(_f.Leave));
-                fx.Relic(r.Skull, foot, r.Size, r.Facing + 0.03f * jolt * Sin(t * 0.83f), r.Lean * (0.35f + 0.65f * ground) + nod + 0.035f * jolt * Sin(t * 0.71f), Min(g, 1.05f), Saturate(_f.Alpha * k) * (1f - gone) * Smooth(Saturate((dist - 0.9f) / 0.9f)),
-                         FireAt(foot), 0.35f + 0.65f * Min(_heat, 1.6f), ground, r.Skull ? eyes : 0f, r.Span, r.Root, tint, tinted, r.Seed, front: dist < eyeToCentre);
+                var (twist, tilt, roll) = Tumble(in r); float face = r.Facing + twist + 0.03f * jolt * Sin(t * 0.83f), lean = r.Lean * (0.35f + 0.65f * ground) + tilt + 0.035f * jolt * Sin(t * 0.71f);
+                if (r.Aloft > 0f)
+                {
+                    // it turns about its middle, not about its snout
+                    Vector3 z = new(Sin(face), 0f, Cos(face)), x = new(z.Z, 0f, -z.X), up = (Vector3.UnitY * Cos(lean) - z * Sin(lean)) * Cos(roll) - x * Sin(roll);
+                    foot += (Vector3.UnitY - up) * (0.55f * r.Size * Smooth(Saturate(r.Aloft / LoftSecs)));
+                }
+                fx.Relic(r.Skull, foot, r.Size, face, lean, Min(g, 1.05f), Saturate(_f.Alpha * k) * (1f - gone) * Smooth(Saturate((dist - 0.9f) / 0.9f)),
+                         FireAt(foot), 0.35f + 0.65f * Min(_heat, 1.6f), ground, r.Skull ? eyes : 0f, r.Span, r.Skull ? roll : r.Root, tint, tinted, r.Seed, front: dist < eyeToCentre);
             }
             Debris(fx, in r, k);
             if (r.Aloft > 0f) Trail(fx, in r, k);

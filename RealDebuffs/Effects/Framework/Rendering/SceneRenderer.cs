@@ -68,6 +68,7 @@ public sealed class SceneRenderer
             FrameProbe.Owner(r.Owner);
             IRegionMaterial? mat = null;
             PushColorOverride(r.ColorOverride);
+            if (scene.Gpu.Fx is { } fx) fx.NoGlass = scene.ShownOf(r.Owner) == Shown.World;
             try
             {
                 mat = scene.Materials.Region(r.Owner, r.Kind);
@@ -76,6 +77,7 @@ public sealed class SceneRenderer
             catch (Exception e) { if (mat != null) DrawGuard.Fail(mat, r.Owner, e); }
             finally { PopColorOverride(); }
         }
+        if (scene.Gpu.Fx is { } done) done.NoGlass = false;
     }
 
     /// A stroke, then the coats lying on it (a layered host takes one of them among its own passes).

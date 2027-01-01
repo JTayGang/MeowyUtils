@@ -5,6 +5,8 @@ namespace RealDebuffs.Effects.Framework.Anatomy;
 public sealed class HauledBody
 {
     readonly TentacleHoldController _controller = new();
+    /// How much higher whoever is hung by a line is than what arms lift, in yalms: feet hang down, and must be plainly off the ground.
+    public const float HungHigher = 0.30f;
     readonly HoldConfig _config = new() { EnableSuspension = false, PoseVariety = 0f, LiftHeight = 0.34f, Motion = HoldMotion.Carried, Hauled = true, ChestLed = true, GroundStruggle = 0.55f };
     readonly TentacleRagdoll _ragdoll = new();
     readonly TentacleSuspensionSettings _solver = new() { Struggle = 0.35f };
@@ -40,7 +42,11 @@ public sealed class HauledBody
 
     public bool HasRig => _rig != null;
     /// Something still has the body, or it is settling back into its animation.
-    public bool Active => _controller.Active || _bearing.Active;
+    public bool Active => Hauling || _statue.Active;
+    bool Hauling => _controller.Active || _bearing.Active;
+    readonly Statue _statue = new();
+    /// The part of it that turns to stone.
+    public Statue Statue => _statue;
     /// How far it has been taken up or down, 0..1.
     public float Lift => _controller.Lift;
     /// The posture it is held in, or null while it is only hauled on.
@@ -54,15 +60,25 @@ public sealed class HauledBody
     public float JointGap => _ragdoll.MaxJointGap();
     public int Resets => _ragdoll.Resets;
 
+    /// This posture, whatever the choice would give: for looking at one.
+    public Posture? Shown { get; set; }
+
+    /// Lets go at once, without falling; the next step is the animation again.
+    public void Drop()
+    {
+        _statue.Reset(); _controller.Reset(); _ragdoll.Invalidate(); _bearing.Reset(); _facing.Reset(); _hands?.Reset(); _tail?.Reset();
+        _posture = null; _taken = _up = _pace = _strain = _tailLoose = _lain = 0f; _dropped = _tempered = _wrote = false;
+    }
+
     public HauledBody()
     {
-        _config.Choose = mask => { _posture = _hung ? Anatomy.Posture.PickHung(mask, _choice) : _pinned ? Anatomy.Posture.PickPin(mask, _choice) : Anatomy.Posture.Pick(_config.Style, mask, _choice); return _posture.Vary(_choice); };
+        _config.Choose = mask => { _posture = Shown != null ? Shown : _hung ? Anatomy.Posture.PickHung(mask, _choice) : _pinned ? Anatomy.Posture.PickPin(mask, _choice) : Anatomy.Posture.Pick(_config.Style, mask, _choice); return _posture.Vary(_choice); };
         _controller.Config = _config;
     }
 
     public void Reset()
     {
-        _controller.Reset(); _ragdoll.Invalidate(); _bearing.Reset(); _taken = 0f;
+        _statue.Forget(); _controller.Reset(); _ragdoll.Invalidate(); _bearing.Reset(); _taken = 0f;
         _facing.Reset(); _hands?.Reset(); _tail?.Reset(); _posture = null; _up = _pace = _strain = _tailLoose = 0f; _dropped = _tempered = false;
         _rig = null; _map = null; _wrote = false;
     }
@@ -88,8 +104,14 @@ public sealed class HauledBody
     /// Fills work with the pose to draw and returns true, or false when the animation is to be left alone.
     public bool Step(float dt, TentacleModelPose animated, TentacleModelPose work, BodyHold hold, Vector3 root, Quaternion rotation, Vector3 scale, float groundY)
     {
+        bool hauled = Haul(dt, animated, work, hold, root, rotation, scale, groundY);
+        return _rig != null && _statue.Step(dt, hauled ? work : animated, work, _rig, hold, !Aloft, root, rotation, scale, groundY) || hauled;
+    }
+
+    bool Haul(float dt, TentacleModelPose animated, TentacleModelPose work, BodyHold hold, Vector3 root, Quaternion rotation, Vector3 scale, float groundY)
+    {
         if (_rig == null || _map == null) return false;
-        if (!hold.Any && !Active) { _wrote = _tempered = false; return false; }
+        if (!hold.Any && !Hauling) { _wrote = _tempered = false; return false; }
         const int limbs = TentacleHoldController.Limbs;
         Span<Vector3> pull = stackalloc Vector3[limbs], borne = stackalloc Vector3[limbs];
         float speed = dt > 1e-4f ? Vector3.Distance(root, _stood) / dt : 0f;
@@ -143,7 +165,7 @@ public sealed class HauledBody
             }
             int mask = 0;
             for (int i = 0; i < limbs; i++) if (input[i].Holding) mask |= 1 << i;
-            _config.MinLimbsToSuspend = hang ? 1 : 2; _config.Hauled = !hang;
+            _config.MinLimbsToSuspend = hang ? 1 : 2; _config.Hauled = !hang; _config.LiftExtra = hang ? HungHigher : 0f;
             if (mask != 0) _config.Style = hang ? HoldStyle.Suspend : Anatomy.Posture.Fitting(hold.Take == HoldTake.Pin ? HoldStyle.PinToGround : HoldStyle.Suspend, mask);
             _config.LiftSeconds = _config.Style == HoldStyle.PinToGround ? 1.35f : hang ? mask == 15 ? 1.25f : 0.85f : 3.4f;      // a line that is let fly is quicker than arms; by all four the body has to be turned over on the way
             _config.MaxAnchorSpeed = hang ? _posture?.Pose.Slung == true && held == 4 ? 2.2f : 5.2f : 2.4f;
@@ -156,7 +178,7 @@ public sealed class HauledBody
         float tired = Smooth(Saturate(_up / 9f));
         _solver.Travel = _config.Style == HoldStyle.Suspend;
         _controller.Struggle = _solver.Struggle = _config.Style == HoldStyle.PinToGround && _up > 0f ? Lerp(0.50f, 0.20f, tired) : _strain * Lerp(1f, 0.72f, tired);
-        _config.HipLed = _pinned; _solver.HeadStruggle = _pinned && _config.Style == HoldStyle.PinToGround ? 0.25f : 1f; _solver.TrunkStruggle = _solver.HeadStruggle < 1f ? 0.6f : 1f;
+        _config.HipLed = _pinned; _config.Mired = _pinned && (_choice & Anatomy.Posture.Mired) != 0; _solver.Grounded = _pinned && _config.Style == HoldStyle.PinToGround; _solver.HeadStruggle = _pinned && _config.Style == HoldStyle.PinToGround ? 0.25f : 1f; _solver.TrunkStruggle = _solver.HeadStruggle < 1f ? 0.6f : 1f;
         if (_pinned && _config.Style == HoldStyle.PinToGround && _up > 0f) _controller.Struggle = Lerp(1f, 0.72f, tired);      // as hard as in the air; the muscles less, which would shake the head
         // dropped, it goes on struggling with nothing, in fits that die down
         _lain = _up > 0f && _controller.Phase == HoldPhase.Releasing ? _lain + dt : 0f;

@@ -73,6 +73,9 @@ internal static class ShadowHand
     public static void Draw(FxBatch fx, ReadOnlySpan<Vector3> line, ReadOnlySpan<Vector3> hand, float size, float alpha, uint tint, bool tinted, int seed, float eyeOpen = 0f, int eyeStyle = 0)
     {
         if (fx.View is not { } view) return;
+        for (int i = 2; i < line.Length; i += 2) fx.CastRod(line[i - 2], Arm((i - 2) / (line.Length - 1f)) * size, line[i], Arm(i / (line.Length - 1f)) * size, alpha);
+        fx.CastRod(line[^1], Arm(1f) * size, hand[2 * Joints + 1], 0.13f * size, alpha, hand[Joints + 1] - hand[4 * Joints + 1], 0.35f);      // the palm
+        for (int i = 0; i < Points; i++) if (i % Joints > 1) fx.CastRod(hand[i - 1], Radius(i % Joints - 1, i / Joints) * size, hand[i], Radius(i % Joints, i / Joints) * size, alpha);
         Span<Vector4> arm = stackalloc Vector4[line.Length], raw = stackalloc Vector4[Points], fingers = stackalloc Vector4[Points];
         Vector2 screen = fx.Screen; int n = 0;
         for (int i = 0; i < line.Length; i++)

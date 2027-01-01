@@ -21,12 +21,13 @@ public sealed class BindEffect : SceneEffect, IUsesWorld
     float _from; int _again;      // when the ropes on the screen were flung, and how many times over
     bool _clings;      // a snare has them, and will keep them past the end
 
-    /// Rope does not fade: it goes slack and drops, and the snares are drawn back into the ground.
-    public override float FadeOutSeconds => _clings ? Lingering : 2.6f;
-    /// ...but the snare that has them holds on, as Disease's tentacles do.
-    const float Lingering = 30f;
+    /// Rope does not fade: it goes slack and drops, and the snares are drawn back into the ground; but the one that has them holds on.
+    public override float FadeOutSeconds => _clings ? Captivity.Lingering : 2.6f;
     /// Seconds after the end when the last of those on the screen has dropped out of it.
     const float Fallen = 1.43f;
+
+    public override string? HardcoreNote => "A snare hauls you off your feet and hangs you from its pole until it lets go. Without this the rope only snags your ankle and slips off. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
 
     public BindEffect() : base(DebuffKind.Bind, "Bind",
         "Ropes are flung across the screen and hauled into a taut tangle, while snares lie in wait on the ground: step in one and it strings you up.",
@@ -47,7 +48,7 @@ public sealed class BindEffect : SceneEffect, IUsesWorld
             _snares.Update(scene, in f, _aura, strength);
             scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _snares });
         }
-        _clings = _aura.On && (f.Leaving ? _clings && _snares.Up : _snares.Caught);
+        _clings = _aura.On && (f.Leaving ? _clings && _snares.Up : _snares.Caught) && scene.Hardcore;
         _left = !f.Leaving ? -1f : _left < 0f ? f.Time : _left;
         float gone = _left < 0f ? -1f : Max(f.Time - _left, f.Leave * FadeOutSeconds), age = f.Age - _from;
 

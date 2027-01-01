@@ -40,6 +40,9 @@ public sealed class FallbackAttribute(string material) : Attribute
     public string Material { get; } = material;
 }
 
+/// Which half of an effect is shown: what is on the screen, what stands in the world, or both.
+public enum Shown : sbyte { Screen = -1, Both = 0, World = 1 }
+
 public struct StrokePrimitive
 {
     public DebuffKind Owner;
@@ -50,6 +53,8 @@ public struct StrokePrimitive
     public int   Seed;
     public float Phase;
     public bool  FlushStart;
+    /// It lies along something in the world, not on the glass.
+    public bool  InWorld;
 
     // optional hints; zero is neutral
 
@@ -433,6 +438,46 @@ public sealed class EffectScene
     public VignetteRequest Vignette;
     public DebuffKind CurrentOwner;
 
+    /// What the effect that emits now is to show, and whether it may do more than look: hold the player back, lift them, soak them. Set by Begin; whoever calls no Begin gets all of it.
+    public Shown Shown { get; private set; }
+    public bool Hardcore { get; private set; } = true;
+    readonly Shown[] _shownOf = new Shown[256];
+    WorldView? _world; VignetteRequest _vignette; int _strokes, _particles, _regions, _impacts;
+
+    /// Before an effect emits. Without its world half it knows of no world, and lays out on the screen what it has for that.
+    public void Begin(DebuffKind owner, Shown shown, bool hardcore)
+    {
+        CurrentOwner = owner; Shown = _shownOf[(byte)owner] = shown; Hardcore = hardcore;
+        _world = World; _vignette = Vignette; _strokes = Strokes.Count; _particles = Particles.Count; _regions = Regions.Count; _impacts = Impacts.Count;
+        if (shown == Shown.Screen) World = null;
+        if (Gpu.Fx is { } fx) fx.NoGlass = shown == Shown.World;
+    }
+
+    /// After it: without its screen half, everything that lies flat on the glass is taken out again. Regions that draw both kinds are told apart as they draw (FxBatch.NoGlass).
+    public void End()
+    {
+        if (Shown == Shown.World)
+        {
+            Vignette = _vignette;
+            Sift(Strokes, _strokes, static s => s.InWorld);
+            Sift(Particles, _particles, static p => p.ViewDepth > 0f || p.Volume != null);
+            Sift(Regions, _regions, static r => r.State != null && !r.HasEdge);
+            Sift(Impacts, _impacts, static _ => false);
+        }
+        World = _world; Shown = Shown.Both; Hardcore = true;
+        if (Gpu.Fx is { } fx) fx.NoGlass = false;
+    }
+
+    static void Sift<T>(List<T> list, int from, Func<T, bool> keep)
+    {
+        int n = from;
+        for (int i = from; i < list.Count; i++) if (keep(list[i])) list[n++] = list[i];
+        list.RemoveRange(n, list.Count - n);
+    }
+
+    /// What an effect was told to show this frame, for the renderer.
+    public Shown ShownOf(DebuffKind owner) => _shownOf[(byte)owner];
+
     public void Clear()
     {
         FrameProbe.BeginFrame();
@@ -447,6 +492,7 @@ public sealed class EffectScene
         Soaked = false;
         Vignette = default;
         CurrentOwner = default;
+        Array.Clear(_shownOf);
     }
 
     public void AddStroke(in StrokePrimitive s)  { var c = s; c.Owner = CurrentOwner; Strokes.Add(c); }

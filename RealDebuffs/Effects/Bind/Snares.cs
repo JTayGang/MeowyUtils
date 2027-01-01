@@ -13,11 +13,11 @@ internal sealed class Snares : IRegionState
     const float Cell = 5.2f, Far = 11f, Haven = 2.6f;
     const int Most = 40, Round_ = 30, Tail = 11;
     const float Ring = 0.34f, Thick = 0.0165f, HoleOff = 0.52f;
-    /// Seconds: hanging at least and at most; and from being let go until another can catch them.
-    const float HangLeast = 9f, HangMost = 14f, Rest = 6.5f;
+    /// Seconds from being let go until another can catch them.
+    const float Rest = 6.5f;
     const float LetSeconds = 1.9f;
-    /// How far into the leaving the one that has them holds on (BindEffect.Lingering seconds long).
-    const float LastHold = 0.88f;
+    const float LastHold = Captivity.LastHold;
+    readonly Barren _barren = new();
 
     sealed class Snare
     {
@@ -41,6 +41,9 @@ internal sealed class Snares : IRegionState
     Stage _stage;
     Snare _by = null!;
     int _ankle, _mask, _catches;
+    /// It may haul them up; else the noose only snags an ankle, tugs, and slips off.
+    bool _keeps;
+    const float TugSeconds = 0.85f, Never = 1e9f;
     float _at, _lift, _ends, _let, _tall, _arrive;
     bool _clings;
     Vector3 _stood, _tip, _bow, _loose, _looseWas;
@@ -75,7 +78,7 @@ internal sealed class Snares : IRegionState
         if (f.Fresh || Vector3.Distance(aura.Root, _root) > 30f)
         {
             _seed = f.Seed; _since = f.Age; _struck = aura.Root; _stage = Stage.None; _rested = 0f; _catches = 0; _clings = false;
-            foreach (var s in _snares) s.On = false;
+            foreach (var s in _snares) s.On = false; _barren.Clear();
             aura.View.MeasureLimbs?.Invoke();
         }
         _root = aura.Root;
@@ -88,9 +91,9 @@ internal sealed class Snares : IRegionState
             if (s.Left == 0f && s != Held && (Flat(s.Foot, _root) > Far + 2.5f || f.Leaving && f.Leave > Lerp(0.05f, 0.45f, Hash01(s.Seed + 9)))) s.Left = f.Age;
             if (s.Left > 0f && f.Age > s.Left + 0.9f) { s.On = false; continue; }
             // the ground is asked about at one place a frame, in turn
-            int k = s.Asked++ % 5; if (s.Asked < 6 || s.Asked % 40 < 5) s.Ground[k] = aura.View.GroundAt(k == 4 ? s.Hole : s.Foot + Side(k) * Ring);
+            int k = s.Asked++ % 5; if (s.Asked < 6 || s.Asked % 40 < 5) s.Ground[k] = aura.View.GroundBy(k == 4 ? s.Hole : s.Foot + Side(k) * Ring) ?? s.Ground[k];
         }
-        var hold = scene.Hold;
+        var hold = scene.Hold; _keeps = scene.Hardcore;
         if (_stage == Stage.None && !f.Leaving && f.Age > _rested && !hold.Any) Watch(b);
         if (_stage != Stage.None) Hang(b, hold);
     }
@@ -114,24 +117,28 @@ internal sealed class Snares : IRegionState
                 if (Hash01(s) > 0.90f) continue;
                 Vector3 foot = new((x + HashRange(s + 1, 0.12f, 0.88f)) * Cell, _root.Y, (z + HashRange(s + 2, 0.12f, 0.88f)) * Cell);
                 float away = Vector3.Distance(foot, middle);
-                if (away > Far || Flat(foot, _struck) < Haven) continue;
+                if (away > Far || Flat(foot, _struck) < Haven || _barren.Has(x, z, _root.Y)) continue;
                 bool sown = false; foreach (var n in _snares) if (n.On && n.X == x && n.Z == z) { sown = true; break; }
                 if (!sown && !Plant(x, z, foot, s, _f.Age + (first ? 0.35f + away * 0.09f + 0.35f * Hash01(s + 3) : 0.45f * Hash01(s + 3)))) return;
             }
     }
 
+    /// False when there are as many as there may be. Where the ground cannot take one, none is laid.
     bool Plant(int x, int z, Vector3 foot, int s, float born)
     {
         Snare? n = null; foreach (var q in _snares) if (!q.On) { n = q; break; }
         if (n == null) return false;
-        foot.Y = _aura.View.GroundAt(foot);
+        if (_aura.View.Solid(foot, Ring) is not { } floor) { _barren.Add(x, z, _root.Y); return true; }
+        foot.Y = floor;
         // the pole is not to come up between the character and the camera
         Vector3 eye = _aura.View.Eye - _root; eye.Y = 0f; eye = eye.LengthSquared() > 0.01f ? Vector3.Normalize(eye) : default;
         float turn = Hash01(s + 4) * Tau;
-        for (int k = 1; k < 8 && Cos(turn) * eye.X + Sin(turn) * eye.Z > 0.25f; k++) turn = Hash01(s + 4 + k * 41) * Tau;
+        Vector3 Out(float a) => foot + new Vector3(Cos(a), 0f, Sin(a)) * (Ring + HoleOff);
+        for (int k = 1; k < 8 && (Cos(turn) * eye.X + Sin(turn) * eye.Z > 0.25f || _aura.View.Solid(Out(turn), 0.12f) == null); k++) turn = Hash01(s + 4 + k * 41) * Tau;
+        if (_aura.View.Solid(Out(turn), 0.12f) is not { } under) { _barren.Add(x, z, _root.Y); return true; }
         n.On = true; n.Spent = false; n.X = x; n.Z = z; n.Seed = s; n.Asked = 0; n.Born = born; n.Left = 0f; n.Foot = foot;
-        n.Hole = foot + new Vector3(Cos(turn), 0f, Sin(turn)) * (Ring + HoleOff);
-        Array.Fill(n.Ground, foot.Y);
+        n.Hole = Out(turn) with { Y = under };
+        Array.Fill(n.Ground, foot.Y); n.Ground[4] = under;
         return true;
     }
 
@@ -164,7 +171,8 @@ internal sealed class Snares : IRegionState
         if (Set > 0) _mask = Set;
         // a foot goes straight up; anything else the rope must be flung round first
         _arrive = _mask == foot ? 0f : 0.28f;
-        _lift = _at + 0.20f + _arrive; _ends = _lift + HashRange(h + 3, HangLeast, HangMost);
+        _lift = _at + 0.20f + _arrive; _ends = _lift + HashRange(h + 3, Captivity.Least, Captivity.Most);
+        if (!_keeps) { _mask = foot; _arrive = 0f; _lift = Never; _ends = _at + TugSeconds; }
         _tall = Max(0.6f, Max(b[Joint.Head].Y - b.Root.Y, Stature(b)));
         for (int i = 0; i < 4; i++) Limb(b, i);
         _tip = s.Hole;
@@ -204,16 +212,16 @@ internal sealed class Snares : IRegionState
             return;
         }
         if (_stage == Stage.Snag && now >= _lift) _stage = Stage.Hang;
-        if (_f.Leaving != _clings) { _clings = _f.Leaving; _ends = _clings ? float.MaxValue : now + HashRange(_by.Seed + 4, HangLeast, HangMost); }
+        if (_keeps && _lift < Never && _f.Leaving != _clings) { _clings = _f.Leaving; _ends = _clings ? float.MaxValue : now + HashRange(_by.Seed + 4, Captivity.Least, Captivity.Most); }
         bool lost = Flat(_root, _stood) > 1.6f || Abs(_root.Y - _stood.Y) > 1.5f;       // carried off, or in combat, where the controls are left alone
-        if (now > _ends || lost || _f.Leaving && _f.Leave > LastHold)
+        if (now > _ends || lost || !_keeps && _stage == Stage.Hang || _f.Leaving && _f.Leave > LastHold)
         {
             _stage = Stage.Let; _let = now; _rested = now + Rest; _loose = _looseWas = Gather(); _loose += new Vector3(Hash01(_by.Seed) - 0.5f, 0f, Hash01(_by.Seed + 1) - 0.5f) * 0.03f;
             return;
         }
         // nothing else has them while they hang here
         Array.Clear(hold.Limbs);
-        hold.Strength = _strength; hold.Slows = hold.Stops = true;
+        hold.Strength = _strength; if (_keeps) hold.Slows = hold.Stops = true;
         if (_stage == Stage.Snag)
         {
             float jerk = Smooth(Saturate(t / 0.14f)); Vector3 way = _by.Hole - _mid[_ankle]; way.Y = 0f;
@@ -230,8 +238,8 @@ internal sealed class Snares : IRegionState
     /// They are free: from here on the snares lie in other places, and none right by them.
     void Shift() { _seed = unchecked(_seed * 31 + 104729 * _catches); _since = _f.Age; _struck = _root; }
 
-    /// How high the pole goes: over the body, and clear of what hangs from it. They are lifted off the ground by as much whatever their size, so by a wrist it is longest for its size on the smallest.
-    float Reach() => Max(_tall * 1.86f, _mask switch { 1 or 2 => 0.60f + _tall * 1.64f, 3 => 0.50f + _tall * 1.64f, 4 or 8 or 12 => 0.48f + _tall * 1.46f, 15 => 1.00f + _tall * 1.10f, _ => 0f });
+    /// How high the pole goes: over the body, and clear of what hangs from it. They are lifted off the ground by as much whatever their size, so by a wrist it is longest for its size on the smallest. Not longer by all of HungHigher, which looks too tall: the rope is shorter instead, but for the smallest, who have none to spare.
+    float Reach() => HauledBody.HungHigher - 0.20f * Saturate((_tall - 0.9f) / 0.6f) + Max(_tall * 1.86f, _mask switch { 1 or 2 => 0.60f + _tall * 1.64f, 3 => 0.50f + _tall * 1.64f, 4 or 8 or 12 => 0.48f + _tall * 1.46f, 15 => 1.00f + _tall * 1.10f, _ => 0f });
 
     /// The pole: whipped up out of the hole, over the character and past, and settling; dipping as it takes their weight; and back down when it is done.
     void Spring(float t, float dt)
@@ -248,14 +256,14 @@ internal sealed class Snares : IRegionState
         _bow = way;
     }
 
-    /// Where the ropes from the limbs come together, under the end of the pole.
+    /// Where the ropes from the limbs come together, under the end of the pole. Never close under it: what rope is left above would whip about, and turn the knot.
     Vector3 Gather()
     {
         Vector3 sum = Vector3.Zero; float top = -1e9f; int n = 0;
         for (int i = 0; i < 4; i++) if ((_mask >> i & 1) != 0) { sum += _mid[i]; top = Max(top, _mid[i].Y); n++; }
         sum /= Math.Max(n, 1); float spread = 0f;
         for (int i = 0; i < 4; i++) if ((_mask >> i & 1) != 0) spread = Max(spread, Vector3.Distance(_mid[i], sum));
-        Vector3 at = sum with { Y = top + (0.16f + 0.9f * spread) * _scale }, line = TentaclePoseMath.NormalizeOr(_tip - at, Vector3.UnitY);
+        Vector3 at = sum with { Y = top + Min((0.16f + 0.9f * spread) * _scale, Max(0.08f * _scale, 0.45f * (_tip.Y - top))) }, line = TentaclePoseMath.NormalizeOr(_tip - at, Vector3.UnitY);
         return at + line * 0.02f;
     }
 
@@ -307,9 +315,8 @@ internal sealed class Snares : IRegionState
             _wide[n] = r; _line[n++] = Out(p, 0.3f * (1f - u));
         }
         Rope(fx, n, a, Vector3.UnitY, s.Foot.Y, s.Seed);
-        int shadow = 0; Span<Vector3> under = stackalloc Vector3[24]; for (int k = 0; k < n && shadow < 24; k += 2) under[shadow++] = _line[k];
         if (out_ > 0.6f) Knot(fx, knot + way * 0.012f, way, r, a, s.Foot.Y, s.Seed);
-        fx.Shackle(hole, 0.085f, a, out_, under[..shadow], r * 1.1f, s.Seed);
+        fx.Shackle(hole, 0.085f, a, out_, s.Seed);
     }
 
     /// Across `way`, as it was a frame ago as nearly as may be.
@@ -447,8 +454,7 @@ internal sealed class Snares : IRegionState
             }
             else if (c > 0) Span_(fx, tops[0], off, slack, r, a, seed + 42, MainSpan);
         }
-        Span<Vector3> under = stackalloc Vector3[12]; for (int k = 0; k < 12; k++) under[k] = shaft[k * (pole - 1) / 11];
-        fx.Shackle(foot, 0.15f, a, broken, under, 0.030f * _scale, seed);
+        fx.Shackle(foot, 0.15f, a, broken, seed);
     }
     readonly Vector3[] _shaft = new Vector3[22];
     /// For the viewer: the pole, as it was drawn last.

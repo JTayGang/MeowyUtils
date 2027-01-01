@@ -110,7 +110,7 @@ public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer
     float _farAng, _bloodSeam, _bandAng, _circleAng;
 
     public DoomEffect() : base(DebuffKind.Doom, "Doom",
-        "A star is burnt into the ground around you and set alight, horns and skulls heave up out of the earth, and a sigil of blood counts down the time you have left.",
+        "A star is burnt into the ground around you and set alight, horns and skulls heave up out of the earth, and a sigil of blood counts down the time you have left. In the last seconds it grows to fill the screen, and a wolf's skull rises in it to claim you.",
         PaintOrder.Doom, "Doom",
         keywords: ["doom", "doomed", "demonic", "damned", "condemned"], envelope: true)
     {
@@ -143,8 +143,9 @@ public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer
         _toll = UpdateToll(f.Age);
         _view.Update(in f, extraTilt: 0.11f * _toll.Power * _toll.Hit + 0.04f * _toll.Echo);  // the toll thumps the whole stack
 
-        if (_aura.On) { EmitInWorld(scene); return; }
+        if (_aura.On) { EmitInWorld(scene); EmitCurse(scene); return; }
 
+        _f = new CastFrame(f.Size, f.Alpha * (1f - Smooth(Bite)), f.Gate, f.Leave, f.Leaving, f.Age, f.Time, f.Dt, f.Seed, f.Fresh, f.Resized, f.Color);       // the circle goes as the curse falls
         Span<ShockFront> fronts = stackalloc ShockFront[5];
         int frontCount = BuildFronts(fronts, f.Age, f.Short);
 
@@ -163,6 +164,8 @@ public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer
         EmitSparks(scene);
         EmitCinders(scene, fire);
         EmitMotes(scene);
+        _f = f;
+        EmitCurse(scene);
     }
 
 

@@ -27,6 +27,8 @@ internal class AfflictionState : IRegionState
 public abstract class AfflictionEffect : SceneEffect, IUsesWorld
 {
     AfflictionState? _state;
+    /// What it remembers, once it has shown.
+    private protected AfflictionState? State => _state;
     readonly uint _vignette;
     readonly float _thickness, _strength;
 
@@ -61,7 +63,7 @@ public abstract class AfflictionEffect : SceneEffect, IUsesWorld
         s.World = scene.World; s.Color = f.Color;
         s.FirstPerson = s.World is { HasCamera: true, Body: { } seen } w && Vector3.Distance(w.Eye, seen[Joint.Head]) < 0.55f * seen.Girth;
         Step(s, f);
-        scene.Soaked |= Soaks && f.Age > 0.8f && f.Leave < 0.9f;
+        scene.Soaked |= scene.Hardcore && Soaks && f.Age > 0.8f && f.Leave < 0.9f;
         s.Flash = scene.Flashes.Take(FlashAt(s), 0xFFFFFFFF, f.Dt);
         float a = Saturate(f.Alpha);
         scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = a, Tint = _vignette, ColorOverride = f.Color, State = s });

@@ -37,6 +37,8 @@ internal sealed class Feeler
 
     /// It is an arm with a hand at its end (Hysteria's), which grips rather than winds itself round, and goes for the legs first.
     public bool Hand;
+    /// It is a rope of slime (Poison's): it goes for limbs as a hand does, and closes over them.
+    public bool Slime;
     /// How far the hand is closed on the limb it has, 0..1; and where the grip is.
     float _shut; Vector3 _gripAt, _gripAxis, _gripAway; float _gripGirth;
     /// A hand's length.
@@ -339,6 +341,8 @@ internal sealed class Feeler
     enum Stance { Rearing, Crawling, Corkscrew, Arching, Peeking, Sweeping, Hooked, Coiled, Grasping, Groping, Elbowed, Clawing, Beckoning, Swaying, Peeping, Fanning }
     const int Stances = 8;
     static readonly Stance[] HandStances = [Stance.Grasping, Stance.Clawing, Stance.Swaying, Stance.Groping, Stance.Peeping, Stance.Elbowed, Stance.Fanning, Stance.Beckoning];
+    /// Slime's: nothing in it can bend sharply or stand up straight for long.
+    static readonly Stance[] SlimeStances = [Stance.Swaying, Stance.Peeping, Stance.Groping, Stance.Arching, Stance.Peeking, Stance.Fanning, Stance.Peeping, Stance.Swaying];
     /// How a hand is held in each of those: fingers spread, and curled.
     static readonly Vector2[] HandHeld = [new(1.0f, 0.10f), new(0.9f, 0.62f), new(0.55f, 0.42f), new(0.95f, 0.16f), new(0.85f, 0.30f), new(0.35f, 0.34f), new(1.0f, 0.06f), new(0.40f, 0.50f)];
     static readonly float[] StanceOut = [0.58f, 0.92f, 0.66f, 0.92f, 0.27f, 0.62f, 0.60f, 0.78f, 0.58f, 0.78f, 0.72f, 0.92f, 0.62f, 0.68f, 0.30f, 0.70f];
@@ -398,7 +402,7 @@ internal sealed class Feeler
         Vector3 side = Vector3.Cross(Vector3.UnitY, toward);
         float turn = t / HashRange(Seed + 10, 5.5f, 9f) + Hash01(Seed + 11), whole = Floor(turn), into = Smooth(Saturate((turn - whole) / 0.24f));
         int Held(float n) => ((_first + (int)n * 3) % HandStances.Length + HandStances.Length) % HandStances.Length;
-        Stance At(float n) => Hand ? HandStances[Held(n)] : (Stance)(((_first + (int)n * 3) % Stances + Stances) % Stances);
+        Stance At(float n) => Slime ? SlimeStances[Held(n)] : Hand ? HandStances[Held(n)] : (Stance)(((_first + (int)n * 3) % Stances + Stances) % Stances);
         Stance was = At(whole - 1f), now = At(whole);
         if (Hand) _held = Vector2.Lerp(HandHeld[Held(whole - 1f)], HandHeld[Held(whole)], into);
         // now and then it feels for something in short jabs
@@ -551,6 +555,28 @@ internal sealed class Feeler
         Span<Vector3> line = stackalloc Vector3[HandRows], hand = stackalloc Vector3[ShadowHand.Points];
         float size = Lay(line, hand, view.Eye, 0.15f);
         ShadowHand.Draw(fx, line, hand, size, alpha, tint, tinted, Seed, eyes * (1f - _shut), Seed % 5);
+    }
+
+    /// The places along it that Gel gives.
+    public const int GelRows = 8;
+
+    /// As slime: where it is and how thick, from below the ground to its end. Lumps travel along it to whatever it holds; drawn out it thins, and left alone it ends in a heavy drop.
+    public bool Gel(Span<Vector4> into)
+    {
+        if (!_faced || Grown < 0.02f) return false;
+        Span<Vector3> line = stackalloc Vector3[HandRows];
+        line[0] = Root - new Vector3(0f, 0.08f, 0f);
+        for (int i = 1; i < HandRows; i++) line[i] = TentacleStrandFrames.SampleCatmullRom(_line, (i - 1) / (HandRows - 2f));
+        if (_body is { Count: > 0 } body) ClearArm(line, body, Palm);
+        float whole = Palm * Lerp(0.55f, 1f, Smooth(Saturate(Grown * 2f))) / Sqrt(Max(1f, _stretch)), ph = Hash01(Seed + 7) * Tau, held = Smooth(_shut);
+        for (int i = 0; i < GelRows; i++)
+        {
+            float u = i / (GelRows - 1f), at = u * (HandRows - 1); int k = Math.Min((int)at, HandRows - 2);
+            float lump = 0.20f * Sin(8.5f * u - (1.6f + 1.2f * held) * _now + ph) + 0.10f * Sin(15f * u + 0.9f * _now + 2f * ph);
+            float thick = Lerp(0.36f, 0.135f, Pow(u, 0.6f)) * (1f + lump * Smooth(Saturate(u * 4f))) * (1f - 0.22f * _tension * held * Sin(PI * u)) + 0.105f * Smooth(Saturate((u - 0.80f) / 0.20f)) * (1f - held);
+            into[i] = new(Vector3.Lerp(line[k], line[k + 1], at - k), thick * whole);
+        }
+        return true;
     }
 
     /// The arm from below the ground to the wrist, and the hand, clear of the body it has hold of. Returns the hand's length. turn: how quickly it comes round to face the eye.

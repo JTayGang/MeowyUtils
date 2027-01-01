@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework;
 
 /// Which vertex/pixel pair of Fx.hlsl draws an instance. Order is the renderer's and the lab's table: append only.
-public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Drench, Downpour, Shackle, Shade, Count }
+public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Drench, Downpour, Shackle, Shade, Gel, Ooze, Pitch, Shatter, Bolt, Gale, Lily, Curse, Count }
 
 /// Strip pixel styles.
 public enum FxStrip { Glow, Fracture, Wound, Shade }
@@ -15,17 +15,17 @@ public enum FxScreen { Wash, Vignette, Shock, Vision, Haze, Edge, Lens, Water, A
 // The three enums below are the style numbers of Afflict.hlsl: append only.
 
 /// Passes that work on the picture as a lens or an eye would (Lens pipe).
-public enum FxLens { Drowse, Concuss, Liquid, Grade, Flush, Stale }
+public enum FxLens { Drowse, Concuss, Liquid, Grade, Flush, Stale, Colourless, Glare }
 
 /// Passes that rebuild each pixel's place in the world from the game's depth (World pipe).
-public enum FxWorld { Stone, Tar, Rain, Dust, Light, Scorch, Membrane, Bands, Tag, Echo, Pallor }
+public enum FxWorld { Tar = 1, Rain, Dust, Light, Scorch, Membrane, Bands, Tag, Echo, Pallor }
 
 /// Small things with a place in the world, hidden by whatever stands in front of them (Spark pipe).
 public enum FxSpark { Arc, Mote, Chip, Vapor, Strand, Ash, Spatter }
 
 /// One frame of the Fx layer: instances of six float4 each, in two layers (under the strokes, over everything), each drawn in three
 /// steps: the backdrop (washes, vignettes, haze), then soft matter at half resolution (fire, smoke), then the sharp geometry. Harness-safe: the host renderer and gpu_lab both read exactly this.
-public sealed class FxBatch
+public sealed partial class FxBatch
 {
     public const int Floats = 6, MaxPerBucket = 12288, Buckets = 6;
     public const int FireBottom = 256, FireSide = 128, FireTexels = FireBottom + 2 * FireSide, WaterTexels = 256, TableTexels = FireTexels + WaterTexels;
@@ -98,6 +98,9 @@ public sealed class FxBatch
     /// Distance along the view (yalms) of the particle being drawn; its sprites and letters hide behind nearer things. 0: on the glass.
     public float ViewDepth;
 
+    /// Only what stands in the world is wanted: every pass that lies on the glass draws nothing (EffectScene.Begin).
+    public bool NoGlass;
+
     /// Materials add to this layer; SceneRenderer sets it (regions under, strokes and particles over).
     public bool Over;
     public bool NeedsScene;
@@ -114,8 +117,8 @@ public sealed class FxBatch
     public void Clear()
     {
         foreach (var b in B) { b.Count = 0; b.Runs.Clear(); }
-        Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null; ViewDepth = 0f;
-        FleshUsed = 0; Arms.Clear(); HasWater = false; Streams.Clear(); Crowns = Droplets = default; _crowns.Clear(); _droplets.Clear(); Irons.Clear(); Cords.Clear(); Outlines = false;
+        Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null; ViewDepth = 0f; NoGlass = false;
+        FleshUsed = 0; Arms.Clear(); HasWater = false; Streams.Clear(); Crowns = Droplets = default; _crowns.Clear(); _droplets.Clear(); Irons.Clear(); Cords.Clear(); Outlines = HasTar = false; Solid.Clear(); Fine.Clear();
     }
 
     bool _backdrop = true;
@@ -167,6 +170,7 @@ public sealed class FxBatch
     public void Strand(FxStrip style, ReadOnlySpan<Vector2> pts, ReadOnlySpan<float> halfPx, ReadOnlySpan<uint> colors,
                        float glowPx, float intensity, int seed, float minStepPx = 3f, bool? over = null)
     {
+        if (NoGlass) return;
         int n = Math.Min(pts.Length, Keep.Length);
         if (n < 2) return;
         // decimate: points closer than minStepPx add triangles and nothing to see
@@ -214,6 +218,7 @@ public sealed class FxBatch
     /// One straight segment with rounded ends (spokes, short slivers, spark streaks).
     public void Segment(FxStrip style, Vector2 a, Vector2 b, float halfA, float halfB, uint colA, uint colB, float glowPx, float intensity, int seed, bool? over = null)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Strip, over: over);
         if (d.IsEmpty) return;
         Vector2 n = Normal(a, b);
@@ -229,6 +234,7 @@ public sealed class FxBatch
     public void Sprite(FxSprite style, Vector2 center, Vector2 half, uint color, int seed, float rotation = 0f,
                        float p0 = 0f, float p1 = 0f, float p2 = 0f, float p3 = 0f, bool? over = null)
     {
+        if (NoGlass) return;
         bool soft = style is FxSprite.Flame or FxSprite.Smoke;
         var d = Add(soft ? FxPipe.Soft : FxPipe.Sprite, soft, over);
         if (d.IsEmpty) return;
@@ -244,6 +250,7 @@ public sealed class FxBatch
     /// the draught pushing its flame (radii at the tip) and a quick flicker 0..1.
     public void Candle(Vector2 foot, float r, float height, float rotation, uint color, float burn, float push, float flicker, bool tinted, int seed)
     {
+        if (NoGlass) return;
         const float Side = 4.2f, Below = 1.2f, Above = 7.2f;   // the quad round it, radii (Fx.hlsl CandlePixel)
         var d = Add(FxPipe.Sprite);
         if (d.IsEmpty) return;
@@ -261,6 +268,7 @@ public sealed class FxBatch
     /// round each of `gaps` evenly spaced places, the first at gapAngle (from a toward b).
     public void FireRing(Vector2 centre, Vector2 a, Vector2 b, float height, float width, float intensity, uint tint, float tintAmount, int gaps, float gapAngle, int seed)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Soft, soft: true);
         if (d.IsEmpty) return;
         Vector2 ext = new(Sqrt(a.X * a.X + b.X * b.X) + width * 3f + height * 0.7f, Sqrt(a.Y * a.Y + b.Y * b.Y) + width * 3f + height * 1.8f);
@@ -295,6 +303,7 @@ public sealed class FxBatch
     /// A polygon of broken pane: it shows what is behind it shifted by its own tilt. Up to 8 corners (more are thinned).
     public void Facet(ReadOnlySpan<Vector2> poly, Vector2 center, Vector2 tilt, float alpha, float sheen, float tone, uint tint)
     {
+        if (NoGlass) return;
         int n = poly.Length;
         if (n < 3) return;
         var d = Add(FxPipe.Facet);
@@ -310,9 +319,144 @@ public sealed class FxBatch
         }
     }
 
-    /// A falling chip: an extruded quad tumbling in 3D.
-    public void Shard(Vector2 center, float size, float thickness, Vector3 rotation, float alpha, uint tint, int seed)
+    /// The sky as broken glass (Shatter.hlsl). blows, two float4 each: the way to it and how far it reaches, radians, then seconds since, a seed, and 1 for the one an eye opens behind.
+    /// open 0..1: how far the cracks stand open; gone and broken 0..1: how much of the sky has fallen out, how bad it all is.
+    public void Shatter(ReadOnlySpan<Vector4> blows, float alpha, float open, float glow, float gone, float broken, uint tint, bool tinted)
     {
+        if (View == null || alpha <= 0.004f || blows.Length < 2 || FleshUsed + blows.Length > FleshTexels) return;
+        var d = AddFirst(FxPipe.Shatter); if (d.IsEmpty) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        d[0] = new(0f, alpha, open, glow); d[1] = new(0f, 0f, Screen.X, Screen.Y); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = new(FleshUsed, blows.Length / 2, gone, broken); d[4] = d[5] = default;
+        blows.CopyTo(FleshData.AsSpan(FleshUsed)); FleshUsed += blows.Length; Outlines = NeedsScene = UsesWorld = true;
+    }
+
+    /// The skull of Doom's last seconds on the glass (Curse.hlsl), and the dark that closes round the eye. at and unit: its middle and half its height, px; there 0..1: how much of it has
+    /// gathered; jaw: how far it hangs open, radians; burn: the fire in its eyes; crack, near (1: past the eye, gone) and dark 0..1; turn: yaw, pitch, roll.
+    public void Curse(Vector2 at, float unit, float alpha, float there, float jaw, float burn, float crack, float near, float dark, Vector3 turn, int seed, uint tint, bool tinted)
+    {
+        if (NoGlass || alpha <= 0.004f || (there <= 0.002f && dark <= 0.002f)) return;
+        Vector2 r = new(1.62f * unit), lo = dark > 0.002f ? Vector2.Zero : Vector2.Max(at - r, Vector2.Zero), hi = dark > 0.002f ? Screen : Vector2.Min(at + r, Screen); if (hi.X <= lo.X || hi.Y <= lo.Y) return;
+        var d = Add(FxPipe.Curse, top: true); if (d.IsEmpty) return;
+        NeedsScene = true;
+        d[0] = new(0f, Saturate(alpha), Saturate(there), Saturate(dark)); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = new(at, unit, (seed & 255) * 0.137f); d[4] = new(jaw, burn, crack, Saturate(near)); d[5] = new(turn, 0f);
+    }
+
+    // ---- Infirmity's lilies (Lily.hlsl) ----
+
+    Span<Vector4> Lily(int style, float alpha, float p0, float p1, Vector2 lo, Vector2 hi, uint tint)
+    {
+        lo = Vector2.Max(lo, Vector2.Zero); hi = Vector2.Min(hi, Screen); if (alpha <= 0.004f || hi.X <= lo.X || hi.Y <= lo.Y) return default;
+        var d = Add(FxPipe.Lily, top: true); if (d.IsEmpty) return default;
+        NeedsScene = true; if (View != null) UsesWorld = true;
+        d[0] = new(style, Saturate(alpha), p0, p1); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint); return d;
+    }
+
+    /// A lily in the world. at: where its petals spring from; face: the way it looks; len: of a petal; open, wilt and gone 0..1: bud to flower, flower to husk, husk to nothing; glow: the light in its throat.
+    public void Lily(Vector3 at, Vector3 face, float len, float alpha, float open, float wilt, float gone, float glow, float turn, int seed, uint tint)
+    { CastLily(at, face, len, alpha * (1f - gone), open, wilt, turn); if (View != null && View.TrySphereRect(at, 1.14f * len, Screen, out var lo, out var hi) && Lily(0, alpha, len, glow, lo, hi, tint) is { IsEmpty: false } d) { d[3] = new(at, open); d[4] = new(face, wilt); d[5] = new(turn, (seed & 255) * 0.137f, gone, 0f); } }
+
+    /// The same on the glass: pixels, and face in x right, y up, z toward the viewer. back 0..0.9: how far behind the others it stands.
+    public void LilyGlass(Vector2 at, Vector3 face, float len, float alpha, float open, float wilt, float gone, float glow, float turn, int seed, uint tint, float back = 0f)
+    { if (NoGlass) return; Vector2 r = new(1.14f * len); if (Lily(1, alpha, len, glow, at - r, at + r, tint) is { IsEmpty: false } d) { d[3] = new(at, 0f, open); d[4] = new(face, wilt); d[5] = new(turn, (seed & 255) * 0.137f, gone, back); } }
+
+    /// A stem or a leaf, bent toward knee on its way. half: half its width, yalms; grown 0..1: how much of it is there.
+    public void Blade(Vector3 from, Vector3 knee, Vector3 to, float half, bool leaf, float alpha, float grown, float wilt, float gone, int seed, uint tint)
+    {
+        CastBlade(from, knee, to, half, leaf, alpha * (1f - gone), grown);
+        if (View == null || !View.TryProject(from, Screen, out var a, out float wa) || !View.TryProject(knee, Screen, out var b, out _) || !View.TryProject(to, Screen, out var c, out float wc) || wa < 0.3f || wc < 0.3f) return;
+        Blade(a, b, c, wa, wc, Max(half * View.PixelsAt(wa, Screen), 0.6f), leaf, alpha, grown, wilt, gone, seed, tint);
+    }
+
+    public void BladeGlass(Vector2 from, Vector2 knee, Vector2 to, float half, bool leaf, float alpha, float grown, float wilt, float gone, int seed, uint tint, float back = 0f) { if (!NoGlass) Blade(from, knee, to, 0f, 0f, half, leaf, alpha, grown, wilt, gone, seed, tint, back); }
+
+    void Blade(Vector2 a, Vector2 b, Vector2 c, float wa, float wc, float half, bool leaf, float alpha, float grown, float wilt, float gone, int seed, uint tint, float back = 0f)
+    {
+        Vector2 r = new(half * 1.3f + 1.5f); if (grown <= 0.01f) return;
+        if (Lily(2, alpha, half, (leaf ? 1f : 0f) + Min(back, 0.9f), Vector2.Min(Vector2.Min(a, b), c) - r, Vector2.Max(Vector2.Max(a, b), c) + r, tint) is { IsEmpty: false } d) { d[3] = new(a.X, a.Y, b.X, b.Y); d[4] = new(c.X, c.Y, wc, wa); d[5] = new(grown, wilt, (seed & 255) * 0.137f, gone); }
+    }
+
+    /// Three gashes on whatever of the character is within reach, that burn along their edges. along: the way they run; step: from one to the next; open 0..1; drink 0..1: how hard they burn.
+    public void Gash(Vector3 at, Vector3 along, Vector3 step, float reach, float alpha, float open, float drink, float age, int seed, uint tint, Vector2 lo, Vector2 hi)
+    { if (View != null && open > 0.01f && Lily(3, alpha, drink, age, lo, hi, tint) is { IsEmpty: false } d) { d[3] = new(at, open); d[4] = new(along, reach); d[5] = new(step, (seed & 255) * 0.137f); } }
+
+    // ---- Windburn's storm (Gale.hlsl) ----
+
+    Span<Vector4> Gale(int style, float alpha, float p0, float p1, Vector2 lo, Vector2 hi, uint tint, bool first = false)
+    {
+        if (alpha <= 0.004f || hi.X <= lo.X || hi.Y <= lo.Y) return default;
+        var d = first ? AddFirst(FxPipe.Gale) : Add(FxPipe.Gale, top: true); if (d.IsEmpty) return default;
+        NeedsScene = true; if (style < 3) UsesWorld = true;
+        d[0] = new(style, Saturate(alpha), p0, p1); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint); d[3] = d[4] = d[5] = default; return d;
+    }
+
+    /// The cyclone. foot: where it stands; radius: there; lean: how far it leans in a yalm of height (x, z); turns: how often it has gone round.
+    public void Cyclone(Vector3 foot, float radius, float tall, Vector2 lean, float alpha, float gust, float turns, float seed, uint tint, Vector2 lo, Vector2 hi)
+    { if (View != null && Gale(0, alpha, gust, turns, lo, hi, tint, first: true) is { IsEmpty: false } d) { d[3] = new(foot, radius); d[4] = new(lean.X, lean.Y, tall, seed); } }
+
+    /// A crescent of cutting wind that goes along way, lying in the plane of way and along. through: where it cuts; gone: how far past that it is; span: half of it from tip to tip; since: seconds since it cut (below 0: it has yet to).
+    public void Crescent(Vector3 through, Vector3 way, Vector3 along, float gone, float span, float alpha, float bright, float age, float since, int seed, uint tint)
+    {
+        if (View == null) return;
+        Vector3 at = through + way * gone; Vector2 lo = Vector2.Zero, hi = Screen; bool blade = bright > 0.004f && View.TrySphereRect(at - way * (0.5f * span), 1.5f * span, Screen, out lo, out hi);
+        if (since >= 0f && View.TryBodyRect(Screen, 0.12f, out var blo, out var bhi)) { lo = blade ? Vector2.Min(lo, blo) : blo; hi = blade ? Vector2.Max(hi, bhi) : bhi; } else if (!blade) return;
+        if (Gale(1, alpha, age, span, lo, hi, tint) is { IsEmpty: false } d) { d[3] = new(at, blade ? bright : 0f); d[4] = new(way, since); d[5] = new(along, (seed & 255) * 0.137f); }
+    }
+
+    /// A feather. along: from quill to tip; across: the way its vane is spread; half: of its length; glow: how much light is in it.
+    public void Feather(Vector3 at, Vector3 along, Vector3 across, float half, float alpha, float glow, int seed, uint tint)
+    { CastRod(at - along * (0.62f * half), 0.01f * half, at + along * half, 0.01f * half, alpha, across, 0.08f, 0.22f * half); if (View != null && alpha > 0.004f && View.TrySphereRect(at, half * 1.08f, Screen, out var lo, out var hi) && Gale(2, alpha, half, glow, lo, hi, tint) is { IsEmpty: false } d) { d[3] = new(at, seed & 255); d[4] = new(along, 0f); d[5] = new(across, 0f); } }
+
+    /// Wind going by at the border of the glass. blow 0..1: how hard just now.
+    public void Stream(float alpha, float gust, float turns, float seed, float blow, uint tint) { if (!NoGlass && Gale(3, alpha, gust, turns, Vector2.Zero, Screen, tint) is { IsEmpty: false } d) d[3] = new(seed, blow, 0f, 0f); }
+
+    /// A cut in the glass that gapes and closes. half: half its width, pixels.
+    public void GlassCut(Vector2 from, Vector2 to, float half, float alpha, float age, int seed, uint tint)
+    {
+        if (NoGlass) return;
+        Vector2 reach = new(Vector2.Distance(from, to) * 0.12f + half * 8f);
+        if (Gale(4, alpha, age, half, Vector2.Max(Vector2.Min(from, to) - reach, Vector2.Zero), Vector2.Min(Vector2.Max(from, to) + reach, Screen), tint) is { IsEmpty: false } d) { d[3] = new(from.X, from.Y, to.X, to.Y); d[4] = new(seed & 255, 0f, 0f, 0f); }
+    }
+
+    /// One arc with its forks (Volt.hlsl). at: place and half its thickness in yalms, below 0 where a new branch starts. Hidden by whatever stands before it.
+    public void Bolt(ReadOnlySpan<Vector4> at, float alpha, uint tint, int seed)
+    {
+        if (View == null || alpha <= 0.004f || at.Length < 2 || FleshUsed + at.Length > FleshTexels) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        Vector2 lo = new(float.MaxValue), hi = new(float.MinValue); int n = FleshUsed;
+        foreach (var p in at)
+        {
+            if (!View.TryProject(new(p.X, p.Y, p.Z), Screen, out var px, out float w) || w < 0.25f) return;
+            float wide = Abs(p.W) * View.PixelsAt(w, Screen), reach = 26f * Max(wide, 0.8f);
+            FleshData[n++] = new(px, p.W < 0f ? -Max(wide, 0.05f) : Max(wide, 0.05f), w); lo = Vector2.Min(lo, px - new Vector2(reach)); hi = Vector2.Max(hi, px + new Vector2(reach));
+        }
+        lo = Vector2.Max(lo, Vector2.Zero); hi = Vector2.Min(hi, Screen); if (hi.X <= lo.X || hi.Y <= lo.Y) return;
+        var d = Add(FxPipe.Bolt, top: true); if (d.IsEmpty) return;
+        UsesWorld = Outlines = true;
+        d[0] = new(FleshUsed, at.Length, Saturate(alpha), (seed & 255) * 0.137f); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint); d[3] = d[4] = d[5] = default;
+        FleshUsed = n;
+    }
+
+    /// The same on the glass. at: pixel xy, 0, half its thickness in pixels, below 0 where a new branch starts.
+    public void BoltGlass(ReadOnlySpan<Vector4> at, float alpha, uint tint, int seed)
+    {
+        if (NoGlass) return;
+        if (alpha <= 0.004f || at.Length < 2 || FleshUsed + at.Length > FleshTexels) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        Vector2 lo = new(float.MaxValue), hi = new(float.MinValue); int n = FleshUsed;
+        foreach (var p in at) { Vector2 px = new(p.X, p.Y), reach = new(26f * Max(Abs(p.W), 0.8f)); FleshData[n++] = new(px, p.W, 0f); lo = Vector2.Min(lo, px - reach); hi = Vector2.Max(hi, px + reach); }
+        lo = Vector2.Max(lo, Vector2.Zero); hi = Vector2.Min(hi, Screen); if (hi.X <= lo.X || hi.Y <= lo.Y) return;
+        var d = Add(FxPipe.Bolt, top: true); if (d.IsEmpty) return;
+        Outlines = true;
+        d[0] = new(FleshUsed, at.Length, Saturate(alpha), (seed & 255) * 0.137f); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint); d[3] = d[4] = d[5] = default;
+        FleshUsed = n;
+    }
+
+    /// A falling chip: an extruded quad tumbling in 3D. dist: how far off it is, yalms, to be hidden by what stands before it; 0 is on the glass.
+    public void Shard(Vector2 center, float size, float thickness, Vector3 rotation, float alpha, uint tint, int seed, float dist = 0f)
+    {
+        if (NoGlass && dist <= 0f) return;
         var d = Add(FxPipe.Shard);
         if (d.IsEmpty) return;
         NeedsScene = true;
@@ -328,7 +472,7 @@ public sealed class FxBatch
         d[2] = new(v[0].X, v[0].Y, v[1].X, v[1].Y);
         d[3] = new(v[2].X, v[2].Y, v[3].X, v[3].Y);
         d[4] = Col(tint);
-        d[5] = new((seed & 4095) * 0.01731f, 0f, 0f, 0f);
+        d[5] = new((seed & 4095) * 0.01731f, dist, 0f, 0f); UsesWorld |= dist > 0f;
     }
 
     // ---- full screen ----
@@ -336,6 +480,7 @@ public sealed class FxBatch
     public void Full(FxScreen style, uint color, float alpha, float p0 = 0f, float p1 = 0f, Vector2 center = default,
                         float radius = 0f, float width = 0f, bool? over = null)
     {
+        if (NoGlass) return;
         _backdrop = style != FxScreen.Shock;   // a pressure wave bends what is already drawn; the others lie beneath
         var d = Add(FxPipe.Screen, over: over);
         if (d.IsEmpty) return;
@@ -347,8 +492,8 @@ public sealed class FxBatch
         d[3] = default; d[4] = default; d[5] = default;
     }
 
-    /// Petrified stone creeping in from the edges; grow 0..1 is how far it has come (never past the middle third).
-    public void Stone(uint color, float alpha, float grow, int seed) => Full(FxScreen.Affliction, color, alpha, grow, 0f, new(seed & 255, 0f));
+    /// The colour going out of the picture in splotches, from the border in to focus (pixels). grow 0..1: none to all of it.
+    public void Colourless(float alpha, float grow, Vector2 focus, int seed) { if (grow > 0f) Lens(FxLens.Colourless, alpha, Saturate(grow), (seed & 255) * 0.73f, d3: new(focus, 0f, 0f), first: true); }
 
     /// The colour and strength draining out of the picture, more toward the edges; sag drags it downward.
     public void Drain(float alpha, float amount, float sag) => Full(FxScreen.Affliction, 0xFFFFFFFF, alpha, amount, 1f, default, 0f, sag);
@@ -361,6 +506,7 @@ public sealed class FxBatch
     /// Light or gloom leaning in from the chosen edges of a rectangle (flags: 1 top, 2 bottom, 4 left, 8 right).
     public void EdgeLight(Vector2 min, Vector2 max, int flags, uint color, float alpha, float flicker = 0f)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Screen);
         if (d.IsEmpty) return;
         d[0] = new((int)FxScreen.Edge, alpha, flags, flicker);
@@ -376,6 +522,7 @@ public sealed class FxBatch
     public void Lens(FxLens style, float alpha, float p0 = 0f, float p1 = 0f, uint color = 0xFFFFFFFF,
                      Vector4 d3 = default, Vector4 d4 = default, Vector4 d5 = default, bool top = false, bool first = false)
     {
+        if (NoGlass) return;
         FxPipe pipe = style == FxLens.Liquid ? FxPipe.Liquid : FxPipe.Lens;
         var d = first ? AddFirst(pipe) : Add(pipe, top: top);
         if (d.IsEmpty) return;
@@ -389,6 +536,7 @@ public sealed class FxBatch
     /// Water running down the glass (Flood.hlsl). A douse: seconds since it came (below 0: none), strength, seed.
     public void Drench(float alpha, float wet, float age, float seed, Vector3 thin, float opacity, float viscosity, Vector4 douseA, Vector4 douseB)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Drench);
         if (d.IsEmpty) return;
         NeedsScene = true;
@@ -404,7 +552,7 @@ public sealed class FxBatch
     {
         if (View == null || hi.X <= lo.X || hi.Y <= lo.Y) return;
         // the heavy styles have shaders of their own
-        var d = Add(style switch { FxWorld.Stone => FxPipe.Stone, FxWorld.Tar => FxPipe.Tar, FxWorld.Rain => FxPipe.Rain,
+        var d = Add(style switch { FxWorld.Tar => FxPipe.Tar, FxWorld.Rain => FxPipe.Rain,
                                    FxWorld.Dust => FxPipe.Dust, _ => FxPipe.World }, top: top);
         if (d.IsEmpty) return;
         NeedsScene = true; UsesWorld = true;
@@ -412,6 +560,22 @@ public sealed class FxBatch
         d[1] = new(lo.X, lo.Y, hi.X, hi.Y);
         d[2] = Col(color);
         d[3] = d3; d[4] = d4; d[5] = d5;
+    }
+
+    /// The character turned to stone, and the ground round their feet (Stone.hlsl). front: how high it has come, of their height; reach: how far up the arms from the wrists; crumble 0..1: broken away again.
+    /// margin: what clothes add to the body; loose: hair, tail and the like (WorldView.Loose). grey 0..1: how much of its colour it has lost.
+    public void Stone(float alpha, Vector2 lo, Vector2 hi, float front, float reach, float crumble, float margin, float crust, uint tint, IReadOnlyList<Vector4>? loose, float grey = 0f)
+    {
+        if (View is not { Body: not null } || hi.X <= lo.X || hi.Y <= lo.Y) return;
+        int n = Math.Min(loose?.Count ?? 0, FleshTexels - FleshUsed) & ~1;
+        var d = Add(FxPipe.Stone, top: true); if (d.IsEmpty) return;
+        d[0] = new(0f, Saturate(alpha), front, crumble); d[1] = new(lo.X, lo.Y, hi.X, hi.Y); d[2] = Col(tint);
+        d[3] = new(margin, crust, reach, Saturate(grey)); d[4] = new(FleshUsed, n / 2, 0f, 0f); d[5] = default;
+        NeedsScene = UsesWorld = true;
+        if (n == 0) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        for (int i = 0; i < n; i++) FleshData[FleshUsed++] = loose![i];
+        Outlines = true;
     }
 
     // ---- Doom's own passes ----
@@ -459,9 +623,10 @@ public sealed class FxBatch
 
     /// A horn, or a horned skull, standing at foot: grown 0..1 out of the ground, eyes the light in its sockets. fire: the way to the nearest fire (radians) and how strongly it
     /// reaches; heat: the glow of the hole it came from; earth 0..1: how much of the heap round it is left. front: over the fire, for one nearer than it.
+    /// root: how thick a horn is at its foot; of a skull, how far it has rolled to the side, radians.
     public void Relic(bool skull, Vector3 foot, float scale, float facing, float lean, float grown, float alpha, Vector2 fire, float heat, float earth, float eyes, float span, float root, uint tint, bool tinted, int seed, bool front)
     {
-        Vector3 z = new(Sin(facing), 0f, Cos(facing));
+        Vector3 z = new(Sin(facing), 0f, Cos(facing)); CastRelic(skull, foot, scale, facing, lean, grown, alpha, span, root, (seed & 4095) * 0.01731f);
         var d = Placed(FxPipe.Relic, foot + new Vector3(0f, 0.55f * scale, 0f) + z * (skull ? 0f : 0.62f * scale), scale * (skull ? 1.22f : 1.15f), top: front);
         if (d.IsEmpty) return;
         d[0] = new(fire.X, Saturate(alpha), eyes, fire.Y);
@@ -508,16 +673,18 @@ public sealed class FxBatch
     /// A cluster of ice crystals standing at foot, its tallest height yalms: grown 0..1 out of the ground, lean the way it bows (x, z), snow lodged on it, charge a light that runs up through it.
     public void IceCluster(Vector3 foot, float height, float grown, int count, float snow, Vector2 lean, float spread, float alpha, float charge, uint tint, bool tinted, int seed)
     {
+        Vector4 how = new(grown, count, snow, 0f), stands = new(lean, spread, (seed & 1023) * 0.0173f); CastIce(foot, height, how, stands, alpha * 0.85f);      // some light comes through
         var d = Placed(FxPipe.Ice, foot + new Vector3(lean.X * 0.17f, 0.5f, lean.Y * 0.17f) * height, height * (0.62f + 0.16f * spread));
         if (d.IsEmpty) return;
         d[0] = new(0f, Saturate(alpha), charge, 0f);
         d[2] = Col(tint) with { W = tinted ? 1f : 0f };
-        d[3] = new(foot, height); d[4] = new(grown, count, snow, 0f); d[5] = new(lean, spread, (seed & 1023) * 0.0173f);
+        d[3] = new(foot, height); d[4] = how; d[5] = stands;
     }
 
     /// A burning candle standing at foot: radius in yalms, height in radii, lean how far the tip of its flame is blown (radii), fire the light round its foot.
     public void CandleSolid(Vector3 foot, float radius, float height, float alpha, float burn, float flicker, Vector2 lean, float fire, uint tint, bool tinted, int seed)
     {
+        CastRod(foot, radius, foot + new Vector3(0f, height * radius, 0f), radius * 0.92f, alpha, cap: 0.4f);
         var d = Placed(FxPipe.Candle, foot + new Vector3(0f, (height + 5f) * 0.5f * radius, 0f), ((height + 5f) * 0.5f + 1.6f) * radius, top: true);
         if (d.IsEmpty) return;
         d[0] = new(0f, Saturate(alpha), 0f, 0f);
@@ -531,6 +698,7 @@ public sealed class FxBatch
                       float glow = 1f, float minPx = 0.7f, float softness = 0.04f)
     {
         if (View == null || (color >> 24) == 0) return;
+        if (style == FxSpark.Chip) CastRod(a, ra, b, a == b ? ra : rb, (color >> 24) / 255f);
         var d = Add(FxPipe.Spark);
         if (d.IsEmpty) return;
         UsesWorld = true;
@@ -667,7 +835,7 @@ public sealed class FxBatch
             d[4 + i * 3] = new(at[i], radius[i]); d[5 + i * 3] = new(side, k);
             d[6 + i * 3] = new(open.IsEmpty ? 1f : Saturate(open[i]), film.IsEmpty ? 0f : film[i], 0f, 0f);
         }
-        if (!seen) return;
+        if (!seen && (screen || !Shadows)) return;      // out of sight, its shadow may still be in it
         d[0] = new(n, (seed & 1023) * 0.0137f, screen ? 1f : 0f, ground);
         d[1] = new(Saturate(alpha), wood ? 1f : 0f, Math.Clamp(fibre, 0, 2), k);
         d[2] = Col(tint) with { W = tinted ? 1f : 0f };
@@ -679,28 +847,13 @@ public sealed class FxBatch
         NeedsScene = true;
     }
 
-    /// The broken ground about a stake (broken 0..1) and the shadow a chain casts on it; line: points along the chain, wide: half its width.
-    public void Shackle(Vector3 foot, float reach, float alpha, float broken, ReadOnlySpan<Vector3> line, float wide, int seed)
+    /// The broken ground about a stake (broken 0..1).
+    public void Shackle(Vector3 foot, float reach, float alpha, float broken, int seed)
     {
-        if (line.Length < 2 || FleshUsed + line.Length > FleshTexels || FleshData.Length == 0) return;
-        Vector3 lo = foot - new Vector3(reach * 2.8f, 0f, reach * 2.8f), hi = foot + new Vector3(reach * 2.8f, 0f, reach * 2.8f);
-        foreach (var p in line) { Vector3 q = p with { Y = foot.Y }; lo = Vector3.Min(lo, q - new Vector3(0.12f)); hi = Vector3.Max(hi, q + new Vector3(0.12f)); }
-        var d = Placed(FxPipe.Shackle, (lo + hi) * 0.5f, Vector3.Distance(lo, hi) * 0.5f);
+        if (broken <= 0.01f || View == null) return;
+        var d = Placed(FxPipe.Shackle, foot, reach * 2.8f);
         if (d.IsEmpty) return;
-        d[0] = new(0f, Saturate(alpha), 0f, 0f); d[2] = default;
-        // no more of the screen than it can reach
-        Vector2 a = new(float.MaxValue), b = new(float.MinValue); bool whole = true;
-        void Reach(Vector3 p, float by)
-        {
-            if (!View!.TryProject(p, Screen, out var px, out float w) || w < 0.4f) { whole = false; return; }
-            Vector2 r = new(by * View.PixelsAt(w, Screen) * 1.15f + 2f);
-            a = Vector2.Min(a, px - r); b = Vector2.Max(b, px + r);
-        }
-        Reach(foot, reach * (broken > 0.01f ? 2.8f : 1f));
-        foreach (var p in line) Reach(p with { Y = foot.Y }, wide * 2f + 0.45f * Max(0f, p.Y - foot.Y));
-        if (whole) d[1] = new(Max(a.X, d[1].X), Max(a.Y, d[1].Y), Max(Min(b.X, d[1].Z), a.X), Max(Min(b.Y, d[1].W), a.Y));
-        d[3] = new(foot, reach); d[4] = new(broken, (seed & 1023) * 0.0171f, FleshUsed, line.Length); d[5] = new(wide, 0f, 0f, 0f);
-        foreach (var p in line) FleshData[FleshUsed++] = new(p, 0f);
+        d[0] = new(0f, Saturate(alpha), 0f, 0f); d[2] = default; d[3] = new(foot, reach); d[4] = new(broken, (seed & 1023) * 0.0171f, 0f, 0f); d[5] = default;
     }
 
     // ---- water in the world: meshes in the same pass and depth buffer (Flood.hlsl) ----
@@ -757,6 +910,26 @@ public sealed class FxBatch
             FleshUsed += n;
             return (first, n / 2);
         }
+    }
+
+    // ---- tar in the world: a sheet over the ground, a mesh as the flood is, that can lie there beside it (Tar.hlsl) ----
+
+    /// The sheet's surface, WaterSide cells a side: height above the header's, how full the cell is, how lately it was stirred, height of the ground.
+    public Vector4[] TarGrid = [];
+    public bool HasTar { get; private set; }
+    public bool TarOver { get; private set; }
+    public int TarFirst { get; private set; }
+
+    /// Starts this frame's sheet of tar: fill TarGrid, then PlaceMeshes. False when there was no room, or there is one already.
+    public bool BeginTar(Vector2 first, float cell, float from, float depth, float alpha, uint tint, bool tinted, int seed)
+    {
+        if (View == null || HasTar || FleshUsed + 3 > FleshTexels) return false;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        if (TarGrid.Length == 0) TarGrid = new Vector4[WaterSide * WaterSide];
+        HasTar = true; TarOver = Over; TarFirst = FleshUsed;
+        FleshData[FleshUsed++] = new(first, cell, from); FleshData[FleshUsed++] = new(Saturate(alpha), depth, (seed & 1023) * 0.0137f, tinted ? 1f : 0f); FleshData[FleshUsed++] = Col(tint);
+        NeedsScene = true; UsesWorld = true;
+        return true;
     }
 
     // ---- shadow hands and what goes with them: flat silhouettes worked out per pixel (Shade.hlsl) ----
@@ -837,6 +1010,7 @@ public sealed class FxBatch
     /// Torn paper closing in from the edges of the screen; close 0..1.
     public void ShadeBorder(float alpha, float close, float beat, uint tint, bool tinted, int seed)
     {
+        if (NoGlass) return;
         var d = Paper(3, alpha, Vector2.Zero, Screen, tint, tinted, top: false);
         if (d.IsEmpty) return;
         d[0].Z = close; d[0].W = (seed & 1023) * 0.0137f; d[3] = new(beat, 0f, 0f, 0f);
@@ -860,6 +1034,73 @@ public sealed class FxBatch
         UsesWorld |= dist > 0f;
     }
 
+    // ---- slime: solids and films that run together, worked out per pixel (Slime.hlsl) ----
+
+    /// The most pieces one body of slime may be made of.
+    public const int MostGel = 64;
+
+    /// A body of slime in the world, all its pieces run together over about `blend` yalms. Two float4 a piece. A rod: one end and its radius + 4 x the number of the string of rods it is
+    /// one of, then the other end and its radius. A pool: its middle and 4 x such a number, then its reach, its height, 0 and -1. lively 0..1: how much it stirs.
+    /// tar: of Sludge's stuff instead, and one with the sheet of it where there is one (BeginTar).
+    public void Gel(ReadOnlySpan<Vector4> pieces, float blend, float alpha, float lively, uint tint, bool tinted, int seed, bool tar = false)
+    {
+        int n = Math.Min(pieces.Length / 2, MostGel);
+        CastGel(pieces[..(2 * n)], alpha * (tar ? 1f : 0.75f));       // slime lets some light through
+        if (n == 0 || alpha <= 0.004f || View == null || FleshUsed + 2 * n > FleshTexels) return;
+        Vector3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        for (int i = 0; i < n; i++)
+        {
+            Vector4 a = pieces[2 * i], b = pieces[2 * i + 1]; Vector3 p = new(a.X, a.Y, a.Z), q = new(b.X, b.Y, b.Z);
+            if (b.W < 0f) { Vector3 r = new(b.X, b.Y, b.X); lo = Vector3.Min(lo, p - r with { Y = 0f }); hi = Vector3.Max(hi, p + r); }
+            else { Vector3 r = new(Max(a.W % 4f, b.W)); lo = Vector3.Min(lo, Vector3.Min(p, q) - r); hi = Vector3.Max(hi, Vector3.Max(p, q) + r); }
+        }
+        var d = Placed(tar ? FxPipe.Pitch : FxPipe.Gel, (lo + hi) * 0.5f, Vector3.Distance(lo, hi) * 0.5f + blend, top: true);
+        if (d.IsEmpty) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        // no more of the screen than its corners take in
+        Vector2 from = new(float.MaxValue), to = new(float.MinValue); bool whole = true;
+        for (int i = 0; i < 8; i++)
+        {
+            Vector3 c = new((i & 1) == 0 ? lo.X - blend : hi.X + blend, (i & 2) == 0 ? lo.Y - 0.02f : hi.Y + blend, (i & 4) == 0 ? lo.Z - blend : hi.Z + blend);
+            if (!View.TryProject(c, Screen, out var px, out float w) || w < 0.4f) { whole = false; break; }
+            from = Vector2.Min(from, px); to = Vector2.Max(to, px);
+        }
+        if (whole) d[1] = new(Max(from.X, d[1].X), Max(from.Y, d[1].Y), Max(Min(to.X, d[1].Z), from.X), Max(Min(to.Y, d[1].W), from.Y));
+        d[0] = new(0f, Saturate(alpha), lively, (seed & 1023) * 0.0137f); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+        d[3] = new(FleshUsed, n, blend, 0f); d[4] = tar && HasTar ? FleshData[TarFirst] : default; d[5] = tar && HasTar ? new(FleshData[TarFirst + 1].Z, 0f, 0f, 0f) : default;
+        pieces[..(2 * n)].CopyTo(FleshData.AsSpan(FleshUsed)); FleshUsed += 2 * n; Outlines = true;
+    }
+
+    /// The most drips and blobs on the glass at once: a tile says which are near it in three numbers of 24 bits.
+    public const int MostOoze = 72;
+
+    /// Slime on the glass: it comes in from the edges (close: how far, 1 as usual) and runs together with these drips and blobs, two float4 each: one end in pixels and its radius, then the other.
+    /// tar: of Sludge's stuff.
+    public void Ooze(ReadOnlySpan<Vector4> drops, float close, float alpha, float age, uint tint, bool tinted, int seed, bool tar = false)
+    {
+        if (NoGlass) return;
+        int n = Math.Min(drops.Length / 2, MostOoze);
+        if (alpha <= 0.004f || close <= 0.004f || FleshUsed + 2 * n > FleshTexels) return;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        int first = FleshUsed; drops[..(2 * n)].CopyTo(FleshData.AsSpan(first)); FleshUsed += 2 * n; Outlines = true; NeedsScene = true;
+        // only the squares it comes near, and in each only the drops that do
+        float unit = Screen.Y / 1080f, blend = 34f * unit, step = Ceiling(Screen.Y / 12f), half = step * 0.7072f, reach = 240f * unit * close + blend; Span<int> near = stackalloc int[3];
+        for (float y = 0f; y < Screen.Y; y += step)
+            for (float x = 0f; x < Screen.X; x += step)
+            {
+                Vector2 c = new(x + step * 0.5f, y + step * 0.5f); near.Clear();
+                for (int i = 0; i < n; i++)
+                {
+                    Vector4 a = drops[2 * i], b = drops[2 * i + 1]; Vector2 s = new(a.X, a.Y), e = new Vector2(b.X, b.Y) - s;
+                    if (Vector2.Distance(c, s + e * Saturate(Vector2.Dot(c - s, e) / Max(e.LengthSquared(), 1e-3f))) < Max(a.Z, b.Z) + half + blend) near[i / 24] |= 1 << i % 24;
+                }
+                if ((near[0] | near[1] | near[2]) == 0 && x > reach && y > reach && x + step < Screen.X - reach && y + step < Screen.Y - reach) continue;
+                var d = Add(FxPipe.Ooze, top: tar); if (d.IsEmpty) return;
+                d[0] = new(first, Saturate(alpha), close, (seed & 1023) * 0.0137f); d[1] = new(x, y, Min(x + step, Screen.X), Min(y + step, Screen.Y)); d[2] = Col(tint) with { W = tinted ? 1f : 0f };
+                d[3] = new(near[0], near[1], near[2], age); d[4] = new(blend, unit, tar ? 1f : 0f, 0f); d[5] = default;
+            }
+    }
+
     /// Lays this layer's meshes (tentacles, iron, water) into it here, all of them together. Once a layer and frame is enough; more does nothing.
     public void PlaceMeshes()
     {
@@ -869,27 +1110,27 @@ public sealed class FxBatch
         d[0] = new(0f, 1f, 0f, 0f); d[1] = new(0f, 0f, Screen.X, Screen.Y);
     }
 
-    /// The hole that arms came up through: open 0..1, rot how far it has crept 0..1, arms the ones that stand in it (from Tentacle), for their shadows.
-    public void Burrow(Vector3 foot, float reach, float alpha, float open, float rot, ReadOnlySpan<int> arms, uint tint, bool tinted, int seed)
+    /// The hole that arms came up through: open 0..1, rot how far it has crept 0..1.
+    public void Burrow(Vector3 foot, float reach, float alpha, float open, float rot, uint tint, bool tinted, int seed)
     {
         var d = Placed(FxPipe.Burrow, foot, reach * 3.2f);
         if (d.IsEmpty) return;
         d[0] = new(0f, Saturate(alpha), 0f, 0f);
         d[2] = Col(tint) with { W = tinted ? 1f : 0f };
-        int n = 0; Vector4 at = default;
-        foreach (int a in arms) if (a >= 0 && n < 4) at[n++] = a;
-        d[3] = new(foot, reach); d[4] = new(open, rot, (seed & 1023) * 0.0171f, n); d[5] = at;
+        d[3] = new(foot, reach); d[4] = new(open, rot, (seed & 1023) * 0.0171f, 0f); d[5] = default;
     }
 
     /// Harness: build baked textures on the spot instead of on a worker.
     public bool BakeNow;
 
     /// The fire field along the edges; the Fire profile must have been filled this frame.
-    public void FireField(float intensity, float tallestPx, Vector4 tint, float tintAmount)
+    /// The profile: height now, heat, and the height without its flicker, which the smoke goes by. steadyPx: the tallest of those.
+    public void FireField(float intensity, float tallestPx, float steadyPx, Vector4 tint, float tintAmount)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Fire, soft: true);
         if (d.IsEmpty) return;
-        d[0] = new(intensity, tallestPx, tintAmount, 0f);
+        d[0] = new(intensity, tallestPx, tintAmount, steadyPx);
         d[1] = tint;
         d[2] = default; d[3] = default; d[4] = default; d[5] = default;
     }
@@ -897,6 +1138,7 @@ public sealed class FxBatch
     /// The frost film: progress 0..1 reveals the baked ferns in the order they grew.
     public void FrostFilm(FrostBake bake, float progress, float alpha, float age, uint tint)
     {
+        if (NoGlass) return;
         var d = Add(FxPipe.Frost);
         if (d.IsEmpty) return;
         Frost = bake; NeedsScene = true;

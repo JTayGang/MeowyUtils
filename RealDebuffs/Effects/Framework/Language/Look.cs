@@ -177,7 +177,7 @@ internal static class CodeIds
         "region.glass",
         "region.concussion", "region.drowse", "region.venom", "region.stone-skin", "region.drained", "region.arc-storm",
         "region.refused-healing", "region.cold-rain", "region.binding-calm", "region.amber-drag", "region.tar-mire", "region.wind-scour",
-        "region.hellscape", "region.icescape", "region.infestation", "region.flood", "region.shackles", "region.snares", "region.haunting", "region.papercut",
+        "region.hellscape", "region.icescape", "region.infestation", "region.flood", "region.shackles", "region.snares", "region.haunting", "region.papercut", "region.slime-pit", "region.ooze", "region.tar-pit", "region.gale", "region.withered-lilies",
     };
 
     public static readonly string[] Color =

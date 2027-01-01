@@ -88,9 +88,22 @@ public sealed class WorldView
         float own = Body?.Root.Y ?? p.Y;
         return Ground?.Invoke(new(p.X, own, p.Z)) is { } y && Abs(y - own) < 2.5f ? y : own;
     }
+    /// The ground's height under a point, looked for about the height it has; null over a drop, or where there is none. The character's own when nothing can say.
+    public float? GroundBy(Vector3 p) => Ground == null ? Body?.Root.Y ?? p.Y : Ground(p) is { } y && Abs(y - p.Y) < 2.5f ? y : null;
+    /// The height at which something so wide can stand there; null over a drop, across an edge, or where it would hang in the air on one side. Everything that comes out of the ground asks this first.
+    public float? Solid(Vector3 p, float radius)
+    {
+        if (GroundBy(p) is not { } y) return null;
+        if (Ground != null && radius > 0f)
+            for (int k = 0; k < 4; k++)
+                if (GroundBy(p + new Vector3(k == 0 ? radius : k == 1 ? -radius : 0f, 0f, k == 2 ? radius : k == 3 ? -radius : 0f)) is not { } side || Abs(side - y) > 0.12f + 0.9f * radius) return null;
+        return y;
+    }
     /// The character's forearms (left, right) and shins as measured, null for each that was not; and a request to measure them anew, answered some frames later.
     public Anatomy.LimbSkinProfile?[]? Limbs;
     public Action? MeasureLimbs;
+    /// The character's hair, tail and the like this frame (Anatomy.LooseParts), read when asked for; null when nothing can say.
+    public Func<IReadOnlyList<Vector4>>? Loose;
     /// Null when there is no local character to speak of.
     public BodyPose? Body;
 

@@ -36,8 +36,11 @@ public sealed class HysteriaEffect : SceneEffect, IUsesWorld
     int _seed, _scareSeed;
     Vector3 _great; float _greatSize;
 
-    public override float FadeOutSeconds => 30f;
+    public override float FadeOutSeconds => Captivity.Lingering;
     protected override float MaxStep => 0.05f;
+
+    public override string? HardcoreNote => "Hands that have hold of you slow you to a walk, and drag you to the ground, where you can't move. Without this they only grab at you as you pass. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
 
     public HysteriaEffect() : base(DebuffKind.Hysteria, "Hysteria",
         "Something drawn in ink is haunting you. Eyes open in the ground and the air and follow you, and shadowy arms reach out of the dark, seize you and pin you to the ground.",

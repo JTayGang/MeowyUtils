@@ -28,12 +28,18 @@ public sealed class BodyHold
     /// They are made fast to a place, and get no farther from it than Reach (yalms, level); 0: they are not.
     public Vector3 Tether;
     public float Reach;
+    /// They are turning to stone (Statue): how high it has come, of their height, and how far up the arms from the wrists, yalms. 0: they are not. The seed settles what they do about it.
+    public float Stone, Hands;
+    public int StoneSeed;
 
     public bool Any
     {
         get { foreach (var l in Limbs) if (l.Held) return true; return false; }
     }
 
-    public void Clear() { Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; Tether = default; Reach = 0f; }
-    public void CopyFrom(BodyHold o) { o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; Tether = o.Tether; Reach = o.Reach; }
+    /// Limbs held or not, there is something to pose the body for.
+    public bool Poses => Stone > 0f || Any;
+
+    public void Clear() { Stone = Hands = 0f; StoneSeed = 0; Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; Tether = default; Reach = 0f; }
+    public void CopyFrom(BodyHold o) { Stone = o.Stone; Hands = o.Hands; StoneSeed = o.StoneSeed; o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; Tether = o.Tether; Reach = o.Reach; }
 }

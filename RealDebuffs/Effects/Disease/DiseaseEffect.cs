@@ -88,12 +88,15 @@ public sealed class DiseaseEffect : SceneEffect, IUsesWorld
     bool _inWorld;
 
     /// They linger: those on the screen draw back one after another in the first seconds, those in the world take half a minute (Infestation).
-    public override float FadeOutSeconds => 30f;
+    public override float FadeOutSeconds => Captivity.Lingering;
 
     readonly Rig[] _rigs = new Rig[MaxTentacles];
     readonly int[] _drawOrder = new int[MaxTentacles];
     readonly int[] _active = new int[MaxTentacles];  // the archetype each rig is built from, this cast
     int _count;
+
+    public override string? HardcoreNote => "Tentacles that have hold of you slow you to a walk, and lift you into the air, where you can't move. Without this they only grab at you as you pass. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
 
     public DiseaseEffect() : base(DebuffKind.Disease, "Disease",
         "Slimy, wart-backed tentacles burst out of the ground around you, seize your arms and legs and lift you off your feet, while others feel in from the edges.",

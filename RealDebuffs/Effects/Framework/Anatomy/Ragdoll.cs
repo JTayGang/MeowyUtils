@@ -20,6 +20,7 @@ public sealed class TentacleSuspensionSettings
     public float ArmsStruggle = 1f;
     /// The same for the back, and for the neck and head.
     public float TrunkStruggle = 1f, HeadStruggle = 1f;
+    public bool Grounded;               // someone dragged to the ground, by hands that go where they go: knees and elbows are firm, or they would give the wrong way, and the elbows are led to where one would hold them
     public float LimpTorso = 0.55f, LimpArms = 0.85f;
     public readonly float LimpHead = 0.25f, LimpLegs = 0.85f, LimpFeet = 0.8f;
     /// Air drag per second. Higher settles swings faster.
@@ -94,7 +95,8 @@ public sealed class TentacleRagdoll
     };
 
     /// Joint stops give a little (rad per N·m) and rub, so impossible grips settle instead of buzzing.
-    const float StopCompliance = 1f / 4000f, StopFriction = 25f, DampingRatio = 0.7f, MaxSpin = 14f, TrackDamping = 60f;
+    /// Knees and elbows give far less: a grip that comes nearer to a straight leg would otherwise buckle it sideways or the wrong way.
+    const float StopCompliance = 1f / 4000f, HingeCompliance = 1f / 20000f, StopFriction = 25f, DampingRatio = 0.7f, MaxSpin = 14f, TrackDamping = 60f;
 
     struct Body
     {
@@ -253,11 +255,13 @@ public sealed class TentacleRagdoll
                 Girdle(anim, h * 4f, s);
             }
             Integrate(h, s.Gravity * limpScale);
-            Angles(h);
+            Angles(h, s.Grounded);
             ArmTwist(h, anim);
+            ArmRange(h);
             Track(h, s, Min(1f, (step + 1f) / journey));
             Collide();
             GuardArms(h);
+            if (s.Grounded) PointElbows(h);
             for (int pass = 0; pass < 2; pass++)
             {
                 Joints(h, pass == 1);
@@ -455,6 +459,9 @@ public sealed class TentacleRagdoll
             j.Cone = spec.Cone > 0f ? Max(spec.Cone * rad, Sqrt(now.X * now.X + now.Z * now.Z) + margin.X) : 0f;
         }
 
+        for (int c = 6; c <= 7; c++)
+            _backAnimated[c - 6] = Asin(Math.Clamp(-Vector3.Transform(Vector3.Transform(Vector3.UnitY, a.Frame[c]), Quaternion.Conjugate(a.Frame[3])).Z, -1f, 1f)) + 3f * rad;
+
         PrepareContacts(a, floorY);
         PreparePairs(a);
         PrepareArmGuard(a, dt);
@@ -634,13 +641,31 @@ public sealed class TentacleRagdoll
         return at <= 0f ? 0f : HashRange(seed + 2, 0.5f, 1f) * Smooth(Saturate(at / 0.07f)) * (1f - Smooth(Saturate((at - 0.10f) / 0.30f)));
     }
 
+    /// How the muscles of segment c strain when it fights, as a turn in its joint at full strength (radians): slow waves, each its own, the left and the right by turns.
+    internal static Vector3 Strain(int c, float t)
+    {
+        float Wave(float hz, float phase) => Sin(Tau * hz * t + phase);
+        float side = (c & 1) == 0 ? 0f : PI; // left and right work in alternation
+        return c switch
+        {
+            <= 3 => new Vector3(.10f * Wave(.62f, .3f), .13f * Wave(.47f, 1.9f + c * .4f), .05f * Wave(.71f, 2.2f)),
+            4 => new Vector3(.14f * Wave(.55f, 4f), .22f * Wave(.83f, .9f), .08f * Wave(.4f, 1f)),
+            6 or 7 => new Vector3(.12f * Wave(.9f, side), 0f, .12f * Wave(.7f, 2f + side)),
+            8 or 9 => new Vector3(.55f * Max(0f, Wave(.9f, side)), 0f, 0f),
+            10 or 11 => new Vector3(.35f * Wave(1.4f, side), .1f * Wave(1.1f, side), 0f),
+            12 or 13 => new Vector3(.45f * Wave(.8f, side), .1f * Wave(.6f, side), 0f),
+            14 or 15 => new Vector3(-.65f * Max(0f, Wave(.8f, side + .9f)), 0f, 0f),
+            16 or 17 => new Vector3(.30f * Wave(1.5f, side), 0f, 0f),
+            _ => Vector3.Zero,
+        };
+    }
+
     void Muscles(RagdollAnimation a, float held, float limpScale, TentacleSuspensionSettings s)
     {
         float t = _time;
         float burst = Max(0f, Sin(t * 1.45f + 1.3f * Sin(t * 0.53f)));
         float fight = Saturate(s.Struggle) * (0.3f + 0.7f * burst * burst * burst) * held;
         float twitch = Saturate(s.Twitch);
-        float Wave(float hz, float phase) => Sin(Tau * hz * t + phase);
 
         for (int c = 1; c < Segments; c++)
         {
@@ -664,19 +689,7 @@ public sealed class TentacleRagdoll
             j.Damp = Max(spec.Damp * (0.5f + MathF.Min(tone, 1f)), 2f * DampingRatio * Sqrt(stiffness * reduced));
             if (twitch > 0f && c is 8 or 9) j.Damp *= 1f + 5f * twitch;     // dead weight: not flicked about by the chest
 
-            float side = (c & 1) == 0 ? 0f : PI; // left and right work in alternation
-            Vector3 offset = c switch
-            {
-                <= 3 => new Vector3(.10f * Wave(.62f, .3f), .13f * Wave(.47f, 1.9f + c * .4f), .05f * Wave(.71f, 2.2f)),
-                4 => new Vector3(.14f * Wave(.55f, 4f), .22f * Wave(.83f, .9f), .08f * Wave(.4f, 1f)),
-                6 or 7 => new Vector3(.12f * Wave(.9f, side), 0f, .12f * Wave(.7f, 2f + side)),
-                8 or 9 => new Vector3(.55f * Max(0f, Wave(.9f, side)), 0f, 0f),
-                10 or 11 => new Vector3(.35f * Wave(1.4f, side), .1f * Wave(1.1f, side), 0f),
-                12 or 13 => new Vector3(.45f * Wave(.8f, side), .1f * Wave(.6f, side), 0f),
-                14 or 15 => new Vector3(-.65f * Max(0f, Wave(.8f, side + .9f)), 0f, 0f),
-                16 or 17 => new Vector3(.30f * Wave(1.5f, side), 0f, 0f),
-                _ => Vector3.Zero,
-            };
+            Vector3 offset = Strain(c, t);
             offset *= fight * Saturate(Influence[c]) * (c is >= 6 and <= 11 ? s.ArmsStruggle : c <= 3 ? s.TrunkStruggle : c <= 5 ? s.HeadStruggle : 1f); // only what is actually being simulated struggles
             if (jerk > 0f) offset += jerk * (c == 1 ? new Vector3(-.16f, .16f, .06f) : new Vector3(.12f, -.12f, -.04f));     // one rolls against the other
             Quaternion animated = Quaternion.Conjugate(a.Frame[ParentOf[c]] * j.Neutral) * a.Frame[c];
@@ -737,6 +750,56 @@ public sealed class TentacleRagdoll
         }
     }
 
+    /// Radians an upper arm goes back behind the chest: most when it hangs, less out to the side, least when raised. d: where it points, in the chest's frame with X to its own side.
+    internal static float FarthestBack(Vector3 d)
+    {
+        float up = Atan2(d.Y, Max(0f, d.X)) / (0.5f * PI);
+        return (up < 0f ? Lerp(32f, 56f, Smooth(-up)) : Lerp(32f, 26f, Smooth(up))) * (PI / 180f);
+    }
+
+    /// Keeps the upper arms from going farther round behind the back than a shoulder lets them, or than their animation has them.
+    void ArmRange(float h)
+    {
+        for (int c = 6; c <= 7; c++)
+        {
+            if (_b[c].Kinematic) continue;
+            float outward = c == 6 ? 1f : -1f;
+            Vector3 along = Vector3.Transform(Vector3.Transform(Vector3.UnitY, _b[c].Q), Quaternion.Conjugate(_b[3].Q)), d = along with { X = along.X * outward };
+            float over = Asin(Math.Clamp(-d.Z, -1f, 1f)) - Max(FarthestBack(d), _backAnimated[c - 6]);
+            if (over <= 0f) continue;
+            Vector3 axis = Vector3.Cross(along, Vector3.UnitZ);
+            if (axis.LengthSquared() < 1e-4f) axis = Vector3.UnitX * -1f;     // straight back: down and forward again
+            Angular(3, c, Vector3.Transform(Vector3.Normalize(axis), _b[3].Q) * Min(over, 0.025f), StopCompliance * 0.25f / (h * h), float.MaxValue);
+        }
+    }
+    readonly float[] _backAnimated = new float[2];
+
+    /// Where the elbow of an arm held by its wrist comes to: hands high, out to the side; hands level, down; hands low, out and behind. Chest frame, X to its own side.
+    internal static Vector3 ElbowSide(Vector3 wrist)
+    {
+        Vector3 level = new(0.35f, -0.80f, -0.25f);
+        return wrist.Y > 0f ? Vector3.Lerp(level, new Vector3(1f, 0.10f, -0.12f), Smooth(Saturate(wrist.Y / 0.8f))) : Vector3.Lerp(level, new Vector3(0.65f, 0f, -0.75f), Smooth(Saturate(-wrist.Y / 0.8f)));
+    }
+
+    /// An elbow is free to swivel about the line from shoulder to wrist, and limp it goes wherever it was last pushed. This leads it to where one would hold it.
+    void PointElbows(float h)
+    {
+        for (int p = 0; p < _pinCount; p++)
+        {
+            ref Pin pin = ref _pins[p];
+            if (pin.Joint is not ((int)BodyJoint.WristL or (int)BodyJoint.WristR) || pin.TieSeg >= 0) continue;
+            int fore = pin.Seg, upper = fore - 2; float outward = fore == 8 ? 1f : -1f;
+            Vector3 shoulder = Point(upper, _b[upper].Head), elbow = Point(fore, _b[fore].Head), wrist = Point(fore, _b[fore].Tail);
+            Vector3 line = TentaclePoseMath.NormalizeOr(wrist - shoulder, -Vector3.UnitY), off = TentaclePoseMath.ProjectOnPlane(elbow - shoulder, line);
+            Vector3 local = Vector3.Transform(line, Quaternion.Conjugate(_b[3].Q)); local.X *= outward;
+            Vector3 side = ElbowSide(local); side.X *= outward;
+            Vector3 to = TentaclePoseMath.ProjectOnPlane(Vector3.Transform(side, _b[3].Q), line);
+            if (to.LengthSquared() < 0.01f) continue;
+            float grip = Saturate(Influence[upper]), soft = 1f / (200f * _scale * Max(0.02f, grip * grip) * h * h);
+            Correct(fore, _b[fore].Head, -1, default, elbow - off + Vector3.Normalize(to) * off.Length(), soft, 0.1f * _scale);
+        }
+    }
+
     // ---------------------------------------------------------------- substep
 
     void Integrate(float h, float gravity)
@@ -752,7 +815,7 @@ public sealed class TentacleRagdoll
         }
     }
 
-    void Angles(float h)
+    void Angles(float h, bool firm)
     {
         for (int c = 1; c < Segments; c++)
         {
@@ -792,7 +855,7 @@ public sealed class TentacleRagdoll
             Vector3 fix = ToVector(neutral * Compose(clamped) * Quaternion.Conjugate(_b[c].Q));
             float angle = fix.Length();
             if (angle > 0.025f) fix *= 0.025f / angle; // never snap
-            Angular(p, c, fix, StopCompliance / (h * h), float.MaxValue);
+            Angular(p, c, fix, (firm && (c is 8 or 9 or 14 or 15) ? HingeCompliance : StopCompliance) / (h * h), float.MaxValue);
         }
     }
 

@@ -9,9 +9,11 @@ namespace RealDebuffs.Effects.Framework.Materials;
 /// whoever they hold just then stays held until the last moment.
 /// It says what it has hold of in EffectScene.Hold, which the host may pose the character by. RegionInfestation draws it.
 /// With hands (Hysteria) they are the arms of shadows coming out of blots: they take the legs first, and hold whoever they have down on the ground.
-internal sealed class Infestation(bool hands = false) : IRegionState
+/// As slime (Poison) they are pools with ropes of it rising out of them: they go about it as the hands do, but it closes over what it touches, all of it runs together, and whoever is down in it is stuck.
+internal sealed class Infestation(bool hands = false, bool slime = false) : IRegionState
 {
-    readonly bool _hands = hands;
+    /// It pins people to the ground, as hands and slime do; and it is slime.
+    readonly bool _hands = hands || slime, _slime = slime;
     /// The limbs of which one must be held before they can do that, and the one after which there is no more to do.
     int Needs => _hands ? 12 : 3;
     HoldTake Taken => _hands ? HoldTake.Pin : HoldTake.Lift;
@@ -27,8 +29,10 @@ internal sealed class Infestation(bool hands = false) : IRegionState
     const float Stretched = 2.4f, ReliefAfter = 2.4f;
     /// Seconds with too few of them on someone standing or walking before another is sent.
     const float LonelyFor = 1.4f;
-    /// How far into its going away everything lets go of whoever is still held.
-    const float LastHold = 0.92f;
+    const float LastHold = Captivity.LastHold;
+    /// How wide a place one needs to come up.
+    const float Hole = 0.35f;
+    readonly Barren _barren = new();
     /// Arms of Hysteria's that stand about farther off, out to so far, long before anyone comes near; and past where they go under again.
     const int MostAfar = 9;
     const float Afar = 9f, BeyondAfar = 10.5f;
@@ -49,9 +53,8 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         public readonly Feeler Arm = new();
     }
 
-    readonly Nest[] _nests = Make(hands);
+    readonly Nest[] _nests = Make(hands || slime, slime);
     readonly List<Rope> _ropes = new();
-    readonly int[] _firsts = new int[1];
     readonly TentacleBodyShape _shape = new();
     readonly Vector3[] _joints = new Vector3[TentacleJoints.Count];
     readonly Prey _prey = new();
@@ -59,6 +62,8 @@ internal sealed class Infestation(bool hands = false) : IRegionState
     CastFrame _f;
     Vector3 _root, _struck;
     bool _safe;
+    /// They may keep someone; else they only grab at them, and whoever walks on is free.
+    bool _keeps;
     /// How they go over the ground, and how long since they were last off it in a jump.
     Vector3 _way;
     float _leapt = 9f;
@@ -75,19 +80,19 @@ internal sealed class Infestation(bool hands = false) : IRegionState
     float _lonely, _summoned;
     readonly float[] _limbRests = new float[Prey.Limbs];
 
-    static Nest[] Make(bool hands) { var all = new Nest[MostNests]; for (int i = 0; i < all.Length; i++) { all[i] = new(); all[i].Arm.Hand = hands; } return all; }
+    static Nest[] Make(bool hands, bool slime) { var all = new Nest[MostNests]; for (int i = 0; i < all.Length; i++) { all[i] = new(); all[i].Arm.Hand = hands; all[i].Arm.Slime = slime; } return all; }
 
     /// strength 0..1 of the debuff, which is how hard they pull.
     public void Update(EffectScene scene, in CastFrame f, WorldAura aura, float strength)
     {
-        _f = f; _aura = aura;
+        _f = f; _aura = aura; _keeps = scene.Hardcore;
         if (f.Fresh || Vector3.Distance(aura.Root, _root) > 30f)
         {
             _seed = f.Seed; _since = f.Age; _fast = 0f;
             _take = HoldTake.Haul; _ripe = 0f; _takes = 0; _breather = _nextStrike = _nextAfar = 0f; _nextTake = f.Age + 2.5f; _wasLeaving = false; _reliefs = 0; _lonely = 0f; _summoned = _fetched = -9f;
-            Array.Clear(_limbRests); _leapt = 9f;
+            Array.Clear(_limbRests); _leapt = 9f; _barren.Clear();
             foreach (var n in _nests) n.On = false;
-            Array.Clear(_prey.Holder);
+            Array.Clear(_prey.Holder); Array.Clear(_over); _sunk = 0f;
             aura.View.MeasureLimbs?.Invoke();       // how thick they are, as dressed: done long before anything reaches them
         }
         // someone in the middle of a jump is still over the ground they left, and that is where all of this goes on
@@ -106,7 +111,7 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         if (!f.Leaving) Sow();
         Rouse();
         Relieve();
-        if (f.Leaving != _wasLeaving) { _wasLeaving = f.Leaving; foreach (var n in _nests) if (n.On) n.Arm.Cling(f.Leaving); }
+        bool clings = f.Leaving && _keeps; if (clings != _wasLeaving) { _wasLeaving = clings; if (!clings && _take != HoldTake.Haul) _takeEnds = f.Age + HashRange(_seed + _takes * 6151 + 2, Captivity.Least, Captivity.Most); foreach (var n in _nests) if (n.On) n.Arm.Cling(clings); }
 
         foreach (Nest n in _nests)
         {
@@ -125,6 +130,8 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         Elbowroom.Part(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_ropes), f.Dt);
         foreach (Nest n in _nests) if (n.On) n.Arm.Settle(f.Dt, _prey);
 
+        if (_slime) Engulf(f.Dt);
+
         // what they have hold of; lifted, they alone have
         if (_take != HoldTake.Haul) Array.Clear(scene.Hold.Limbs);
         for (int i = 0; i < Prey.Limbs; i++)
@@ -132,26 +139,22 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         scene.Hold.Strength = strength;
         scene.Hold.Balance = 1f - 0.7f * aura.Hurry;    // a runner's arms are busy
         scene.Hold.Take = _take; scene.Hold.Choice = _choice;
-        scene.Hold.Slows |= scene.Hold.Any;
-        scene.Hold.Stops |= _take != HoldTake.Haul || !f.Leaving && _ripe > 0.35f && f.Age > _nextTake;
+        scene.Hold.Slows |= _keeps && scene.Hold.Any;
+        scene.Hold.Stops |= _keeps && (_take != HoldTake.Haul || !f.Leaving && _ripe > 0.35f && f.Age > _nextTake);
     }
 
     /// Where a runner will be; a jump's rise and fall is not on the way there.
     Vector3 Ahead => _aura.Ahead(1f) with { Y = _root.Y };
 
-    /// The ground's height near the character; the height they stand at where nothing can say.
-    float Ground(Vector3 p)
-    {
-        float y = _aura.View.GroundAt(p);
-        return _aloft && Abs(y - _aura.Root.Y) < 1e-3f ? _root.Y : y;
-    }
+    /// The ground's height about where the character stands; null over a drop.
+    float? Ground(Vector3 p) => _aura.View.GroundBy(p with { Y = _root.Y });
 
     int _had, _nextOf = int.MinValue, _nextHad, _next;      // which pins there have been, kept from one cast to the next
     /// How they will be laid out next: every way comes round before any does again.
     int Next()
     {
         int from = (_seed + (_takes + 1) * 6151) & 0xFFFF;
-        if (from != _nextOf || _had != _nextHad) { _nextOf = from; _nextHad = _had; _next = Posture.Fresh(from, _had); }
+        if (from != _nextOf || _had != _nextHad) { _nextOf = from; _nextHad = _had; _next = Posture.Fresh(_slime ? from | Posture.Mired : from, _had); }
         return _next;
     }
 
@@ -185,16 +188,16 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         {
             // hands have settled on how they will lay someone out, and take hold of just the limbs that needs
             int next = _hands ? Next() : 0, want = _hands ? Posture.Wanted(next) : 0; _prey.Sought = _hands ? want : 15;
-            _ripe = held >= 2 && (mask & Needs) != 0 && speed < 3f && !_f.Leaving ? _ripe + dt * (held > 2 ? 1.6f : 1f) : 0f;
+            _ripe = held >= 2 && (mask & Needs) != 0 && speed < 3f && !_f.Leaving && _keeps ? _ripe + dt * (held > 2 ? 1.6f : 1f) : 0f;
             if (_ripe > (!_hands ? 0.9f : (mask & want) == want ? 0.55f : 3.4f) && now > _nextTake && !_aloft)
             {
                 int s = _seed + ++_takes * 6151;
-                if (_hands) { int pin = 1 << Posture.PinOf(next); _had |= pin; if (_had == (1 << Posture.Pins.Length) - 1) _had = pin; }
+                if (_hands) { int pin = 1 << Posture.PinOf(next); _had |= pin; if (_had == Posture.Kin(next)) _had = pin; }
                 _take = Taken; _liftedAt = now;
-                _choice = _hands ? next : Lifting(s & 0xFFFF, mask); _takeEnds = now + HashRange(s + 1, 11f, 16f);
+                _choice = _hands ? next : Lifting(s & 0xFFFF, mask); _takeEnds = now + HashRange(s + 1, Captivity.Least, Captivity.Most);
             }
         }
-        else if ((_f.Leaving ? _f.Leave > LastHold : now > _takeEnds) || held < 2 || (mask & Needs) == 0 || _fast > 0.3f)
+        else if ((_f.Leaving ? _f.Leave > LastHold : now > _takeEnds) || held < 2 || (mask & Needs) == 0 || _fast > 0.3f || !_keeps)
         {
             _take = HoldTake.Haul; _ripe = 0f; _prey.Drop = true; _breather = now + 5.8f;      // it lies there, and gets up
             _nextTake = now + HashRange(_seed + _takes * 71, 8.5f, 12f);
@@ -220,7 +223,7 @@ internal sealed class Infestation(bool hands = false) : IRegionState
                 if (Hash01(s) > 0.90f) continue;
                 Vector3 foot = new((x + HashRange(s + 1, 0.12f, 0.88f)) * Cell, _root.Y, (z + HashRange(s + 2, 0.12f, 0.88f)) * Cell);
                 float away = Vector3.Distance(foot, middle);
-                if (away > Far || Flat(foot, _struck) < Haven) continue;
+                if (away > Far || Flat(foot, _struck) < Haven || _barren.Has(x, z, _root.Y)) continue;
                 Nest? free = null; bool sown = false;
                 foreach (var n in _nests)
                 {
@@ -229,13 +232,15 @@ internal sealed class Infestation(bool hands = false) : IRegionState
                 }
                 if (sown) continue;
                 if (free == null) return;
+                if (_aura.View.Solid(foot, Hole) is not { } floor) { _barren.Add(x, z, _root.Y); continue; }
+                foot.Y = floor;
                 Plant(free, x, z, foot, s, _f.Age + (first ? Start + away * 0.09f + 0.35f * Hash01(s + 3) : 0.45f * Hash01(s + 3)));
             }
     }
 
+    /// foot is on solid ground.
     void Plant(Nest n, int x, int z, Vector3 foot, int s, float born)
     {
-        foot.Y = Ground(foot);
         n.On = true; n.X = x; n.Z = z; n.Foot = foot; n.Seed = s; n.Born = born; n.Left = 0f; n.Bored = 0f;
         float size = HashRange(s + 4, 0.80f, 1f);
         n.Arm.Begin(foot, HashRange(s + 6, 3.6f, 4.3f) * (0.4f + 0.6f * size), HashRange(s + 7, 0.088f, 0.116f) * size, born, s, ((x * 3 + z * 2) % 8 + 8) % 8);
@@ -332,7 +337,8 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         Nest? free = null;
         foreach (var n in _nests) if (!n.On) { free = n; break; }
         Vector3 on = _way * 0.8f;       // where a walker will have got to
-        if (limb < 0 || free == null || Beneath(limb, _root + _way, on) is not { } foot) return;
+        if (limb < 0 || free == null) return;
+        if (Beneath(limb, _root + _way, on) is not { } foot) { _lonely = 0.8f * LonelyFor; return; }
         _summoned = _f.Age;
         _reliefs++;
         Plant(free, int.MinValue + _reliefs, 0, foot, (_seed + _reliefs * 9173) | 1, _f.Age);
@@ -353,14 +359,14 @@ internal sealed class Infestation(bool hands = false) : IRegionState
             {
                 float angle = (turn + 1) / 2 * (PI / 4f) * ((turn & 1) == 1 ? 1f : -1f);
                 Vector3 dir = Vector3.Transform(way, Quaternion.CreateFromAxisAngle(Vector3.UnitY, angle)), foot = at + dir * (0.45f + 0.3f * ring) + on;
-                foot.Y = Ground(foot with { Y = _root.Y });
-                if (Abs(foot.Y - _root.Y) > 1.2f || Crowded(foot)) continue;
+                if (Ground(foot) is not { } floor || Abs(floor - _root.Y) > 1.2f || Crowded(foot)) continue;
+                foot.Y = floor;
                 Vector3 p1 = foot + new Vector3(0f, 0.6f, 0f), p2 = at + dir * 0.3f, last = foot;
                 float through = 0f;
                 for (int i = 1; i <= 12; i++) { Vector3 next = TentaclePoseMath.CubicBezier(foot, p1, p2, at, i / 12f); through += _shape.Penetration(last, next, 0.03f, limb); last = next; }
                 Vector3 out_ = foot - _root; out_.Y = 0f;
                 float score = through * 20f + Abs(angle) / PI * 0.3f + ring * 0.25f + 0.8f * Max(0f, Vector3.Dot(TentaclePoseMath.NormalizeOr(out_, Vector3.Zero), eye) - 0.5f);
-                if (score < least) { least = score; best = foot; }
+                if (score < least && _aura.View.Solid(foot, 0.6f * Hole) != null) { least = score; best = foot; }
             }
         return best;
     }
@@ -407,7 +413,7 @@ internal sealed class Infestation(bool hands = false) : IRegionState
             next.Swell(1f - 0.5f * _aura.Hurry); big++;
             if (!next.Big) break;
         }
-        if (!_hands || afar >= MostAfar || _f.Leaving || _f.Age < _nextAfar) return;
+        if (!_hands || afar >= (_slime ? 5 : MostAfar) || _f.Leaving || _f.Age < _nextAfar) return;
         // one at a time, and any of those in sight rather than the nearest
         Feeler? far = null; float best = 0f; Vector3 look = _aura.View.Forward;
         foreach (var n in _nests)
@@ -488,6 +494,127 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         _shape.Build(_joints, 1.1f);
     }
 
+    // ---- as slime ----
+
+    /// How far it has closed over each limb it has, how far the whole of them is down in it, and where each string to a limb or the trunk is stuck to the ground.
+    readonly float[] _over = new float[Prey.Limbs];
+    float _sunk;
+    readonly Vector3[] _stuck = new Vector3[Prey.Limbs + 1];
+    readonly List<Vector4> _gel = new(2 * FxBatch.MostGel);
+    int _chain;
+
+    void Engulf(float dt)
+    {
+        for (int i = 0; i < Prey.Limbs; i++)
+        {
+            bool on = _prey.Holder[i] is { Holding: true };
+            _over[i] = Saturate(_over[i] + (on ? dt / 1.9f : -dt / 1.1f));
+        }
+        bool down = Has;
+        if (_sunk <= 0f) for (int i = 0; i <= Prey.Limbs; i++) _stuck[i] = Low(i);
+        _sunk = Saturate(_sunk + (down ? dt / 2.6f : -dt / 1.6f));
+        // what sticks to the ground creeps after the limb, so the strings slant and draw out whenever it is pulled away
+        for (int i = 0; i <= Prey.Limbs; i++) _stuck[i] = Vector3.Lerp(Low(i), _stuck[i], Exp(-dt * (_sunk < 1f ? 2.2f : 0.45f)));
+        Vector3 Low(int i) { Vector3 p = Lifted(i); return Ground(p) is { } y ? p with { Y = y } : _root; }
+    }
+
+    /// What a string hangs from: a limb near its end, or the trunk.
+    Vector3 Lifted(int i) => i < Prey.Limbs ? Vector3.Lerp(_prey.From[i], _prey.To[i], 0.92f) : Vector3.Lerp(_joints[(int)BodyJoint.Pelvis], _joints[(int)BodyJoint.Chest], 0.55f);
+
+    void Rod(Vector3 a, float ra, Vector3 b, float rb) { _gel.Add(new(a, ra + 4f * _chain)); _gel.Add(new(b, rb)); }
+    /// A pool: so far across, and so high in the middle.
+    void Pool(Vector3 at, float reach, float high) { _chain++; _gel.Add(new(at, 4f * _chain)); _gel.Add(new(reach, high, 0f, -1f)); }
+
+    /// One nest's pool and the rope of slime standing in it; how much of it is there, 0..1.
+    void Pour(Nest n, float there)
+    {
+        float full = Smooth(Saturate(n.Arm.Grown * 1.6f)), t = _f.Age, h = Hash01(n.Seed + 21), wide = Lerp(0.27f, 0.44f, h) * (1f + 0.35f * full) * (0.25f + 0.75f * there) * (1f + 0.03f * Sin(1.3f * t + 9f * h));
+        float high = (0.045f + 0.055f * full + 0.008f * Sin(2.1f * t + 17f * h)) * there, turn = Tau * Hash01(n.Seed + 22);
+        Pool(n.Foot, wide, high);
+        Pool(n.Foot + new Vector3(Cos(turn), 0f, Sin(turn)) * (wide * 0.85f), wide * Lerp(0.42f, 0.70f, Hash01(n.Seed + 23)), high * 0.75f);
+        Span<Vector4> line = stackalloc Vector4[Feeler.GelRows];
+        if (!n.Arm.Gel(line)) return;
+        _chain++;
+        for (int i = 1; i < line.Length; i++) Rod(new(line[i - 1].X, line[i - 1].Y, line[i - 1].Z), line[i - 1].W, new(line[i].X, line[i].Y, line[i].Z), line[i].W);
+    }
+
+    /// Everything that has to do with the character, in one piece: what holds each limb, what has closed over it, the pool they lie in and the strings out of it.
+    void Mire(Func<Nest, float> there, float sink)
+    {
+        foreach (var n in _nests) if (n.On && _f.Age >= n.Born && Holds(n)) Pour(n, there(n));
+        float s = _prey.Scale, t = _f.Age, sunk = Smooth(_sunk) * sink;
+        for (int i = 0; i < Prey.Limbs; i++)
+        {
+            float k = Smooth(_over[i]) * sink; if (k < 0.02f) continue;
+            Vector3 from = _prey.From[i], to = _prey.To[i], axis = TentaclePoseMath.NormalizeOr(to - from, Vector3.UnitY); bool arm = i < 2;
+            // it takes hold near the end, and creeps up the limb from there
+            float thick = ((arm ? 0.040f : 0.056f) + 0.034f * k + 0.005f * Sin(2.6f * t + 2f * i)) * s;
+            _chain++; Rod(Vector3.Lerp(from, to, Lerp(0.78f, arm ? 0.42f : 0.30f, k)), thick * Lerp(0.6f, 0.86f, k), to, thick * 1.12f);
+            Rod(to, thick * 1.12f, to + axis * (0.07f * s * k + 0.01f), thick * 1.02f);
+        }
+        if (sunk < 0.02f) return;
+        void Under(Vector3 p, float reach, float high, int k) { if (Ground(p) is { } y) Pool(p with { Y = y }, reach * s * sunk * (1f + 0.035f * Sin(1.1f * t + 2.3f * k)), high * s * sunk); }
+        float hang = Lifted(Prey.Limbs).Y - _root.Y, near = Smooth(Saturate(1f - (hang / s - 0.15f) / 0.45f));
+        Under(_joints[(int)BodyJoint.Pelvis], 0.50f, Lerp(0.06f, 0.115f, near), 0);
+        Under(_joints[(int)BodyJoint.Chest], 0.44f, Lerp(0.05f, 0.105f, near), 1);
+        for (int i = 0; i < Prey.Limbs; i++) Under(Vector3.Lerp(_prey.From[i], _prey.To[i], i < 2 ? 0.95f : 0.35f), i < 2 ? 0.27f : 0.33f, 0.075f, 2 + i);
+        for (int i = 0; i <= Prey.Limbs; i++)
+        {
+            Vector3 top = Lifted(i), foot = _stuck[i]; bool trunk = i == Prey.Limbs; float up = top.Y - foot.Y;
+            if (up < (trunk ? 0.30f : 0.15f) * s || !trunk && _over[i] < 0.3f) continue;
+            // drawn out it thins in the middle to a thread, and sags to one side
+            float long_ = Vector3.Distance(top, foot), thin = Max(0.013f, 0.052f * Exp(-1.9f * long_ / s)) * s * sunk;
+            if (trunk) top += new Vector3(0f, -0.09f * s, 0f);
+            Vector3 waist = Vector3.Lerp(foot, top, 0.52f) + new Vector3(0.018f * Sin(1.7f * t + i), -0.02f * long_, 0.018f * Cos(1.4f * t + 2f * i));
+            _chain++; Rod(top, (trunk ? 0.055f : 0.040f) * s * sunk, waist, thin); Rod(waist, thin, foot, 0.062f * s * sunk);
+        }
+    }
+
+    bool Holds(Nest n) => n.Arm.After >= 0 && _prey.Holder[n.Arm.After] == n.Arm && n.Arm.Holding;
+
+    public void RenderSlime(float alpha, in MaterialContext ctx)
+    {
+        if (ctx.Gpu?.Fx is not { View: { } view } fx || _aura is not { On: true }) return;
+        float strength = _f.Leave < 0.999f ? Saturate(_f.Alpha / (1f - _f.Leave)) : 0f, a = strength * Saturate(alpha * ctx.Alpha), sink = 1f - Smooth(Saturate((_f.Leave - 0.93f) / 0.07f));
+        bool tinted = _f.Color.HasValue; uint tint = _f.Color is { } o ? Pack(o.X, o.Y, o.Z) : SlimeColor.Body;
+        // it wells up, and soaks away
+        float There(Nest n) { float age = _f.Age - n.Born; return Saturate(1f - Exp(-age * 3.2f) * Cos(age * 6f)) * (n.Left > 0f ? 1f - Smooth(Saturate((_f.Age - n.Left - 0.3f) / 0.8f)) : 1f) * sink; }
+        // the farthest first; what is about the character counts as standing where they do
+        Span<int> order = stackalloc int[MostNests + 1]; Span<float> far = stackalloc float[MostNests + 1]; int count = 0;
+        void Put(int i, float d, Span<int> order, Span<float> far) { int j = count++; for (; j > 0 && far[j - 1] < d; j--) { far[j] = far[j - 1]; order[j] = order[j - 1]; } far[j] = d; order[j] = i; }
+        for (int i = 0; i < _nests.Length; i++) { var n = _nests[i]; if (n.On && _f.Age >= n.Born && !Holds(n)) Put(i, Vector3.Distance(n.Foot, view.Eye), order, far); }
+        Put(-1, Vector3.Distance(_root, view.Eye), order, far);
+        for (int i = 0; i < count; i++)
+        {
+            _gel.Clear(); _chain = 0; bool all = order[i] < 0; var n = all ? null : _nests[order[i]];
+            if (all) Mire(There, sink); else { float there = There(n!); if (there > 0.02f) { Pour(n!, there); Drips(n!, there); } }
+            fx.Gel(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_gel), 0.10f * _prey.Scale, a, all ? 1f : 0f, tint, tinted, all ? _seed : n!.Seed);
+        }
+    }
+
+    /// Drops flung up as one breaks out of its pool, and those that gather along it, hang by a thread and let go: of the same stuff, so that they are lit as it is.
+    void Drips(Nest n, float there)
+    {
+        Feeler arm = n.Arm; float t = _f.Age - arm.Burst;
+        if (t is >= 0f and < 1.6f)
+            for (int i = 0; i < 12; i++)
+            {
+                int s = n.Seed + i * 53; float dir = Hash01(s) * Tau, speed = HashRange(s + 1, 0.3f, 1.5f), up = HashRange(s + 2, 1.4f, 3.8f), land = up / 4.9f; if (t > land) continue;
+                Vector3 at = arm.Root + new Vector3(Cos(dir), 0f, Sin(dir)) * (0.08f + speed * t) + new Vector3(0f, Max(0.012f, up * t - 4.9f * t * t), 0f), v = new Vector3(Cos(dir) * speed, up - 9.8f * t, Sin(dir) * speed) * 0.014f;
+                float r = HashRange(s + 3, 0.013f, 0.030f) * there; _chain++; Rod(at - v, r, at + v + new Vector3(0f, 0.002f, 0f), r * 0.7f);
+            }
+        for (int i = 0; i < 2 && t > 0.8f && arm.Grown > 0.5f; i++)
+        {
+            int s = arm.Seed + i * 67; float every = HashRange(s, 1.3f, 2.9f), x = _f.Age / every + Hash01(s + 1), c = Floor(x), u = (x - c) * every;
+            Vector3 tip = arm.At(0.15f + 0.8f * Hash01(s + (int)c * 13));
+            float hang = Smooth(Saturate(u / 0.8f)), fall = Max(0f, u - 0.8f), y = tip.Y - 0.05f - 0.11f * hang - 4.9f * fall * fall, r = 0.021f * hang * there;
+            if (y < n.Foot.Y + 0.02f || tip.Y < n.Foot.Y + 0.30f || r < 0.004f) continue;
+            Vector3 at = tip with { Y = y };
+            _chain++; Rod(at, r, at + new Vector3(0f, 0.018f + 0.05f * fall, 0f), r * 0.45f);
+            if (fall <= 0f) Rod(at + new Vector3(0f, 0.018f, 0f), r * 0.45f, tip, 0.012f);
+        }
+    }
+
     /// As shadows: blots of ink with eyes in them, and out of some an arm.
     public void RenderHands(float alpha, in MaterialContext ctx)
     {
@@ -542,15 +669,13 @@ internal sealed class Infestation(bool hands = false) : IRegionState
         bool tinted = _f.Color.HasValue;
         uint tint = _f.Color is { } o ? Pack(o.X, o.Y, o.Z) : 0xFFFFFFFF;
 
-        // first every arm, so that the holes know whose shadows fall on them
         foreach (var n in _nests)
         {
             if (!n.On || _f.Age < n.Born) continue;
-            Array.Fill(_firsts, -1);
-            _firsts[0] = n.Arm.Draw(fx, a, n.Foot.Y, tint, tinted);
+            n.Arm.Draw(fx, a, n.Foot.Y, tint, tinted);
             float full = n.Arm.Grown, thick = n.Arm.Thick;
             float age = _f.Age - n.Born, shut = n.Left > 0f ? 1f - Smooth(Saturate((_f.Age - n.Left - 0.5f) / 0.7f)) : 1f;
-            fx.Burrow(n.Foot, thick * Lerp(1.35f, 2.35f, Smooth(Saturate(full * 1.6f))), a * sink * shut, Smooth(Saturate(age / 0.4f)) * (0.80f + 0.20f * full), (1f - Exp(-age / 1.6f)) * (0.70f + 0.30f * full), _firsts, tint, tinted, n.Seed);
+            fx.Burrow(n.Foot, thick * Lerp(1.35f, 2.35f, Smooth(Saturate(full * 1.6f))), a * sink * shut, Smooth(Saturate(age / 0.4f)) * (0.80f + 0.20f * full), (1f - Exp(-age / 1.6f)) * (0.70f + 0.30f * full), tint, tinted, n.Seed);
         }
         fx.PlaceMeshes();
         foreach (var n in _nests)
@@ -602,6 +727,14 @@ internal sealed class Infestation(bool hands = false) : IRegionState
             if (fall <= 0f) fx.Spark(FxSpark.Mote, at, tip, 0.003f, 0.004f, slime, 0.5f, s);
         }
     }
+}
+
+/// Draws an Infestation as slime; any other region is a plain wash of its tint.
+internal sealed class RegionSlimePit : RegionMaterial<Infestation>
+{
+    public override string Name => "region.slime-pit";
+    protected override void Draw(Infestation state, in RegionPrimitive r, in MaterialContext ctx) => state.RenderSlime(r.Alpha, in ctx);
+    protected override void DrawWithoutState(in RegionPrimitive r, in MaterialContext ctx) => FlatFill(in r, in ctx);
 }
 
 /// Draws an Infestation as shadows with hands; any other region is a plain wash of its tint.

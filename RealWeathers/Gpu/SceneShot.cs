@@ -19,7 +19,7 @@ public sealed class SceneShot
 
     public WorldView View()
     {
-        var w = new WorldView { Root = Root, Tall = Tall, ToSun = ToSun, Day = Day };
+        var w = new WorldView { Root = Root, Tall = Tall, Floor = Tall > 0f ? Root.Y : null, ToSun = ToSun, Day = Day };
         if (!w.SetCamera(ViewProj)) throw new InvalidDataException("The capture's camera is unusable.");
         return w;
     }

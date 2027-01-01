@@ -10,6 +10,8 @@ public sealed class WorldView
     /// Where the character stands and how tall they are; Tall 0 when there is none.
     public Vector3 Root;
     public float Tall;
+    /// The ground, or water, under the character, who may be jumping or flying above it; null when nothing is found there.
+    public float? Floor;
     /// Toward the sun, or the moon at night; and how high the day stands, 0 at night to 1 at noon.
     public Vector3 ToSun = Vector3.Normalize(new(-0.45f, 0.78f, 0.42f));
     public float Day = 1f;

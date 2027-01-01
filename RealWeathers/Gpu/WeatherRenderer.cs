@@ -23,7 +23,7 @@ public interface IFrameSource
 public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFolder) : IDisposable
 {
     // name, motes to a box (three boxes), in the shader's order
-    static readonly (string Name, int Each)[] Motes = [("rain", 15000), ("snow", 9000), ("hail", 1800), ("dust", 9000), ("leaves", 700), ("pollen", 1300), ("fireflies", 90)];
+    static readonly (string Name, int Each)[] Motes = [("rain", 15000), ("snow", 9000), ("hail", 1800), ("dust", 9000), ("leaves", 700), ("pollen", 1300), ("fireflies", 512)];
     const int RoofSide = ShelterMap.Side;
 
     ID3D11Device? _device;

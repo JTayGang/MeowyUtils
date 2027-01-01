@@ -27,6 +27,12 @@ internal sealed unsafe class WorldReader(IObjectTable objects)
         var player = objects.LocalPlayer;
         _view.Root = player?.Position ?? default;
         _view.Tall = player == null ? 0f : 1.7f;
+        _view.Floor = null;
+        if (player != null)
+        {
+            var (solid, water) = Under(_view.Root + new Vector3(0f, 0.6f, 0f), 200f);
+            _view.Floor = solid is { } s && water is { } l ? Max(s, l) : solid ?? water;
+        }
         ReadSun();
         return _view;
     }

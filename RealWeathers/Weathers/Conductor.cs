@@ -13,7 +13,7 @@ public sealed class Conductor
     public readonly StormClock Storm = new();
 
     Atmosphere _from = Atmosphere.Calm, _to = Atmosphere.Calm;
-    float _turned = 1f, _turnSeconds = TurnSeconds, _angle = 0.7f, _toAngle = 0.7f, _wet, _cover, _open = 1f;
+    float _turned = 1f, _turnSeconds = TurnSeconds, _angle = 0.7f, _toAngle = 0.7f, _wet, _cover, _open = 1f, _floor = float.NaN;
     float _rainFell, _snowFell, _hailFell, _time;
     Vector2 _carried;
 
@@ -93,7 +93,10 @@ public sealed class Conductor
         d[26] = new(Storm.From, Storm.Flash * strength, Storm.Bolt);
         d[27] = new(_wet * strength, _open, a.Glass * glass * spell * Smooth(0.5f, 1f, _open), a.Rainbow * w.Day);
         d[28] = new(a.Shimmer * w.Day, a.Shafts * w.Day, a.Pollen * Min(1f, w.Day * 2f), a.Fireflies * (1f - Min(1f, w.Day * 6f)));
-        // where the mist lies: at the character's feet, or a little under the camera
-        d[29] = new(w.Tall > 0f ? w.Root.Y : w.Eye.Y - 1.6f, ShelterMap.Side, 0f, 0f);
+        // where the mist lies: on the ground, which does not jump when the character does. It follows them up a stair without a step, and at once when they are somewhere else
+        float stands = w.Tall > 0f ? w.Root.Y : w.Eye.Y - 1.6f, floor = w.Floor ?? (float.IsNaN(_floor) || Abs(stands - _floor) > 15f ? stands : _floor);
+        _floor = float.IsNaN(_floor) || Abs(floor - _floor) > 15f ? floor : _floor + (floor - _floor) * (1f - Exp(-dt / 0.5f));
+        // the haze of a storm reaches up to whoever flies in it
+        d[29] = new(_floor, ShelterMap.Side, Max(_floor, stands - 12f), 0f);
     }
 }

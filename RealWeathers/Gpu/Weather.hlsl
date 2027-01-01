@@ -29,7 +29,7 @@ cbuffer Frame : register(b0)
     float4 StormP;       // the way it stands xz, brightness, its bolt (0 none)
     float4 GroundP;      // wet, open sky over the camera, lens drops, rainbow
     float4 AirP;         // shimmer, shafts, pollen, fireflies
-    float4 PlaceP;       // height of the ground mist lies on, side of the shelter map
+    float4 PlaceP;       // height of the ground mist lies on, side of the shelter map, height haze thins out from
     float4 Spare[2];
 };
 cbuffer Draw : register(b1) { float4 MoteP; }   // kind, motes to a box
@@ -378,15 +378,46 @@ float HazeDepth(float3 rd, float dist, float2 px)
         float k = (i + 1) / 10.0, next = from + (end - from) * k * k, t = lerp(was, next, j);
         float3 p = Eye.xyz + rd * t;
         float over = max(p.y - PlaceP.x, 0.0);
-        float d = exp(-over / 26.0) * lerp(1.0, 1.7 * exp(-over * over * 0.42), low);
         float2 at = p.xz - Carry.xy * 0.55;
         float n = Noise4(at / 71.0 + p.y * 0.011).r * 0.65 + Noise4(at / 23.0 + 0.4 - p.y * 0.03).g * 0.35;
+        // what lies low has no level top: it heaps and sinks, the more so further off, or its edge would be a line ruled across whatever stands there
+        float top = 1.0 + saturate((t - 8.0) / 45.0) * (0.2 + 2.0 * smoothstep(0.30, 0.72, n));
+        over /= top;
+        float d = exp(-max(p.y - PlaceP.z, 0.0) / 26.0) * lerp(1.0, 1.7 * exp(-over * over * 0.42), low);
         d *= lerp(1.0, smoothstep(0.30, 0.70, n) * 2.0, patchy);
         if (t < 60.0) d *= Open1(p);
         sum += d * (next - was);
         was = next;
     }
     return sum * per;
+}
+
+// how far a colour outshines the night around it: lamps, windows, crystals
+float Shining(float3 c, float3 tone) { return smoothstep(4.0, 18.0, Luma(c) / max(Luma(tone), 0.012)); }
+
+// the light that haze spreads round whatever shines: strongest close by, thinning out over a fifth of the picture.
+// Each ring is read from a picture as coarse as the ring is wide, so that no shape and no squares are left in it
+float3 Halo(float2 px, float3 tone)
+{
+    bool masked = Misc.y > 0.5 && SceneTex.SampleLevel(Clamp_, float2(0.5, 0.5), 20.0).a < 0.90;
+    float3 sum = 0.0;
+    float all_ = 0.0;
+    [loop] for (int k = 0; k < 32; k++)
+    {
+        float f = (k + 0.5) / 32.0, r = Screen.y * (0.008 + 0.21 * f * f), a = k * 2.3999632;
+        float2 at = px + float2(cos(a), sin(a)) * r;
+        float4 c = SceneTex.SampleLevel(Clamp_, at * Screen.zw, clamp(log2(r * 0.75), 3.0, 6.5));
+        float w = f * exp(-3.2 * f);
+        all_ += w;
+        c.rgb = Lin(c.rgb);
+        float shines = Shining(c.rgb, tone);
+        if (shines <= 0.0) continue;
+        // a lit wall close by has next to no haze before it to light up: it must not colour the weather beyond
+        float3 from;
+        if (SurfaceAt(clamp(at, 0.0, Screen.xy - 1.0), from)) w *= smoothstep(16.0, 45.0, length(from - Eye.xyz));
+        sum += c.rgb * shines * (masked ? saturate(1.0 - c.a * 1.5) : 1.0) * w;     // the interface sheds no light
+    }
+    return sum / all_;
 }
 
 float3 Bow(float3 rd)
@@ -486,11 +517,13 @@ float4 PSWorld(VF i) : SV_Target
         float broad = smoothstep(0.32, 0.72, Noise4(float2(a * 0.32 + dot(Carry.xy, float2(-rd.z, rd.x)) * 0.0011, 0.3 + Misc.x * 0.003)).r);
         depth += RainP.w * RainP.x * smoothstep(18.0, 80.0, dist) * (0.30 + 0.9 * broad) * (0.45 + 0.9 * fine) * (hit ? 0.75 : 0.55 * smoothstep(0.5, 0.0, rd.y));
     }
-    float thick = 1.0 - exp(-depth);
+    float night = smoothstep(0.35, 0.05, Sun.w);
+    // what shines by itself carries further through haze than what is only lit
+    float thick = 1.0 - exp(-depth * (hit && night > 0.0 && depth > 0.01 ? 1.0 - 0.45 * night * Shining(Scene(px, 2.0), tone) : 1.0));
     if (!hit) thick *= 1.0 - 0.38 * CloudP.x * smoothstep(0.08, 0.45, rd.y);       // overhead the haze is thin enough to see the cloud's shape
     float toSun = pow(saturate(dot(rd, Sun.xyz)), 6.0) * Sun.w * (1.0 - CloudP.y);
     float3 air = tone * HazeTint.rgb * lerp(1.0, 0.62, CloudP.y * CloudP.x) * (1.0 - 0.5 * GradeP.x) + float3(1.0, 0.86, 0.62) * toSun * 0.16;
-    if (hit) { float3 lamp = Scene(px, 5.0); air += lamp * smoothstep(5.0, 16.0, Luma(lamp) / max(Luma(tone), 0.012)) * 0.45 * smoothstep(0.35, 0.05, Sun.w); }
+    [branch] if (night > 0.0 && depth > 0.01) air += Halo(px, tone) * 0.60 * night * exp(-min(depth, 3.0) * 0.25);
     col = lerp(col, air, saturate(thick) * 0.985);
 
     [branch] if (GroundP.w > 0.01)
@@ -535,12 +568,14 @@ VM VSMote(uint id : SV_VertexID)
     float3 h = Lot(uint3(n, kind, 1)), g = Lot(uint3(n, kind, 2)), place = Lot(uint3(n, kind, 3));
     float hs = g.x, hl = g.y;
     float thick = kind == 0 ? RainP.x : kind == 1 ? SnowP.x : kind == 2 ? FlyP.x : kind == 3 ? FlyP.z : kind == 4 ? FlyP.w : kind == 5 ? AirP.z : AirP.w;
+    if (kind == 6) thick *= box == 0 ? 0.35 : box == 1 ? 0.5 : 1.0;   // the far box is wide and needs them all; close by, fewer will do
     if (h.y * 0.999 > thick) return o;       // it thickens mote by mote
 
     float3 span = box == 0 ? float3(11, 9, 11) : box == 1 ? float3(24, 16, 24) : float3(50, 28, 50);
     if (kind == 1) span = box == 0 ? float3(13, 10, 13) : box == 1 ? float3(28, 18, 28) : float3(56, 30, 56);
     if (kind == 3 || kind == 5) span = box == 0 ? float3(8, 6, 8) : box == 1 ? float3(16, 10, 16) : float3(32, 14, 32);
-    if (kind == 4 || kind == 6) span = box == 0 ? float3(16, 9, 16) : box == 1 ? float3(30, 14, 30) : float3(48, 18, 48);
+    if (kind == 4) span = box == 0 ? float3(16, 9, 16) : box == 1 ? float3(30, 14, 30) : float3(48, 18, 48);
+    if (kind == 6) span = box == 0 ? float3(16, 9, 16) : box == 1 ? float3(36, 14, 36) : float3(80, 18, 80);
 
     // no two move quite alike: each has a pace and a way of its own, and keeps them
     float pace = 0.88 + 0.24 * hs, t = Misc.x, phase = hl * 6.2831853;
@@ -571,7 +606,18 @@ VM VSMote(uint id : SV_VertexID)
 
     float3 rel = place * span + gone + sway - Eye.xyz;
     rel -= span * floor(rel / span + 0.5);
-    if (kind == 6) rel.y = PlaceP.x + 0.35 + 2.1 * h.z + sway.y * 0.5 - Eye.y;    // fireflies keep to the grass
+    float settled = 1.0;
+    if (kind == 6)
+    {
+        // fireflies keep to the grass, or the water, wherever they are over it; none where it breaks off, at a ledge or the rim of a roof
+        float2 on = Eye.xz + rel.xz - 0.5, f = frac(on);
+        int2 i = int2(floor(on));
+        float4 g = float4(max(RoofAt(i), WaterAt(i)), max(RoofAt(i + int2(1, 0)), WaterAt(i + int2(1, 0))), max(RoofAt(i + int2(0, 1)), WaterAt(i + int2(0, 1))), max(RoofAt(i + int2(1, 1)), WaterAt(i + int2(1, 1))));
+        float low = min(min(g.x, g.y), min(g.z, g.w)), high = max(max(g.x, g.y), max(g.z, g.w));
+        settled = smoothstep(1.8, 0.9, high - low);
+        if (low < -9999.0 || settled <= 0.0) return o;
+        rel.y = lerp(lerp(g.x, g.y, f.x), lerp(g.z, g.w, f.x), f.y) + 0.35 + 2.1 * h.z + sway.y * 0.5 - Eye.y;
+    }
     float3 at = Eye.xyz + rel, e = abs(rel) / span * 2.0;
     if (Mapped(at.xz) && at.y < RoofAt(int2(floor(at.xz)))) return o;              // under a roof
     float4 c0 = ClipOf(at), c1 = ClipOf(at - way * seen);                          // where it is, and where it was
@@ -588,7 +634,7 @@ VM VSMote(uint id : SV_VertexID)
     if (kind == 1 || kind == 2) fade *= lerp(1.0, 0.45, saturate(len / (drawn * 14.0)));   // the longer the blur, the thinner it is spread
     if (kind == 3) fade *= exp(-max(at.y - PlaceP.x, 0.0) * 0.30) * (0.35 + 0.65 * WindP.z);
     float glow = 1.0;
-    if (kind == 6) { float beat = frac(t * (0.16 + 0.14 * hs) + hl); glow = smoothstep(0.0, 0.10, beat) * smoothstep(0.42, 0.14, beat); fade = edge * smoothstep(0.7, 2.0, w) * glow; drawn = max(size * 5.0, 3.0); }
+    if (kind == 6) { float beat = frac(t * (0.16 + 0.14 * hs) + hl); glow = smoothstep(0.0, 0.10, beat) * smoothstep(0.42, 0.14, beat); fade = edge * smoothstep(0.7, 2.0, w) * glow * settled; drawn = max(size * 5.0, 4.2 * Screen.y / 1440.0 + 0.6); }
     if (fade < 0.01) return o;
     float reach = drawn + 1.0, on = lerp(-reach, len + reach, q.x);
     o.pos = ToClip(p0 + along * on + float2(-along.y, along.x) * (q.y * reach));

@@ -5,168 +5,121 @@ using static SkyrimCompass.Gfx;
 
 namespace SkyrimCompass;
 
-// A soft flowing ribbon beside the target name, colored by cast progress.
-internal static class Ribbon
+// Flowing strings of magic: a few glowing strands that twist around a horizontal axis while light runs along them.
+// Used by the name ribbons and the Limit Break glow; the fields below are what sets the two apart.
+internal struct MagicStrands
 {
-    private const int MaxSamples = 24;
-    private const int Glints = 2;
-    private const float Amp = 3.6f, WaveLen = 36f;
+    private const int MaxSamples = 96;
+    private const float SamplesPerWave = 13f; // enough to keep the curves round
+    private const float RootFade = 12f;       // px over which strands emerge from the anchor
 
-    // One coherent ribbon: dark separation, broad glow, colored body, and a fine bright core.
-    private static readonly (float Thick, float Alpha, int Mode)[] Layers =
-    [
-        (7.5f, 0.13f, 0),
-        (5.0f, 0.12f, 1),
-        (2.8f, 0.34f, 1),
-        (1.25f, 0.78f, 2),
-    ];
+    public float Length;
+    public uint Color;            // already includes the overall alpha
+    public int Strands, Motes;
+    public float Amp, WaveLen, Core, Glow, Phase, Seed;
+    public float AnchorSpread;    // 0 = all strands leave the anchor from one point, 1 = fully spread
+    public float TipStart;        // where the far end begins to fade (0..1)
+    public float Grow;            // 0..1, unrolls from the anchor
+    public float Drain;           // 0..1, dissolves from the far end back to the anchor
+    public float Shadow;          // opacity of the dark outline
 
-    // from = anchor at the name ornament, to = far end; phase advances faster while casting.
-    public static void Draw(ImDrawListPtr dl, Vector2 from, Vector2 to, uint baseCol, uint castCol, float alpha,
-        float phase, float grow, float energy, float cast, float wipe, float seed, float shadowPhase)
+    public uint CastColor;        // takes over from the anchor up to Cast
+    public float Cast, CastWipe;  // CastWipe 0..1 clears the cast color from the anchor outward
+
+    // Draws the same bundle at every anchor. Flip is (+-1, +-1): X picks the direction it flows, Y mirrors it vertically.
+    public readonly void Draw(ImDrawListPtr dl, ReadOnlySpan<(Vector2 Anchor, Vector2 Flip)> places)
     {
-        float len = MathF.Abs(to.X - from.X);
-        if (len < 8f || grow <= 0f || alpha <= 0.001f) return;
+        if (Length < 8f || Grow <= 0f || Drain >= 1f || Color >> 24 == 0) return;
 
-        float dirX = to.X >= from.X ? 1f : -1f;
-        int n = Math.Clamp((int)(len / 7f), 8, MaxSamples);
-        float amp = Amp * (0.85f + 0.35f * energy);
-        // shadowPhase is advanced independently by the caller using the old side-specific timing.
-        float glint = Frac(phase * 0.10f + seed) * 1.15f - 0.08f;
-        float wc = Lerp(1.2f, -0.2f, wipe);
-
-        Span<Vector2> pts = stackalloc Vector2[MaxSamples];
-        Span<Vector2> shadowPts = stackalloc Vector2[MaxSamples];
-        Span<float> lum = stackalloc float[MaxSamples];
-        Span<uint> colors = stackalloc uint[MaxSamples];
-
+        int n = Math.Clamp((int)(Length / WaveLen * SamplesPerWave) + 1, 8, MaxSamples);
+        Span<float> fade = stackalloc float[n];
+        Span<uint> tint = stackalloc uint[n];
+        Span<Vector2> pts = stackalloc Vector2[n];
+        Span<Vector2> normals = stackalloc Vector2[n];
+        Span<uint> cols = stackalloc uint[n];
         for (int i = 0; i < n; i++)
         {
-            float u = i / (float)(n - 1);
-            float along = len * u;
-            float x = from.X + dirX * along;
-            float mask = CastMask(u, cast, wc);
-            float g = (u - glint) / 0.085f;
-
-            pts[i] = V(x, from.Y + Wave(along, u, phase, amp));
-            // A thin dark counter-wave behind the ribbon adds subtle motion.
-            shadowPts[i] = V(x, from.Y + ShadowWave(along, u, shadowPhase, amp * 1f) + 0.65f);
-            colors[i] = MixColor(baseCol, castCol, mask);
-
-            // Let the ribbon emerge cleanly from the gem, then taper toward its far end.
-            float visible = MathF.Max(TipFade(u), mask) * GrowMask(u, grow);
-            float energyBoost = 0.88f + 0.12f * energy;
-            float glintBoost = 1f + 0.48f * MathF.Exp(-g * g);
-            lum[i] = visible * energyBoost * glintBoost * (1f + 0.25f * mask);
+            fade[i] = Visibility(i / (float)(n - 1), out float cast);
+            tint[i] = MixColor(Color, CastColor, cast);
         }
 
-        // Render the independent shadow first so the main ribbon stays visually dominant.
-        for (int i = 0; i < n - 1; i++)
+        for (int s = 0; s < Strands; s++)
         {
-            float light = (lum[i] + lum[i + 1]) * 0.5f;
-            if (light <= 0.02f) continue;
-            float a = 0.17f * alpha * MathF.Min(light, 1.25f);
-            dl.AddLine(shadowPts[i], shadowPts[i + 1], WithAlpha(0xFF000000u, Math.Min(1f, a * 1.4f)), 2.8f);
-        }
-
-        // A very faint connecting filament gives the ribbon continuity without reading as a rigid rail.
-        float spineEnd = from.X + dirX * len * grow;
-        uint spine = WithAlpha(baseCol, 0.075f);
-        dl.AddLine(V(from.X, from.Y), V(spineEnd, from.Y), spine, 0.8f);
-
-        foreach (var (thick, layerAlpha, mode) in Layers)
-        {
-            for (int i = 0; i < n - 1; i++)
+            float glint = Frac(Phase * 0.07f + s / (float)Strands + Seed) * 1.5f - 0.25f;
+            for (int i = 0; i < n; i++)
             {
-                float light = (lum[i] + lum[i + 1]) * 0.5f;
-                if (light <= 0.01f) continue;
-
-                float a = layerAlpha * MathF.Min(light, 1.45f);
-                uint c = mode == 0
-                    ? WithAlpha(0xFF000000u, a * alpha)
-                    : WithAlpha(mode == 1 ? colors[i] : Brighten(colors[i], 55u), a);
-                dl.AddLine(pts[i], pts[i + 1], c, thick);
+                float u = i / (float)(n - 1);
+                pts[i] = Point(s, u, out float depth);
+                float g = MathF.Max(0f, 1f - MathF.Abs(u - glint) / 0.2f);
+                // Strands dim as they pass behind the others; a slow glint runs outward along each one.
+                cols[i] = WithAlpha(tint[i], fade[i] * (0.62f + 0.22f * depth + 0.5f * g * g));
+            }
+            Mesh.Normals(pts, normals);
+            foreach (var (anchor, flip) in places)
+            {
+                if (Shadow > 0f) Mesh.SoftShadow(dl, pts, normals, cols, anchor, flip, Glow * 0.8f, Shadow);
+                Mesh.GlowLine(dl, pts, normals, cols, anchor, flip, Core, Glow, 0.30f, 70u);
             }
         }
 
-        // The final bright layer supplies the edge highlight; avoid a duplicate per-segment stroke here.
-
-        // Motes are randomly assigned to opposite paths, with independent start positions and speeds.
-        bool firstGlintUsesShadow = Random01(seed, 0, 3u) >= 0.5f;
-        for (int m = 0; m < Glints; m++)
-        {
-            float start = Random01(seed, m, 1u);
-            float speed = Lerp(0.14f, 0.30f, Random01(seed, m, 2u));
-            bool useShadow = (m & 1) == 0 ? firstGlintUsesShadow : !firstGlintUsesShadow;
-            float u = Frac(start + phase * speed);
-
-            float visible = MathF.Max(TipFade(u), CastMask(u, cast, wc)) * GrowMask(u, grow);
-            if (visible <= 0.04f) continue;
-
-            float along = len * u;
-            float waveY = useShadow
-                ? ShadowWave(along, u, shadowPhase, amp) + 0.65f
-                : Wave(along, u, phase, amp);
-            var pos = V(from.X + dirX * along, from.Y + waveY);
-            uint c = Brighten(MixColor(baseCol, castCol, CastMask(u, cast, wc)), 65u);
-            float size = 1.1f + 0.35f * energy;
-            float a = MathF.Sin(MathF.PI * u) * visible;
-            dl.AddCircleFilled(pos, size * 2.3f, WithAlpha(c, 0.10f * a));
-            dl.AddCircleFilled(pos, size, WithAlpha(c, 0.62f * a));
-        }
-
-        // The cast front is a small glow and point, not a second decorative ornament.
-        if (cast > 0f)
-        {
-            float vis = GrowMask(cast, grow)
-                * (1f - SmoothStep(Math.Clamp(((1f - cast) - (wc - 0.2f)) / 0.4f, 0f, 1f)));
-            var head = V(from.X + dirX * len * cast, from.Y + Wave(len * cast, cast, phase, amp));
-            float pulse = 0.82f + 0.18f * MathF.Sin(phase * 2.1f);
-            dl.AddCircleFilled(head, 5.0f, WithAlpha(castCol, 0.10f * vis * pulse));
-            dl.AddCircleFilled(head, 2.2f, WithAlpha(Brighten(castCol, 75u), 0.76f * vis * pulse));
-        }
+        for (int m = 0; m < Motes; m++) DrawMote(dl, m, places);
+        if (Cast > 0f) DrawCastHead(dl, places);
     }
 
-    private static float Wave(float along, float u, float phase, float amp)
+    // Offset from the anchor. Depth is 1 when the strand is nearest the viewer, -1 when it is behind the others.
+    private readonly Vector2 Point(int strand, float u, out float depth)
     {
-        float envelope = SmoothStep(MathF.Min(1f, u / 0.20f))
-            * (1f - 0.30f * SmoothStep(Math.Clamp((u - 0.72f) / 0.28f, 0f, 1f)));
-        const float k = 2f * MathF.PI / WaveLen;
-        float wave = MathF.Sin(along * k - phase)
-            + 0.18f * MathF.Sin(along * k * 1.8f - phase * 1.24f + 1.1f);
-        return amp * envelope * wave;
+        float along = Length * u, k = MathF.Tau / WaveLen;
+        float turn = strand * MathF.Tau / Strands + Seed * MathF.Tau;
+        var (sin, cos) = MathF.SinCos(along * k - Phase + turn);
+        depth = cos;
+        // The second, slower wave keeps the braid from ever repeating exactly.
+        float wave = 0.76f * sin + 0.24f * MathF.Sin(along * k * 0.57f - Phase * 0.61f + turn * 2f + 1.1f);
+        float spread = Lerp(1f, AnchorSpread, FadeOut(u, 0f, 0.35f)) * Lerp(0.55f, 1f, FadeOut(u, 0.6f, 1f));
+        return V(along, Amp * spread * wave);
     }
 
-    private static float ShadowWave(float along, float u, float phase, float amp) =>
-        -Wave(along, u, phase, amp);
-
-    // Stateless integer hash to [0, 1), so a ribbon seed gives identical motes every frame.
-    private static float Random01(float seed, int index, uint channel)
+    private readonly float Visibility(float u, out float cast)
     {
-        unchecked
+        cast = CastMask(u);
+        return MathF.Max(FadeOut(u, TipStart, 1f), cast)
+            * FadeOut(u, Grow * 1.15f - 0.15f, Grow * 1.15f)
+            * FadeOut(u, 1f - Drain * 1.4f, 1.4f - Drain * 1.4f)
+            * (1f - FadeOut(u * Length, -1f, RootFade));
+    }
+
+    // 1 up to the cast progress, then cleared from the anchor outward as the wipe advances.
+    private readonly float CastMask(float u) => Cast <= 0f ? 0f
+        : FadeOut(u, Cast, Cast + 0.08f) * (1f - FadeOut(u, CastWipe * 1.4f - 0.4f, CastWipe * 1.4f));
+
+    // Sparks that ride a strand outward and drift off it as they fade.
+    private readonly void DrawMote(ImDrawListPtr dl, int m, ReadOnlySpan<(Vector2 Anchor, Vector2 Flip)> places)
+    {
+        float u = Frac(Phase * Lerp(0.045f, 0.085f, Hash(m, 1)) + Hash(m, 2));
+        float a = MathF.Sin(MathF.PI * u) * Visibility(u, out float cast);
+        if (a <= 0.03f) return;
+        Vector2 local = Point(m % Strands, u, out _) + V(0f, (Hash(m, 3) - 0.5f) * 14f * u);
+        uint c = Brighten(MixColor(Color, CastColor, cast), 80u);
+        foreach (var (anchor, flip) in places)
         {
-            uint x = BitConverter.SingleToUInt32Bits(seed);
-            x ^= (uint)(index + 1) * 0x9E3779B9u;
-            x ^= channel * 0x85EBCA6Bu;
-            x ^= x >> 16;
-            x *= 0x7FEB352Du;
-            x ^= x >> 15;
-            x *= 0x846CA68Bu;
-            x ^= x >> 16;
-            return (x >> 8) * (1f / 16777216f);
+            Vector2 pos = anchor + local * flip;
+            dl.AddCircleFilled(pos, Core * 1.9f, WithAlpha(c, 0.13f * a), 10);
+            dl.AddCircleFilled(pos, Core * 0.8f, WithAlpha(c, 0.85f * a), 8);
         }
     }
 
-    private static float Frac(float x) => x - MathF.Floor(x);
-    private static float TipFade(float u) => 1f - SmoothStep(Math.Clamp((u - 0.60f) / 0.40f, 0f, 1f));
-    private static float GrowMask(float u, float grow) =>
-        1f - SmoothStep(Math.Clamp((u - (grow * 1.15f - 0.15f)) / 0.15f, 0f, 1f));
-
-    // 1 up to cast progress, then drains from the anchor outward as the wipe advances.
-    private static float CastMask(float u, float cast, float wc)
+    private readonly void DrawCastHead(ImDrawListPtr dl, ReadOnlySpan<(Vector2 Anchor, Vector2 Flip)> places)
     {
-        if (cast <= 0f) return 0f;
-        return (1f - SmoothStep(Math.Clamp((u - cast) / 0.10f, 0f, 1f)))
-             * (1f - SmoothStep(Math.Clamp(((1f - u) - (wc - 0.2f)) / 0.4f, 0f, 1f)));
+        float vis = Visibility(Cast, out _) * CastMask(Cast) * (0.82f + 0.18f * MathF.Sin(Phase * 2.1f));
+        foreach (var (anchor, flip) in places)
+        {
+            Vector2 pos = anchor + V(Length * Cast * flip.X, 0f);
+            dl.AddCircleFilled(pos, 6f, WithAlpha(CastColor, 0.10f * vis), 16);
+            dl.AddCircleFilled(pos, 3.6f, WithAlpha(CastColor, 0.22f * vis), 12);
+            dl.AddCircleFilled(pos, 1.8f, WithAlpha(Brighten(CastColor, 110u), 0.95f * vis), 10);
+        }
     }
+
+    // Cheap stable per-mote randomness in [0, 1).
+    private readonly float Hash(int m, int channel) => Frac(MathF.Sin((m + 1) * 12.9898f + channel * 78.233f + Seed * 37.7f) * 437.5453f);
 }

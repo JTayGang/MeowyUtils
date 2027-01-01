@@ -48,10 +48,12 @@ https://raw.githubusercontent.com/JTayGang/MeowyUtils/main/repo.json
 - Scrolling N / NE / E / SE / S / SW / W / NW compass with degree tick marks
 - Markers for players, enemies, NPCs, gathering nodes, treasure, aetherytes, and FATEs, using real game icons where available
 - Party role icons and per player named overrides
-- Skyrim style target health bar: name, level, shield overlay, and a damage flash on just the HP you lost
+- Carved Nordic frame with woven knot endcaps
+- Skyrim style target health bar: a shaded, slowly moving HP pool with name, level, shield overlay, and a damage flash on just the HP you lost
+- Strings of magic flowing from the target name, which take on the warning color as the target casts
 - Target of target tier with its own warning color when it's targeting you
-- Limit break glow that creeps around the border as your gauge charges
-- 5 built in color themes, or customize every color yourself
+- Limit break strands that flow along the frame as your gauge charges, with one more braid per full bar
+- 6 built in color themes (including a grey and white **Skyrim** one), or customize every color yourself
 - English and 日本語, following your Dalamud language (changeable at the bottom of the settings window)
 
 <p align="center">

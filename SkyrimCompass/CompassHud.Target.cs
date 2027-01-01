@@ -67,46 +67,55 @@ public sealed partial class CompassHud
         return baseCol != 0u ? baseCol : C(_cfg.NpcColor);
     }
 
-    private (Vector2 tl, Vector2 tr, Vector2 br, Vector2 bl) TrapSlice(float x,float y,float w,float h,float taper,float lo,float hi)
+    // Health-bar outline: a rectangle whose bottom edge is shorter by Taper on each side.
+    private readonly record struct Trapezoid(float X, float Y, float W, float H, float Taper)
     {
-        lo=Math.Clamp(lo,0f,1f); hi=Math.Clamp(hi,0f,1f);
-        float botX=x+taper, botSpan=w-2f*taper;
-        float topA=x+w*lo, topB=x+w*hi, botA=botX+botSpan*lo, botB=botX+botSpan*hi;
-        return (new Vector2(topA,y), new Vector2(topB,y), new Vector2(botB,y+h), new Vector2(botA,y+h));
+        public static Trapezoid Bar(float x, float y, float w, float h) => new(x, y, w, h, MathF.Min(h * 0.9f, w * 0.35f));
+        public Trapezoid Inset(float d) => new(X + d, Y + d, W - 2f * d, H - 2f * d, Taper * ((H - 2f * d) / H));
+        // u runs left to right along the slanted sides, v from top to bottom.
+        public Vector2 At(float u, float v) => new(X + Taper * v + (W - 2f * Taper * v) * u, Y + H * v);
     }
 
-    private (Vector2 tl,Vector2 tr,Vector2 br,Vector2 bl) TrapFill(float x,float y,float w,float h,float taper,float frac,bool fromRight=false)
+    private void DrawHealthBar(ImDrawListPtr dl, in Trapezoid bar, float fill, float shield, uint col, float now, float alpha)
     {
-        frac=Math.Clamp(frac,0f,1f);
-        return fromRight ? TrapSlice(x,y,w,h,taper,1f-frac,1f) : TrapSlice(x,y,w,h,taper,0f,frac);
+        Vector2 tl = bar.At(0f, 0f), tr = bar.At(1f, 0f), br = bar.At(1f, 1f), bl = bar.At(0f, 1f);
+        dl.AddQuadFilled(tl, tr, br, bl, WithAlpha(C(_cfg.BackgroundColor), alpha));
+        var pool = bar.Inset(2f);
+        fill = Math.Clamp(fill, 0f, 1f);
+        DrawPool(dl, pool, 0f, fill, col, now, true);
+        if (shield > 0f)
+            DrawPool(dl, pool, fill, MathF.Min(1f, fill + shield), WithAlpha(C(_cfg.TargetBarShieldColor), alpha), now, false);
+        dl.AddQuad(tl, tr, br, bl, WithAlpha(C(_cfg.BorderColor), alpha), 1.5f);
     }
 
-    private void DrawTrapBar(ImDrawListPtr dl, float x,float y,float w,float h,float fill,
-        uint bg,uint fg,float alpha, float? shieldFrac=null, uint? shieldCol=null, bool fromRight=false)
+    // Vertical shading of a pool of liquid: lit surface, a soft highlight just under it, then darkening with depth.
+    private static readonly (float V, float Light)[] PoolRows = [(0f, 1.12f), (0.22f, 1.34f), (0.52f, 0.98f), (1f, 0.55f)];
+
+    // One gradient mesh between lo and hi. Slow crossing waves of light move through it, and the open end glows.
+    private static void DrawPool(ImDrawListPtr dl, in Trapezoid t, float lo, float hi, uint col, float now, bool glowEnd)
     {
-        float taper=MathF.Min(h*0.9f,w*0.35f);
-        var (bTL,bTR,bBR,bBL)=TrapFill(x,y,w,h,taper,1f);
-        dl.AddQuadFilled(bTL,bTR,bBR,bBL, WithAlpha(bg,alpha));
-        const float inset=2f;
-        float innerH=h-inset*2f, innerTaper=taper*(innerH/h);
-        float cf=Math.Clamp(fill,0f,1f);
-        if (cf>0f)
+        float px = (hi - lo) * t.W;
+        if (px < 0.5f || col >> 24 == 0) return;
+        int inner = Math.Clamp((int)(px / 14f) + 2, 3, 64), n = inner + 2; // plus a transparent column at each end for a smooth edge
+        var g = Mesh.Reserve(dl, n, PoolRows.Length);
+        for (int c = 0; c < n; c++)
         {
-            var (fTL,fTR,fBR,fBL)=TrapFill(x+inset,y+inset,w-inset*2f,innerH,innerTaper,cf,fromRight);
-            dl.AddQuadFilled(fTL,fTR,fBR,fBL, WithAlpha(fg,alpha));
-        }
-        if (shieldFrac.HasValue && shieldFrac.Value>0f && shieldCol.HasValue)
-        {
-            float sLo = fromRight ? MathF.Max(0f,1f-cf-shieldFrac.Value) : cf;
-            float sHi = fromRight ? 1f-cf : MathF.Min(1f, cf+shieldFrac.Value);
-            if (sHi > sLo)
+            bool rim = c == 0 || c == n - 1;
+            float f = Math.Clamp((c - 1) / (float)(inner - 1), 0f, 1f);
+            float u = Lerp(lo, hi, f);
+            float nudge = c == 0 ? -0.5f : c == 1 ? 0.5f : c == n - 2 ? -0.5f : c == n - 1 ? 0.5f : 0f;
+            float end = glowEnd && hi < 0.999f ? FadeOut((1f - f) * px, 0f, 14f) : 0f;
+            for (int r = 0; r < PoolRows.Length; r++)
             {
-                var (sTL,sTR,sBR,sBL)=TrapSlice(x+inset,y+inset,w-inset*2f,innerH,innerTaper,sLo,sHi);
-                dl.AddQuadFilled(sTL,sTR,sBR,sBL, WithAlpha(shieldCol.Value,alpha));
+                var (v, light) = PoolRows[r];
+                Vector2 p = t.At(u, v);
+                // Offsetting the waves by depth slants them, so they read as currents and not as stripes.
+                float wave = 0.10f * MathF.Sin(p.X * 0.050f + v * 1.3f - now * 1.15f) + 0.07f * MathF.Sin(p.X * 0.113f - v * 1.7f + now * 0.8f);
+                uint shade = Shade(col, light + wave);
+                if (end > 0f) shade = Brighten(shade, (uint)(70f * end));
+                g.Set(c, r, p + V(nudge, 0f), rim ? shade & 0x00FFFFFFu : shade);
             }
         }
-        dl.AddLine(V(x+1f,y+1f), V(x+w-1f,y+1f), WithAlpha(0x1AFFFFFFu,alpha),1f);
-        dl.AddQuad(bTL,bTR,bBR,bBL, WithAlpha(C(_cfg.BorderColor),alpha),1.5f);
     }
 
     private string? GetCastName(IBattleChara caster)
@@ -161,13 +170,13 @@ public sealed partial class CompassHud
             ResetRibbonState();
             return y;
         }
-        uint border = WithAlpha(C(_cfg.BorderColor), alpha), bg = WithAlpha(C(_cfg.BackgroundColor), alpha), nameCol = WithAlpha(C(_cfg.CardinalColor), alpha);
+        uint border = WithAlpha(C(_cfg.BorderColor), alpha), nameCol = WithAlpha(C(_cfg.CardinalColor), alpha);
         bool isChara = curTarget is ICharacter;
         float h = isChara ? MathF.Max(4f, _cfg.TargetBarHeight) : 0f;
-        uint fill = WithAlpha(TargetFillColor(curTarget, inDuty), alpha);
+        var bar = Trapezoid.Bar(x, y, w, h);
 
         if (curTarget is ICharacter ch)
-            DrawTargetHp(dl, x, y, w, h, ch, bg, fill, alpha);
+            DrawTargetHp(dl, bar, ch, WithAlpha(TargetFillColor(curTarget, inDuty), alpha), now, alpha);
         else
             ResetTargetHpState();
 
@@ -177,7 +186,7 @@ public sealed partial class CompassHud
 
         string? castName = (curTarget is IBattleChara casting && casting.IsCasting && casting.TotalCastTime > 0f)
             ? GetCastName(casting) : null;
-        string sourceName = castName ?? curTarget.Name.TextValue;
+        string sourceName = castName ?? NameOf(curTarget, now);
         int shownLevel = (castName == null && _cfg.ShowTargetLevel && curTarget is ICharacter lv && lv.Level > 0) ? lv.Level : 0;
 
         // Same rule as the compass labels: never cache a measurement taken before the font has finished baking.
@@ -211,21 +220,15 @@ public sealed partial class CompassHud
         float shHW = ornHW + 2f, shHH = ornHH + 2f;
         DrawDiamond(dl, leftX, textCy, shHW, shHH, shadow);
         DrawDiamond(dl, rightX, textCy, shHW, shHH, shadow);
-        DrawGem(dl, leftX, textCy, ornHW, ornHH, border, false);
-        DrawGem(dl, rightX, textCy, ornHW, ornHH, border, false);
+        DrawGem(dl, leftX, textCy, ornHW, ornHH, border);
+        DrawGem(dl, rightX, textCy, ornHW, ornHH, border);
 
         if (isChara && _cfg.ShowTargetBarRibbons)
             DrawNameRibbons(dl, curTarget, leftX - ornHW, rightX + ornHW, nameCx, nameRowW, textCy, border, alpha, now);
         else ResetRibbonState();
 
         if (_cfg.ShowTargetHealthPercent && isChara)
-        {
-            float taper = MathF.Min(h * 0.9f, w * 0.35f);
-            int pctInt = Math.Clamp((int)MathF.Ceiling(_dispTargetHp * 100f), 0, 100);
-            var pctSize = GetPctLabelSize(pctInt, fontHandle);
-            float pctX = Math.Clamp(x + taper, x + 2f, MathF.Max(x + 2f, x + w - pctSize.X - 2f));
-            DrawPercent(dl, PctLabels[pctInt], pctX, y + h + MathF.Max(4f, fontSize * 0.25f), fontSize, alpha);
-        }
+            DrawPercent(dl, bar, _dispTargetHp, false, fontHandle, alpha);
 
         float clickTop = y, clickBottom = nameY + labelH;
         float clickLeft = MathF.Min(x, leftX - shHW), clickRight = MathF.Max(x + w, rightX + shHW);
@@ -243,36 +246,27 @@ public sealed partial class CompassHud
         _dispShield = 0f;
     }
 
-    private void DrawTargetHp(ImDrawListPtr dl, float x, float y, float w, float h, ICharacter ch, uint bg, uint fill, float alpha)
+    // Minions have no real HP, so they always show a full bar.
+    private static float HpFraction(ICharacter ch) =>
+        ch.ObjectKind == ObjectKind.Companion ? 1f : ch.MaxHp == 0 ? 0f : Math.Clamp(ch.CurrentHp / (float)ch.MaxHp, 0f, 1f);
+
+    private void DrawTargetHp(ImDrawListPtr dl, in Trapezoid bar, ICharacter ch, uint fill, float now, float alpha)
     {
-        float maxHp = ch.MaxHp;
-        float currentHp = ch.CurrentHp;
-        float raw = float.IsFinite(maxHp) && maxHp > 0f && float.IsFinite(currentHp)
-            ? Math.Clamp(currentHp / maxHp, 0f, 1f) : 0f;
-        float shieldPct = ch.ShieldPercentage;
-        float rawShield = _cfg.ShowTargetBarShield && float.IsFinite(shieldPct)
-            ? Math.Clamp(shieldPct / 100f, 0f, 1f) : 0f;
         bool isMinion = ch.ObjectKind == ObjectKind.Companion;
-        if (isMinion) { raw = 1f; rawShield = 0f; }
+        float raw = HpFraction(ch);
+        float rawShield = _cfg.ShowTargetBarShield && !isMinion ? Math.Clamp(ch.ShieldPercentage / 100f, 0f, 1f) : 0f;
 
         float dt = ImGui.GetIO().DeltaTime;
         if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
 
         bool tookDamage = false;
-        if (ch.GameObjectId != _lastTargetId)
+        if (isMinion || ch.GameObjectId != _lastTargetId)
         {
             _lastTargetId = ch.GameObjectId;
             _dispTargetHp = raw;
             _lastRawHp = raw;
             _flashAlpha = 0f;
             _dispShield = rawShield;
-        }
-        else if (isMinion)
-        {
-            _dispTargetHp = 1f;
-            _lastRawHp = 1f;
-            _flashAlpha = 0f;
-            _dispShield = 0f;
         }
         else
         {
@@ -288,22 +282,14 @@ public sealed partial class CompassHud
             _dispShield += (rawShield - _dispShield) * blend;
         }
 
-        if (!isMinion && !tookDamage)
+        if (!tookDamage)
             _flashAlpha = MathF.Max(0f, _flashAlpha - dt / 0.4f);
 
-        bool showShield = !isMinion && _dispShield > 0.001f;
-        DrawTrapBar(dl, x, y, w, h, _dispTargetHp, bg, fill, alpha,
-            showShield ? _dispShield : null,
-            showShield ? C(_cfg.TargetBarShieldColor) : null);
+        DrawHealthBar(dl, bar, _dispTargetHp, _dispShield > 0.001f ? _dispShield : 0f, fill, now, alpha);
 
         // The white segment marks recently lost HP only; it is cleared as soon as HP recovers.
-        if (isMinion || _flashAlpha <= 0f || raw >= _dispTargetHp) return;
-        float lo = Math.Clamp(raw, 0f, 1f), hi = Math.Clamp(_dispTargetHp, 0f, 1f);
-        float taper = MathF.Min(h * 0.9f, w * 0.35f);
-        const float inset = 2f;
-        float innerH = h - inset * 2f, innerTaper = taper * (innerH / h);
-        var (fTL, fTR, fBR, fBL) = TrapSlice(x + inset, y + inset, w - inset * 2f, innerH, innerTaper, lo, hi);
-        dl.AddQuadFilled(fTL, fTR, fBR, fBL, WithAlpha(0xFFFFFFFFu, _flashAlpha * 0.5f * alpha));
+        if (_flashAlpha > 0f && raw < _dispTargetHp)
+            DrawPool(dl, bar.Inset(2f), raw, _dispTargetHp, WithAlpha(0xFFFFFFFFu, _flashAlpha * 0.6f * alpha), now, false);
     }
 
     private void ResetRibbonState()
@@ -316,7 +302,7 @@ public sealed partial class CompassHud
         _ribbonBorn = -1000f;
     }
 
-    // Soft flowing ribbons flank the name; they grow in on a new target and brighten with the warning color while it casts.
+    // Strands of magic flow out from both sides of the name; they grow in on a new target and brighten with the warning color while it casts.
     private void DrawNameRibbons(ImDrawListPtr dl, IGameObject curTarget, float leftEdge, float rightEdge,
         float nameCx, float rowW, float textCy, uint border, float alpha, float t)
     {
@@ -349,15 +335,32 @@ public sealed partial class CompassHud
         float grow = SmoothStep(Math.Clamp((t - _ribbonBorn) / 0.5f, 0f, 1f));
         uint castCol = WithAlpha(C(_cfg.AggroWarningColor), alpha);
 
-        // The shadow keeps the old side-specific phase rates and offsets, but stays a dark counter-wave.
-        Ribbon.Draw(dl, V(leftEdge, textCy), V(rL, textCy), border, castCol, alpha, _ribbonPhase, grow, _ribbonEnergy, castDisp, castWipe,
-            0f, _ribbonPhase * 0.65f + 14.2f);
-        Ribbon.Draw(dl, V(rightEdge, textCy), V(rR, textCy), border, castCol, alpha, _ribbonPhase + 2.1f, grow, _ribbonEnergy, castDisp, castWipe,
-            0.37f, _ribbonPhase * 0.71875f + 5.3f);
+        var strands = new MagicStrands
+        {
+            Length = leftEdge - rL,
+            Color = Brighten(border, 24u), Strands = 3, Motes = 3,
+            Amp = 5f + 1.2f * _ribbonEnergy, WaveLen = 70f, Core = 1.35f, Glow = 4.5f, Phase = _ribbonPhase,
+            TipStart = 0.45f, Grow = grow, Shadow = 0.38f,
+            CastColor = castCol, Cast = castDisp, CastWipe = castWipe,
+        };
+        strands.Draw(dl, [(V(leftEdge, textCy), V(-1f, 1f))]);
+        // The right side runs on its own phase so the pair never looks stamped.
+        strands.Length = rR - rightEdge;
+        strands.Phase += 2.1f;
+        strands.Seed = 0.37f;
+        strands.Draw(dl, [(V(rightEdge, textCy), V(1f, 1f))]);
     }
 
-    private void DrawPercent(ImDrawListPtr dl, string pct, float px, float py, float size, float alpha) =>
-        ShadowText(dl, size, V(px, py), WithAlpha(C(_cfg.CardinalColor), alpha), WithAlpha(0xCC000000u, alpha), pct);
+    // Sits under the bar's left or right end, just inside the slanted side.
+    private void DrawPercent(ImDrawListPtr dl, in Trapezoid bar, float frac, bool rightSide, IFontHandle fontHandle, float alpha)
+    {
+        int pct = Math.Clamp((int)MathF.Ceiling(frac * 100f), 0, 100);
+        float size = ImGui.GetFontSize(), textW = GetPctLabelSize(pct, fontHandle).X;
+        float px = rightSide ? bar.X + bar.W - bar.Taper - textW : bar.X + bar.Taper;
+        px = Math.Clamp(px, bar.X + 2f, MathF.Max(bar.X + 2f, bar.X + bar.W - textW - 2f));
+        ShadowText(dl, size, V(px, bar.Y + bar.H + MathF.Max(4f, size * 0.25f)),
+            WithAlpha(C(_cfg.CardinalColor), alpha), WithAlpha(0xCC000000u, alpha), PctLabels[pct]);
+    }
 
     private void RenderTotBar(ImDrawListPtr dl, float x, float w, float y,
         IPlayerCharacter player, float now, float alpha, bool inDuty, IGameObject curTarget, IGameObject tot)
@@ -366,31 +369,20 @@ public sealed partial class CompassHud
         bool targetingMe = _cfg.HighlightIfTargetingMe && curTarget.TargetObjectId == player.GameObjectId;
         float h = MathF.Max(4f, _cfg.TargetBarHeight);
         uint fill = targetingMe ? C(_cfg.AggroWarningColor) : TargetFillColor(tot, inDuty);
-        bool isMinion = tot.ObjectKind == ObjectKind.Companion;
-        float totMaxHp = ch.MaxHp;
-        float totCurrentHp = ch.CurrentHp;
-        float frac = isMinion ? 1f :
-            (float.IsFinite(totMaxHp) && totMaxHp > 0f && float.IsFinite(totCurrentHp)
-                ? Math.Clamp(totCurrentHp / totMaxHp, 0f, 1f) : 0f);
+        float frac = HpFraction(ch);
+        var bar = Trapezoid.Bar(x, y, w, h);
         float pulse = targetingMe ? 0.82f + 0.18f * MathF.Sin(now * 5f) : 1f;
-        DrawTrapBar(dl, x, y, w, h, frac, WithAlpha(C(_cfg.BackgroundColor), alpha), WithAlpha(fill, pulse * alpha), alpha);
+        DrawHealthBar(dl, bar, frac, 0f, WithAlpha(fill, pulse * alpha), now, alpha);
         var totFontHandle = _fonts.Get(BaseFontPx * _cfg.TargetBarFontScale);
         using var totFontScope = totFontHandle.Available ? totFontHandle.Push() : null;
 
         if (_cfg.ShowTargetHealthPercent && _cfg.ShowTargetOfTargetHealthPercent)
-        {
-            float taper = MathF.Min(h * 0.9f, w * 0.35f);
-            float size = ImGui.GetFontSize();
-            int pctInt = Math.Clamp((int)MathF.Ceiling(frac * 100f), 0, 100);
-            var psz = GetPctLabelSize(pctInt, totFontHandle);
-            float pctX = Math.Clamp(x + w - taper - psz.X, x + 2f, MathF.Max(x + 2f, x + w - psz.X - 2f));
-            DrawPercent(dl, PctLabels[pctInt], pctX, y + h + MathF.Max(4f, size * 0.25f), size, alpha);
-        }
+            DrawPercent(dl, bar, frac, true, totFontHandle, alpha);
 
         if (_cfg.ShowTargetOfTargetName)
         {
             bool isPlayer = ch.GameObjectId == player.GameObjectId;
-            string label = (isPlayer && _cfg.TargetOfTargetShowYou) ? Loc.T("YOU") : ch.Name.TextValue;
+            string label = (isPlayer && _cfg.TargetOfTargetShowYou) ? Loc.T("YOU") : NameOf(ch, now);
             if (_cfg.TargetOfTargetFirstNameOnly) { int sp = label.IndexOf(' '); if (sp > 0) label = label[..sp]; }
             float scale = 1f;
             var baseSz = ImGui.CalcTextSize(label);

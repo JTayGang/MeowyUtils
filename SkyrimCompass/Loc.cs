@@ -211,6 +211,7 @@ internal static class Loc
         ["The compass edges glow as your Limit Break charges. One color per bar."] = "リミットブレイクがたまるとコンパスの縁が光ります。ゲージ1本ごとに色を選べます。",
         ["The compass is hidden. Tick \"Compass\" at the top to change these."] = "コンパスが非表示です。上の「コンパス」にチェックを入れると変更できます。",
         ["The compass strip, target health bars and status icons."] = "コンパス、ターゲットのHPバー、ステータスアイコンを表示します。",
+        ["Skyrim"] = "スカイリム",
         ["Theme"] = "テーマ",
         ["Tick marks"] = "目盛り",
         ["Tip: click something in the game to see your changes right away."] = "ヒント: ゲーム内で何かをターゲットすると、変更がすぐ確認できます。",

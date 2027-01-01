@@ -1,26 +1,25 @@
 using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using static SkyrimCompass.Gfx;
 
 namespace SkyrimCompass;
 
 // Shared draw + math helpers.
 internal static class Gfx
 {
-    private static readonly (float dx, float dy)[] ShadowOffsets8 =
-    [
-        (-1f,-1f), (0f,-1f), (1f,-1f), (-1f,0f), (1f,0f), (-1f,1f), (0f,1f), (1f,1f),
-    ];
-
-    private static readonly (float alpha, float thickness)[] GlowLayers =
-    [
-        (0.05f, 14f), (0.10f, 10f), (0.18f, 6f), (0.32f, 3.5f), (0.70f, 1.8f),
-    ];
-
     public static Vector2 V(float x, float y) => new(x, y);
-    public static uint C(Vector4 v) => ImGui.ColorConvertFloat4ToU32(v);
+    public static uint C(Vector4 v)
+    {
+        static uint Ch(float f) => (uint)(Math.Clamp(f, 0f, 1f) * 255f + 0.5f);
+        return Ch(v.X) | (Ch(v.Y) << 8) | (Ch(v.Z) << 16) | (Ch(v.W) << 24);
+    }
     public static float Lerp(float a, float b, float t) => a + (b - a) * t;
     public static float SmoothStep(float x) => x * x * (3f - 2f * x);
+    public static float Frac(float x) => x - MathF.Floor(x);
+    // 1 at or below lo, 0 at or above hi, smooth in between.
+    public static float FadeOut(float x, float lo, float hi) =>
+        x <= lo ? 1f : x >= hi ? 0f : 1f - SmoothStep((x - lo) / (hi - lo));
     public static float Normalize(float a) { a %= 360f; return a < 0f ? a + 360f : a; }
 
     public static float Delta(float from, float to)
@@ -43,6 +42,14 @@ internal static class Gfx
         uint g = Math.Min(255u, ((col >> 8) & 0xFFu) + add);
         uint b = Math.Min(255u, ((col >> 16) & 0xFFu) + add);
         return (col & 0xFF000000u) | (b << 16) | (g << 8) | r;
+    }
+
+    // Below 1 darkens, above 1 moves toward white (which keeps the hue, unlike scaling past full brightness).
+    public static uint Shade(uint col, float light)
+    {
+        float mul = MathF.Min(light, 1f), add = light > 1f ? light - 1f : 0f;
+        uint Ch(int shift) { float c = ((col >> shift) & 0xFFu) * mul; return (uint)MathF.Min(255f, c + (255f - c) * add) << shift; }
+        return Ch(0) | Ch(8) | Ch(16) | (col & 0xFF000000u);
     }
 
     public static uint MixColor(uint a, uint b, float t)
@@ -91,68 +98,34 @@ internal static class Gfx
     public static void DrawDiamond(ImDrawListPtr dl, float cx, float cy, float hw, float hh, uint col) =>
         dl.AddQuadFilled(V(cx, cy - hh), V(cx + hw, cy), V(cx, cy + hh), V(cx - hw, cy), col);
 
-    // Uses whatever font is currently pushed.
+    public static unsafe void Stroke(ImDrawListPtr dl, ReadOnlySpan<Vector2> pts, uint col, float thickness)
+    {
+        fixed (Vector2* p = pts) dl.AddPolyline(p, pts.Length, col, ImDrawFlags.None, thickness);
+    }
+
+    // Uses whatever font is currently pushed. Four diagonal copies already cover every side of a glyph.
     public static void ShadowText(ImDrawListPtr dl, float size, Vector2 pos, uint col, uint shadow, string text)
     {
         var font = ImGui.GetFont();
-        foreach (var (dx, dy) in ShadowOffsets8)
-            dl.AddText(font, size, V(pos.X + dx, pos.Y + dy), shadow, text);
+        dl.AddText(font, size, pos + V(-1f, -1f), shadow, text);
+        dl.AddText(font, size, pos + V(1f, -1f), shadow, text);
+        dl.AddText(font, size, pos + V(-1f, 1f), shadow, text);
+        dl.AddText(font, size, pos + V(1f, 1f), shadow, text);
         dl.AddText(font, size, pos, col, text);
     }
 
-    // Outlined diamond with an inner outline and a center gem; used by the compass caps and name ornaments.
-    public static void DrawGem(ImDrawListPtr dl, float cx, float cy, float hw, float hh, uint edge, bool highlight)
+    // Outlined diamond with an inner outline and a center gem; on both sides of the target name.
+    public static void DrawGem(ImDrawListPtr dl, float cx, float cy, float hw, float hh, uint edge)
     {
         dl.AddQuad(V(cx, cy - hh), V(cx + hw, cy), V(cx, cy + hh), V(cx - hw, cy), edge, 1.5f);
         const float s = 0.58f;
         dl.AddQuad(V(cx, cy - hh * s), V(cx + hw * s, cy), V(cx, cy + hh * s), V(cx - hw * s, cy), WithAlpha(edge, 0.6f), 1f);
         float g = MathF.Max(1.6f, hw * 0.2f);
         DrawDiamond(dl, cx, cy, g, g * 1.35f, Brighten(edge, 60u));
-        if (highlight)
-            dl.AddTriangleFilled(V(cx, cy - g * 1.35f), V(cx - g * 0.1f, cy - g * 0.1f), V(cx - g, cy), 0x78FFFFFFu);
     }
 
     public static float PulseIntensity(float t) =>
         (0.75f + 0.25f * MathF.Sin(t * 0.79f)) * (0.92f + 0.08f * MathF.Sin(t * 3.23f + 1.17f));
-
-    public static void DrawFlowingLine(ImDrawListPtr dl, Vector2 a, Vector2 b, uint col,
-        float time, float timeMul = 1f, float timeOff = 0f,
-        float intensity = 1f, bool fromLeft = true, float wipe = 0f, float fill = 0f, bool wipeRev = false)
-    {
-        Vector2 d = b - a;
-        float len = d.Length();
-        if (len < 1f) return;
-        Vector2 dir = d / len, perp = new(-dir.Y, dir.X);
-        const float amp = 5f, waveLen = 26f, flow = 2f, wipeHalf = 0.2f, harm = 0.33f;
-        float flowDir = fromLeft ? -1f : 1f;
-        float phase = (time * timeMul + timeOff) * flow * flowDir;
-        float phase2 = phase * 1.4f + 1.3f;
-        float tipStart = Lerp(0.6f, 1.0f, Math.Clamp(fill, 0f, 1f));
-        float wipeCentre = Lerp(1f + wipeHalf, -wipeHalf, wipe);
-        int samples = Math.Clamp((int)(len / (waveLen * 0.5f) * 4f) + 2, 3, 24);
-        Span<Vector2> pts = stackalloc Vector2[24];
-        Span<float> fades = stackalloc float[24];
-        float freq = 2f * MathF.PI / waveLen, freq2 = freq * 2f;
-        for (int i = 0; i < samples; i++)
-        {
-            float along = len * i / (samples - 1);
-            float u = fromLeft ? along / len : 1f - along / len;
-            float env = u * u * (3f - 2f * u);
-            float wave = MathF.Sin(along * freq + phase) * (1f - harm * u) + MathF.Sin(along * freq2 + phase2) * (harm * u);
-            pts[i] = a + dir * along + perp * (amp * env * wave);
-            float tip = 1f - SmoothStep(Math.Clamp((u - tipStart) / (1f - tipStart + 1e-4f), 0f, 1f));
-            float wipeU = wipeRev ? 1f - u : u;
-            float wf = 1f - SmoothStep(Math.Clamp((wipeU - (wipeCentre - wipeHalf)) / (2f * wipeHalf), 0f, 1f));
-            fades[i] = tip * wf;
-        }
-        foreach (var (alpha, thick) in GlowLayers)
-            for (int i = 0; i < samples - 1; i++)
-            {
-                float seg = (fades[i] + fades[i + 1]) * 0.5f;
-                if (seg <= 0.002f) continue;
-                dl.AddLine(pts[i], pts[i + 1], WithAlpha(col, alpha * intensity * seg), thick);
-            }
-    }
 
     // Holds a value briefly after it drops so it can wipe out instead of vanishing.
     public static float UpdateFadeOut(ref float tracked, ref float frozen, ref float start,
@@ -173,5 +146,84 @@ internal static class Gfx
         }
         wipe = 0f;
         return tracked;
+    }
+}
+
+// Per-vertex-colored meshes: one draw-list call per shape, with soft edges and gradients that stacked AddLine calls can't give.
+internal static unsafe class Mesh
+{
+    // Reserves a cols x rows grid of connected quads. The caller must fill every vertex (index = col * rows + row)
+    // before drawing anything else. Uv is filled in by Set.
+    public static Grid Reserve(ImDrawListPtr dl, int cols, int rows)
+    {
+        int vtx = cols * rows, idx = (cols - 1) * (rows - 1) * 6;
+        // Dalamud keeps the white pixel in its own texture; ImGui's shape functions switch to it the same way.
+        dl.PushTextureID(ImGui.GetFontTexIdWhitePixel());
+        dl.PrimReserve(idx, vtx);
+        var h = dl.Handle;
+        uint b = h->VtxCurrentIdx;
+        ushort* ix = h->IdxWritePtr;
+        for (int c = 0; c < cols - 1; c++)
+            for (int r = 0; r < rows - 1; r++)
+            {
+                uint a = b + (uint)(c * rows + r), n = a + (uint)rows;
+                *ix++ = (ushort)a; *ix++ = (ushort)n; *ix++ = (ushort)(n + 1);
+                *ix++ = (ushort)a; *ix++ = (ushort)(n + 1); *ix++ = (ushort)(a + 1);
+            }
+        var grid = new Grid(h->VtxWritePtr, vtx, rows, ImGui.GetFontTexUvWhitePixel());
+        h->IdxWritePtr = ix;
+        h->VtxWritePtr += vtx;
+        h->VtxCurrentIdx += (uint)vtx;
+        dl.PopTextureID();
+        return grid;
+    }
+
+    public readonly ref struct Grid(ImDrawVert* vtx, int count, int rows, Vector2 uv)
+    {
+        private readonly Span<ImDrawVert> _v = new(vtx, count);
+        public void Set(int col, int row, Vector2 pos, uint color) =>
+            _v[col * rows + row] = new ImDrawVert { Pos = pos, Uv = uv, Col = color };
+    }
+
+    // A smooth line with a bright core and a glow that falls off to nothing; colors carry the alpha per point.
+    // Points and normals are relative to origin, and flip mirrors them, so one computed curve can be drawn in several places.
+    public static void GlowLine(ImDrawListPtr dl, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<uint> cols,
+        Vector2 origin, Vector2 flip, float core, float glow, float glowAlpha, uint coreBoost)
+    {
+        var g = Reserve(dl, pts.Length, 5);
+        for (int i = 0; i < pts.Length; i++)
+        {
+            Vector2 p = origin + pts[i] * flip, n = normals[i] * flip;
+            uint c = cols[i], halo = WithAlpha(c, glowAlpha), none = c & 0x00FFFFFFu;
+            g.Set(i, 0, p - n * glow, none);
+            g.Set(i, 1, p - n * core, halo);
+            g.Set(i, 2, p, Brighten(c, coreBoost));
+            g.Set(i, 3, p + n * core, halo);
+            g.Set(i, 4, p + n * glow, none);
+        }
+    }
+
+    // The same curve as a soft black smudge, to keep a glow readable over bright scenery.
+    public static void SoftShadow(ImDrawListPtr dl, ReadOnlySpan<Vector2> pts, ReadOnlySpan<Vector2> normals, ReadOnlySpan<uint> cols,
+        Vector2 origin, Vector2 flip, float radius, float alpha)
+    {
+        var g = Reserve(dl, pts.Length, 3);
+        for (int i = 0; i < pts.Length; i++)
+        {
+            Vector2 p = origin + pts[i] * flip, n = normals[i] * flip * radius;
+            g.Set(i, 0, p - n, 0u);
+            g.Set(i, 1, p, WithAlpha(cols[i] & 0xFF000000u, alpha));
+            g.Set(i, 2, p + n, 0u);
+        }
+    }
+
+    public static void Normals(ReadOnlySpan<Vector2> pts, Span<Vector2> normals)
+    {
+        for (int i = 0; i < pts.Length; i++)
+        {
+            Vector2 d = pts[Math.Min(i + 1, pts.Length - 1)] - pts[Math.Max(i - 1, 0)];
+            float len = d.Length();
+            normals[i] = len < 1e-4f ? Vector2.UnitY : new Vector2(-d.Y, d.X) / len;
+        }
     }
 }

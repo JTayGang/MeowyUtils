@@ -42,6 +42,10 @@ public sealed partial class CompassHud
     private readonly Dictionary<uint, uint> _roleColorCache = new();
     private readonly Dictionary<(ObjectKind Kind, uint BaseId), AetheryteKind> _aetheryteKindCache = new();
 
+    private const float NameCacheSecs = 1f;
+    private const int MaxNameCache = 512;
+    private readonly Dictionary<(nint Address, ulong Id), (string Name, float At)> _nameCache = new();
+
     private Dictionary<string, PlayerIconOverride>? _overrideDict;
     private int _overrideDictVer = -1;
 
@@ -234,6 +238,18 @@ public sealed partial class CompassHud
         return icon;
     }
 
+    // Reading a game name decodes and allocates it every time, so each object's name is only re-read once a second.
+    private string NameOf(IGameObject obj,float now)
+    {
+        var key=(obj.Address,obj.GameObjectId);
+        if (_nameCache.TryGetValue(key,out var cached) && now-cached.At<NameCacheSecs) return cached.Name;
+        if (_nameCache.Count>=MaxNameCache) _nameCache.Clear();
+        string name=obj.Name.TextValue;
+        // A name that hasn't loaded yet is asked for again next frame.
+        if (name.Length>0) _nameCache[key]=(name,now);
+        return name;
+    }
+
     private PlayerIconOverride? FindOverride(IGameObject obj)
     {
         if (_cfg.PlayerIconOverrides.Count==0) return null;
@@ -246,7 +262,7 @@ public sealed partial class CompassHud
             _overrideDictVer=_cfg.PlayerIconOverridesVersion;
         }
         if (_overrideDict.Count==0) return null;
-        _overrideDict.TryGetValue(obj.Name.TextValue,out var found);
+        _overrideDict.TryGetValue(NameOf(obj,(float)ImGui.GetTime()),out var found);
         return found;
     }
 
@@ -346,18 +362,13 @@ public sealed partial class CompassHud
         kind=AetheryteKind.None;
         switch (obj.ObjectKind)
         {
-            case ObjectKind.Pc: return MarkerBaseColor(obj);
-            case ObjectKind.BattleNpc: return MarkerBaseColor(obj);
+            case ObjectKind.Pc or ObjectKind.BattleNpc or ObjectKind.GatheringPoint or ObjectKind.Treasure:
+                return MarkerBaseColor(obj);
             case ObjectKind.EventNpc:
                 if (TryAetheryteColor(obj,out uint col,out kind)) return col;
                 if (!_cfg.ShowNpcs || (_cfg.NpcsOnlyIfTargetable && !obj.IsTargetable)) return 0u;
                 return MarkerBaseColor(obj);
-            case ObjectKind.EventObj:
-                if (TryAetheryteColor(obj,out col,out kind)) return col;
-                return 0u;
-            case ObjectKind.GatheringPoint: return MarkerBaseColor(obj);
-            case ObjectKind.Treasure: return MarkerBaseColor(obj);
-            case ObjectKind.Aetheryte:
+            case ObjectKind.EventObj or ObjectKind.Aetheryte:
                 TryAetheryteColor(obj,out uint aCol,out kind);
                 return aCol;
             default: return 0u;

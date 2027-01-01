@@ -112,11 +112,39 @@ internal sealed unsafe class BodyPoser : IDisposable
     {
         lock (_askGate)
         {
-            if (hold is { Any: true }) _asked.CopyFrom(hold); else _asked.Clear();
+            if (hold is { Poses: true }) _asked.CopyFrom(hold); else _asked.Clear();
             _askedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        if (hold is { Any: true } && _hook == null && _outer == null && !_faulted && !_disposed && _tries < MostTries
+        if (hold is { Poses: true }) Ready();
+    }
+
+    void Ready()
+    {
+        if (_hook == null && _outer == null && !_faulted && !_disposed && _tries < MostTries
             && (_tries == 0 || System.Diagnostics.Stopwatch.GetElapsedTime(_triedAt).TotalSeconds > RetrySeconds)) Install();
+    }
+
+    // what is only being looked at (PosePreview): handed over like the hold, and in its place
+    Posture? _look; HoldTake _lookTake; int _lookMask, _lookChoice; long _lookAt;
+    Posture? _looking; float _looked;
+    /// Seconds a posture takes to be reached and settled in, and how many of them pass in one frame until then.
+    const float Reached = 7f, Hurry = 0.2f;
+
+    /// For as long as this is called every frame the character is shown held in this posture, whatever else has hold of them. Never shared.
+    public void Preview(Posture way, HoldTake take, int mask, int choice)
+    {
+        lock (_askGate) { _look = way; _lookTake = take; _lookMask = mask; _lookChoice = choice; _lookAt = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        Ready();
+    }
+
+    /// The posture being looked at takes the place of what holds the character; whenever that changes the body starts afresh.
+    void Look()
+    {
+        Posture? now = _look != null && System.Diagnostics.Stopwatch.GetElapsedTime(_lookAt).TotalSeconds < 0.15 ? _look : null;
+        if (now != _looking) { _body.Drop(); _looking = _body.Shown = now; _looked = 0f; }
+        if (now == null) return;
+        _hold.Clear(); _hold.Choice = _lookChoice; _hold.Take = _looked < 0.5f ? HoldTake.Haul : _lookTake;
+        for (int i = 0; i < _hold.Limbs.Length; i++) if ((_lookMask >> i & 1) != 0) _hold.Limbs[i].Held = true;
     }
 
     /// Another posing plugin may have hooked the same function first. Dalamud then hooks that plugin's jump, wherever in memory it lies, and there
@@ -219,8 +247,9 @@ internal sealed unsafe class BodyPoser : IDisposable
             // an effect that stopped reporting (the plugin's drawing is off) holds nothing
             bool stale = System.Diagnostics.Stopwatch.GetElapsedTime(_askedAt).TotalSeconds > 0.3;
             if (stale) _hold.Clear(); else _hold.CopyFrom(_asked);
+            Look();
         }
-        if (!_hold.Any && !_body.Active) { _lastTicks = 0; _schedule.Reset(); _shared = null; _aloft = false; return; }
+        if (!_hold.Poses && !_body.Active) { _lastTicks = 0; _schedule.Reset(); _shared = null; _aloft = false; return; }
 
         HavokPose* pose = null;
         for (int slot = 0; slot < 4 && pose == null; slot++)
@@ -240,12 +269,23 @@ internal sealed unsafe class BodyPoser : IDisposable
         float dt = _lastTicks == 0 ? 1f / 60f : Math.Clamp((float)System.Diagnostics.Stopwatch.GetElapsedTime(_lastTicks, now).TotalSeconds, 0f, 0.05f);
         _lastTicks = now;
         float feet = _objects.LocalPlayer!.Position.Y, ground = Abs(root.Y - feet) <= 0.75f ? feet : root.Y;   // a heel offset draws the model higher than it stands
+        if (_looking != null)
+        {
+            // pulled at from round about, as by any effect; and quickly got into
+            for (int i = 0; i < _hold.Limbs.Length; i++)
+                if (_hold.Limbs[i].Held) { var way = new Vector3(Cos(i * 1.57f + 0.8f), 0f, Sin(i * 1.57f + 0.8f)); _hold.Limbs[i] = new LimbPull { Held = true, Root = root + way * 2.4f, Pull = way * 0.12f }; }
+            for (float left = _looked < Reached ? Hurry : 0f; left > 0f; left -= 1f / 60f)
+            {
+                _looked += 1f / 60f; if (_looked >= 0.5f) lock (_askGate) _hold.Take = _lookTake;
+                _body.Step(1f / 60f, _animated!, _work, _hold, root, rotation, scale, ground);
+            }
+        }
         if (!_body.Step(dt, _animated!, _work, _hold, root, rotation, scale, ground)) { _aloft = false; return; }
-        _aloft = _body.Aloft;
+        _aloft = _body.Aloft && _looking == null;
         Write(pose, _work);
         Follow(skeleton, _animated!, _work);
         // only what is worth showing: lifted or held down, not every tug at an arm
-        if (_share) _schedule.Tick(dt, PoseShare.Interval, _body.Lift > 0.02f && !_body.Releasing, _body.Settled, false, _body.Settled, _animated!, _work, _names);
+        if (_share && _looking == null) _schedule.Tick(dt, PoseShare.Interval, _body.Lift > 0.02f && !_body.Releasing, _body.Settled, false, _body.Settled, _animated!, _work, _names);
         else _schedule.Reset();
         _shared = _schedule.Current;
     }
@@ -273,7 +313,7 @@ internal sealed unsafe class BodyPoser : IDisposable
         return _useless == null;
     }
 
-    static bool Usable(HavokPose* pose) => pose != null && pose->Skeleton != null && pose->Skeleton->Bones.Data != null
+    internal static bool Usable(HavokPose* pose) => pose != null && pose->Skeleton != null && pose->Skeleton->Bones.Data != null
         && pose->Skeleton->Bones.Length is > 0 and <= MaxBones && pose->Skeleton->ParentIndices.Data != null
         && pose->Skeleton->ParentIndices.Length >= pose->Skeleton->Bones.Length
         && pose->ModelPose.Data != null && pose->ModelPose.Length >= pose->Skeleton->Bones.Length;
@@ -288,8 +328,8 @@ internal sealed unsafe class BodyPoser : IDisposable
             && scale.X > 1e-4f && scale.Y > 1e-4f && scale.Z > 1e-4f;
     }
 
-    static Vector3 At(in hkQsTransformf t) => new(t.Translation.X, t.Translation.Y, t.Translation.Z);
-    static Quaternion Turn(in hkQsTransformf t)
+    internal static Vector3 At(in hkQsTransformf t) => new(t.Translation.X, t.Translation.Y, t.Translation.Z);
+    internal static Quaternion Turn(in hkQsTransformf t)
     {
         var q = new Quaternion(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W);
         return TentaclePoseMath.IsFinite(q) && q.LengthSquared() > 1e-8f ? Quaternion.Normalize(q) : Quaternion.Identity;
@@ -356,6 +396,7 @@ internal sealed unsafe class BodyPoser : IDisposable
             {
                 Vector3 at = At(_scratch[i]); Quaternion turn = Turn(_scratch[i]);
                 TentacleRagdollRig.Follow(was.Position[on], was.Rotation[on], now.Position[on], now.Rotation[on], ref at, ref turn);
+                _body.Statue.Seize(p * MaxBones + i, now.Position[on], now.Rotation[on], ref at, ref turn);
                 if (TentaclePoseMath.IsFinite(at) && TentaclePoseMath.IsFinite(turn)) Put(hung, p, i, _scratch[i], at, turn);
             }
         }

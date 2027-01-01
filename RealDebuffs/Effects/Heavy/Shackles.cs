@@ -44,7 +44,7 @@ internal sealed class Shackles : IRegionState
     readonly Vector4[] _pieces = new Vector4[Pieces * 4];
     readonly float[] _arc = new float[Nodes];
     readonly ChainTwist _twist = new(MostLinks);
-    float _laidAt;
+    float _laidAt, _seek;       // _seek: no ground for the stake, and looked for again then
     WorldAura _aura = null!;
     CastFrame _f;
     Vector3 _root, _ahead;
@@ -74,6 +74,7 @@ internal sealed class Shackles : IRegionState
             Begin(c, b);
         }
         else if (c.Let >= 0f && !f.Leaving && f.Age > c.Let + LetSeconds && (aura.Velocity.Length() < 1f || f.Age > c.Let + LetSeconds + 2f)) { _times++; Begin(c, b); }
+        else if (c.Born > f.Age + 1e5f && !f.Leaving && f.Age > _seek) Begin(c, b);
         float dt = Min(f.Dt, 0.05f);
         Wear(c, b, dt);
         Tauten(c, dt);      // first, so that the chain runs out in the same frame
@@ -92,7 +93,7 @@ internal sealed class Shackles : IRegionState
             any = true;
         }
         if (any && first) { hold.Strength = strength; hold.Balance = 0.10f; }
-        if (c.Mode != Mode.On) return;
+        if (c.Mode != Mode.On || !scene.Hardcore) return;     // else they walk off, and it springs open once they are too far (Tauten)
         hold.Slows = true;
         hold.Tether = c.Stake; hold.Reach = Reach(c);
     }
@@ -114,14 +115,16 @@ internal sealed class Shackles : IRegionState
         c.Down = false; c.Taut = c.More = 0f; c.Bit = c.Clasped = -9f; c.Let = -1f; c.Open = 1f; c.Out = 0f; c.Radius = 0f;
         // out to the side the ankle is on, where the ground is neither much higher nor lower
         Vector3 way = b.Forward; float near = float.MaxValue, side = _limb == 2 ? 1f : -1f;
-        for (int k = 0; k < 6 && near > 0.35f; k++)
+        for (int k = 0; k < (near < 9f ? 6 : 14) && near > 0.35f; k++)
         {
             float turn = side * ((k & 1) == 0 ? 1f : -1f) * HashRange(s + 2 + k, 45f, 125f) * PI / 180f, reach = HashRange(s + 12 + k, 1.25f, 1.55f) * Lerp(0.6f, 1f, Saturate(_scale));
             Vector3 w = b.Forward * Cos(turn) + b.Left * Sin(turn), at = b.Root + w * reach;
-            at.Y = _aura.View.GroundAt(at);
+            if (_aura.View.Solid(at, 0.15f) is not { } floor) continue;
+            at.Y = floor;
             float off = Abs(at.Y - b.Root.Y);
             if (off < near) { near = off; way = w; c.Stake = at; }
         }
+        if (near > 9f) { c.Stake = b.Root; c.Born = _f.Age + 1e6f; _seek = _f.Age + 0.6f; }
         c.Lean = Vector3.Normalize(way * HashRange(s + 4, 0.16f, 0.32f) + Vector3.UnitY);
         c.Length = Long * HashRange(s + 5, 0.96f, 1.04f) * Lerp(0.7f, 1f, Saturate(_scale));
         Array.Fill(c.X, c.Stake); Array.Fill(c.Was, c.Stake); _twist.Reset(); _laidAt = _f.Age;
@@ -223,7 +226,7 @@ internal sealed class Shackles : IRegionState
     {
         if (c.Mode == Mode.Wait || dt <= 0f) { Array.Fill(c.X, Fast(c)); Array.Fill(c.Was, c.X[0]); return; }
         // the ground is asked about at one place a frame, in turn
-        { int k = c.Asked++ % Under; Vector3 q = c.X[k * (Nodes - 1) / (Under - 1)]; float y = _aura.View.GroundAt(q); c.Ground[k] = Abs(y - c.Ground[k]) > 0.6f ? y : Lerp(c.Ground[k], y, 0.6f); }
+        { int k = c.Asked++ % Under; Vector3 q = c.X[k * (Nodes - 1) / (Under - 1)]; float y = _aura.View.GroundBy(q) ?? Min(c.Ground[k], _root.Y); c.Ground[k] = Abs(y - c.Ground[k]) > 0.6f ? y : Lerp(c.Ground[k], y, 0.6f); }
 
         int steps = Math.Clamp((int)Ceiling(dt * 120f), 1, 6);
         float h = dt / steps, rest = Max(c.Out, 0.02f) / (Nodes - 1) * (c.Mode == Mode.On ? 1f - 0.03f * c.Taut : 1f), lie = Link * _lie, damp = Exp(-1.1f * h);
@@ -357,19 +360,11 @@ internal sealed class Shackles : IRegionState
             if (c.Down)
             {
                 float broken = Smooth(Saturate((_f.Age - c.Born - DropSeconds) / 0.12f)) * (1f - Smooth(Saturate((Gone(c) - 0.86f) / 0.1f)));
-                fx.Shackle(c.Stake, 0.19f, a, broken, Under2(c), Link * Wide * 0.8f, c.Seed);
+                fx.Shackle(c.Stake, 0.19f, a, broken, c.Seed);
             }
         }
         fx.PlaceMeshes();
         Flying(fx, c, a);
-    }
-
-    /// Every other point of a chain is enough for its shadow.
-    ReadOnlySpan<Vector3> Under2(Chain c)
-    {
-        const int n = Nodes / 2 + 1;
-        for (int k = 0; k < n; k++) _line[k] = c.X[Math.Min(k * 2, Nodes - 1)];
-        return _line.AsSpan(0, n);
     }
 
     static Vector3 Spline(Vector3 a, Vector3 b, Vector3 c, Vector3 d, float t)

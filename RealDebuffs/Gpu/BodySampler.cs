@@ -41,16 +41,70 @@ internal sealed unsafe class BodySampler
         try
         {
             ControlStruct* control = ControlStruct.Instance();
-            if (control == null || !_view.SetCamera(control->ViewProjectionMatrix)) { Status = "No camera."; return null; }
-            _view.Body = character == 0 ? null : SampleBody((GameObjectStruct*)character);
+            // the picture's own camera when it is known, and then the character where they stood in it
+            bool own = ImageCamera.TryGet(out var camera, out Vector3 stood, out long step);
+            if (control == null || !_view.SetCamera(own ? camera : control->ViewProjectionMatrix)) { Status = "No camera."; return null; }
+            _character = character; _back = Vector3.Zero; _sinceSampled = 0; _pictured = null;
+            if (character != 0)
+            {
+                // the live one is kept too, as the step that is being made: that is the picture's own camera's as often as not
+                var live = SampleBody((GameObjectStruct*)character); long now = ImageCamera.Latest + 1; if (!own) step = now;
+                if (_read) { var e = _trail.Put(now, character, live); if (_sinceLoose <= Idle) { e.Loose.AddRange(ReadLoose(character, live)); e.HasLoose = true; } }
+                _pictured = _trail.Shown(own ? camera : control->ViewProjectionMatrix, _view.Eye, step, character, Age);
+                if (_pictured is { } k) { _view.Body = k.Body; _back = k.Body.Root - live.Root; _view.Limbs = _limbs.Found; return _view; }
+                _view.Body = live;
+            }
+            else _view.Body = null;
+            if (own && _view.Body is { } b && Vector3.DistanceSquared(stood, b.Root) < 4f)
+            {
+                _back = stood - b.Root; b.Root = stood;
+                for (int i = 0; i < b.J.Length; i++) b.J[i] += _back;
+            }
             _view.Limbs = _limbs.Found;
             return _view;
         }
         catch (Exception ex) { Status = "World sampling failed: " + ex.Message; return null; }
     }
 
-    public BodySampler(LimbReader limbs) { _limbs = limbs; _view.Ground = GroundUnder; _view.MeasureLimbs = () => _measure = true; }
-    public string LimbStatus => _limbs.Status;
+    const int Idle = 60;
+    readonly BodyTrail _trail = new();
+    BodyTrail.Entry? _pictured;                         // whom the view shows, when that is one that was kept
+    bool _read;                                         // whether the last look at the skeleton gave one
+    int _sinceSampled = Idle + 1, _sinceLoose = Idle + 1;
+
+    /// How many steps before the camera's the body in the picture is.
+    public BodyAge Age { get; } = new();
+
+    /// At every step of the game's logic, before the next begins: the character as the last one left them, for the picture that is drawn from it (ImageCamera). Only while somebody asks for them.
+    /// What cannot be read is not kept, and Sample goes by the live ones.
+    public void Keep(long step, nint character)
+    {
+        if (character == 0 || _sinceSampled > Idle) return;
+        _sinceSampled++; _sinceLoose++;
+        try
+        {
+            var obj = (GameObjectStruct*)character;
+            if (!ReadSkeleton(obj, obj->Position, obj->Rotation)) return;
+            Status = "Skeleton read."; _good.CopyFrom(_pose); _haveGood = true;
+            var k = _trail.Put(step, character, _pose);
+            if (_sinceLoose <= Idle) { k.Loose.AddRange(ReadLoose(character, _pose)); k.HasLoose = true; }
+        }
+        catch (Exception ex) { Status = "The body could not be kept: " + ex.Message; }
+    }
+
+    IReadOnlyList<Vector4> Loose()
+    {
+        _sinceLoose = 0;
+        if (_pictured is { HasLoose: true } k) return k.Loose;
+        if (_view.Body is not { } b) { _loose.Clear(); return _loose; }
+        ReadLoose(_character, b);
+        if (_back != Vector3.Zero) for (int i = 0; i < _loose.Count; i++) _loose[i] += new Vector4(_back, 0f);
+        return _loose;
+    }
+
+    public BodySampler(LimbReader limbs) { _limbs = limbs; _view.Ground = GroundUnder; _view.MeasureLimbs = () => _measure = true; _view.Loose = Loose; }
+    Vector3 _back;      // from where the character is by now to where the picture has them
+    public string LimbStatus => _limbs.Status + "; outline: " + _limbs.OutlineStatus + $"; body: {(_pictured != null ? "kept" : "live")}, {Age.Status}";
 
     /// The collision floor under a point: from a little above a character's head down to a drop of a few yalms.
     static float? GroundUnder(Vector3 p)
@@ -70,7 +124,7 @@ internal sealed unsafe class BodySampler
     {
         Vector3 root = obj->Position;
         float yaw = obj->Rotation;
-        if (ReadSkeleton(obj, root, yaw))
+        if (_read = ReadSkeleton(obj, root, yaw))
         {
             _good.CopyFrom(_pose); _haveGood = true;
             Status = "Skeleton read.";
@@ -167,6 +221,134 @@ internal sealed unsafe class BodySampler
 
         _pose.Root = root; _pose.Yaw = yaw; _pose.Height = height; _pose.FromBones = true;
         return true;
+    }
+
+    // hair, tail, ears and skirts: which bones they are, one skeleton after another, and where those are now
+    nint _character;
+    readonly List<Vector4> _loose = new();
+    readonly Dictionary<nint, (float[] Girth, int[] Parent)> _kinds = new();
+    Vector3[] _where = [];
+    // which of the measured parts ride on which bones of each skeleton
+    readonly Dictionary<(nint, int), (int Part, int Bone)[]> _placed = new();
+    IReadOnlyList<OutlinePart>? _placedFor;
+
+    long _looseAt;
+
+    static HavokPose* Live(Skeleton* skeleton, int partial)
+    {
+        for (int slot = 0; slot < 4; slot++)
+            if (skeleton->PartialSkeletons[partial].GetHavokPose(slot) is var pose && Posing.BodyPoser.Usable(pose) && pose->ModelInSync != 0) return pose;
+        return null;
+    }
+
+    /// Every bone they have in the pose it was modelled in. Hair, face and the like are skeletons of their own, set on the body's by the bone they share.
+    LimbReader.Figure? Modelled(Skeleton* skeleton)
+    {
+        var bones = new Dictionary<string, (Vector3 At, Quaternion Turn)>(StringComparer.Ordinal);
+        HavokPose* main = Live(skeleton, 0);
+        if (main == null) return null;
+        for (int p = 0; p < Math.Min((int)skeleton->PartialSkeletonCount, 32); p++)
+        {
+            HavokPose* pose = Live(skeleton, p);
+            if (pose == null) { if (p == 0) return null; continue; }
+            int count = pose->Skeleton->Bones.Length; Vector3 shift = Vector3.Zero, about = Vector3.Zero; Quaternion turned = Quaternion.Identity;
+            if (p > 0)
+            {
+                int on = skeleton->PartialSkeletons[p].ConnectedParentBoneIndex, own = skeleton->PartialSkeletons[p].ConnectedBoneIndex, all = main->Skeleton->Bones.Length;
+                if ((uint)on >= (uint)all || (uint)own >= (uint)count || !Posing.BodyPoser.Reference(main, on, all, out shift, out var there) || !Posing.BodyPoser.Reference(pose, own, count, out about, out var here)) continue;
+                turned = Quaternion.Normalize(there * Quaternion.Conjugate(here));
+            }
+            for (int i = 0; i < count; i++)
+                if (pose->Skeleton->Bones[i].Name.String is { Length: > 0 } name && !bones.ContainsKey(name) && Posing.BodyPoser.Reference(pose, i, count, out var at, out var turn))
+                    bones[name] = (shift + Vector3.Transform(at - about, turned), Quaternion.Normalize(turned * turn));
+        }
+        // the same capsules the drawing uses, round the body as it was modelled
+        var b = new BodyPose { FromBones = true };
+        for (int j = 0; j < b.J.Length; j++)
+        {
+            string name = j is (int)Joint.KneeL or (int)Joint.KneeR ? Names[j].Replace("_c_", "_b_") : Names[j];
+            if (!bones.TryGetValue(name, out var at)) return null;
+            b.J[j] = at.At;
+        }
+        float tall = Vector3.Distance(b[Joint.Head], b[Joint.Neck]) + Vector3.Distance(b[Joint.Neck], b[Joint.Chest]) + Vector3.Distance(b[Joint.Chest], b[Joint.Pelvis])
+                   + Vector3.Distance(b[Joint.Pelvis], b[Joint.KneeL]) + Vector3.Distance(b[Joint.KneeL], b[Joint.FootL]);
+        b.Height = Math.Clamp(tall * 1.16f, 0.4f, 4f); b.J[(int)Joint.Head].Y += 0.045f + 0.015f * b.Height / 1.7f;
+        var body = new Vector4[BodyPose.Capsules * 2]; b.Rig(body);
+        return new(bones, body, 0.028f * b.Scale, b.Scale);
+    }
+
+    IReadOnlyList<Vector4> ReadLoose(nint character, BodyPose b)
+    {
+        _loose.Clear();
+        try
+        {
+            if (character == 0 || !b.FromBones) return _loose;
+            DrawObject* draw = ((GameObjectStruct*)character)->DrawObject;
+            if (draw == null || draw->GetObjectType() != ObjectType.CharacterBase) return _loose;
+            CharacterBase* body = (CharacterBase*)draw; Skeleton* skeleton = body->Skeleton;
+            if (skeleton == null || skeleton->PartialSkeletons == null) return _loose;
+            float factor = *(float*)((byte*)body + ScaleFactor1Offset) * *(float*)((byte*)body + ScaleFactor2Offset);
+            Vector3 at = draw->Position, scale = (Vector3)draw->Scale * factor; Quaternion turn = draw->Rotation;
+            if (_kinds.Count > 64) { _kinds.Clear(); _placed.Clear(); }
+            // looked at anew whenever something begins to ask, and now and then after that
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_looseAt == 0 || System.Diagnostics.Stopwatch.GetElapsedTime(_looseAt, now).TotalSeconds > 2.0) { _looseAt = now; _limbs.LookRound(body, () => Modelled(skeleton)); }
+            if (_limbs.Outline is { } outline)
+            {
+                if (_placedFor != outline) { _placedFor = outline; _placed.Clear(); }
+                for (int p = 0; p < Math.Min((int)skeleton->PartialSkeletonCount, 32); p++)
+                {
+                    HavokPose* pose = Live(skeleton, p);
+                    if (pose == null) continue;
+                    int count = pose->Skeleton->Bones.Length;
+                    if (!_placed.TryGetValue(((nint)pose->Skeleton, p), out var here))
+                    {
+                        // a bone that two skeletons share is the body's
+                        var names = new Dictionary<string, int>(StringComparer.Ordinal);
+                        for (int i = 0; i < count; i++) if (pose->Skeleton->Bones[i].Name.String is { Length: > 0 } name) names.TryAdd(name, i);
+                        HavokPose* main = p > 0 ? Live(skeleton, 0) : null;
+                        if (main != null) for (int i = 0; i < main->Skeleton->Bones.Length; i++) if (main->Skeleton->Bones[i].Name.String is { Length: > 0 } name) names.Remove(name);
+                        var list = new List<(int, int)>();
+                        for (int o = 0; o < outline.Count; o++) if (names.TryGetValue(outline[o].Bone, out int bone)) list.Add((o, bone));
+                        _placed[((nint)pose->Skeleton, p)] = here = list.ToArray();
+                    }
+                    foreach (var (part, bone) in here)
+                    {
+                        if (bone >= count) continue;
+                        var t = pose->ModelPose.Data[bone]; var stretch = Vector3.Abs(new Vector3(t.Scale.X, t.Scale.Y, t.Scale.Z));
+                        if (!float.IsFinite(stretch.X + stretch.Y + stretch.Z)) continue;
+                        Outline.Place(outline[part], Posing.BodyPoser.At(t), Posing.BodyPoser.Turn(t), Vector3.Clamp(stretch, new(0.05f), new(6f)), at, turn, scale, out var a, out var z);
+                        if (!float.IsFinite(a.X + a.Y + a.Z + a.W + z.X + z.Y + z.Z + z.W) || Vector3.DistanceSquared(new(a.X, a.Y, a.Z), b.Root) > 64f) continue;
+                        _loose.Add(a); _loose.Add(z);
+                    }
+                }
+                if (_loose.Count > 0) return _loose;
+            }
+            for (int p = 0; p < Math.Min((int)skeleton->PartialSkeletonCount, 32) && _loose.Count < LooseParts.Most * 2; p++)
+            {
+                HavokPose* pose = null;
+                for (int slot = 0; slot < 4 && pose == null; slot++)
+                    if (skeleton->PartialSkeletons[p].GetHavokPose(slot) is var candidate && Posing.BodyPoser.Usable(candidate) && candidate->ModelInSync != 0) pose = candidate;
+                if (pose == null) continue;
+                int count = pose->Skeleton->Bones.Length;
+                if (!_kinds.TryGetValue((nint)pose->Skeleton, out var kind) || kind.Girth.Length != count)
+                {
+                    kind = (new float[count], new int[count]);
+                    for (int i = 0; i < count; i++) { kind.Girth[i] = LooseParts.Girth(pose->Skeleton->Bones[i].Name.String); int up = pose->Skeleton->ParentIndices[i]; kind.Parent[i] = up >= 0 && up < count && up != i ? up : -1; }
+                    _kinds[(nint)pose->Skeleton] = kind;
+                }
+                if (_where.Length < count) _where = new Vector3[count];
+                for (int i = 0; i < count; i++)
+                {
+                    if (kind.Girth[i] <= 0f) continue;
+                    var t = pose->ModelPose.Data[i].Translation; Vector3 w = at + Vector3.Transform(new Vector3(t.X, t.Y, t.Z) * scale, turn);
+                    _where[i] = float.IsFinite(w.X + w.Y + w.Z) && Vector3.DistanceSquared(w, b.Root) < 36f ? w : new(float.NaN);
+                }
+                LooseParts.Add(_loose, kind.Girth, kind.Parent, _where.AsSpan(0, count), b.Scale);
+            }
+        }
+        catch (Exception ex) { Status = "Hair and tail could not be read: " + ex.Message; _loose.Clear(); }
+        return _loose;
     }
 
     /// Notes how long the forearms and shins were modelled and what has been made of them since, and has them measured.

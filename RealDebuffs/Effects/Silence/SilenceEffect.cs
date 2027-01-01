@@ -90,6 +90,8 @@ public sealed class SilenceEffect : SceneEffect, IReactsToBlockedChat, IUsesWorl
     readonly ParticleSystem _miasma = new(12, 0x51A3C3);
     readonly Func<int, Vector2> _miasmaPos, _miasmaVel;
 
+    public override string? HardcoreNote => "You can't send chat messages or use typed commands while you are silenced.";
+
     public SilenceEffect() : base(DebuffKind.Silence, "Silence",
         "A curse seal slams down around the screen, then burns on: rings turning at different depths, drifting runes, violet light.",
         PaintOrder.Silence, "Silence",

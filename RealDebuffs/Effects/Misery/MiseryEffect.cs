@@ -11,6 +11,8 @@ internal sealed class MiseryState : AfflictionState
 
 public sealed class MiseryEffect : AfflictionEffect
 {
+    public override string? HardcoreNote => "The rain soaks your character with the game's own wet look. Only you see it.";
+
     public MiseryEffect() : base(DebuffKind.Misery, "Misery", "Your own weather: cold rain falls through the world, the ground turns slick and ripples, the light goes slate, lightning glows far off, and drops run down your sight.",
         PaintOrder.Misery, "Misery", ["misery", "miserable", "despair", "sorrow"], "region.cold-rain", vignette: 0xFF241810, thickness: 0.28f, strength: 0.55f) { }
 

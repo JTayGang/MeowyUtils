@@ -251,7 +251,7 @@ internal sealed class EffectStylePanel
         return removedAny;
     }
 
-    /// Paste-in tester: shows what each effect was understood to be; Preview forces every matched look on screen for 15s.
+    /// Paste-in tester: shows what each effect was understood to be; Preview forces every matched look on screen for a while.
     private void DrawTester()
     {
         ImGui.PushID("GeneratorTester");
@@ -290,7 +290,7 @@ internal sealed class EffectStylePanel
             }
             ImGui.EndDisabled();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Previews matched effects for 15s with their materials and colours.");
+                ImGui.SetTooltip($"Previews matched effects for {EffectPreview.Seconds:0}s with their materials and colours.");
         }
         finally { ImGui.PopID(); }
     }

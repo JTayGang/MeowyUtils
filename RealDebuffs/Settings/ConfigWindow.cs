@@ -14,10 +14,11 @@ public sealed class ConfigWindow : Window
     private readonly CustomStatusPanel _customStatuses;
     private readonly TooltipKeywordPanel _tooltipKeywords;
     private readonly EffectStylePanel _effectStyles;
+    private readonly PoseSavePanel _poses;
     private readonly IReadOnlyList<ISceneEffect> _effects;
     private readonly ISceneEffect[] _sortedEffects;
 
-    public ConfigWindow(Configuration config, Action save, CustomStatusWatcher customStatuses, IReadOnlyList<ISceneEffect> effects)
+    internal ConfigWindow(Configuration config, Action save, CustomStatusWatcher customStatuses, IReadOnlyList<ISceneEffect> effects, Posing.PoseSaver poses, Posing.PosePreview preview)
         : base("Real Debuffs Settings###RealDebuffsConfig")
     {
         _config = config;
@@ -28,8 +29,10 @@ public sealed class ConfigWindow : Window
         _customStatuses = new CustomStatusPanel(config, customStatuses, roster);
         _tooltipKeywords = new TooltipKeywordPanel(config, roster, effects);
         _effectStyles = new EffectStylePanel(config);
+        _poses = new PoseSavePanel(poses, preview);
         Size = new Vector2(470, 660);
         SizeCondition = ImGuiCond.FirstUseEver;
+        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(450, 300), MaximumSize = new Vector2(float.MaxValue) };
     }
 
     public override void Draw()
@@ -67,6 +70,11 @@ public sealed class ConfigWindow : Window
         bool hideCutscenes = _config.HideDuringCutscenes;
         if (ImGui.Checkbox("Hide during cutscenes", ref hideCutscenes)) { _config.HideDuringCutscenes = hideCutscenes; changed = true; }
 
+        ImGui.SameLine(0f, ImGui.GetFrameHeight());
+        bool share = _config.SharePose;
+        if (ImGui.Checkbox("Simple Heels Liveposing", ref share)) { _config.SharePose = share; changed = true; }
+        Tip("Lets the people you sync with see it when an effect lifts you or holds you down: a still of the pose goes out through SimpleHeels' LivePose data, at most every 5 seconds. Your own LivePose data is put back afterwards. Needs SimpleHeels.");
+
         float intensity = _config.GlobalIntensity;
         float percent = (intensity - Configuration.MinIntensity) / (Configuration.MaxIntensity - Configuration.MinIntensity) * 100f;
         ImGui.SetNextItemWidth(220);
@@ -78,49 +86,20 @@ public sealed class ConfigWindow : Window
 
         ImGui.Separator();
         ImGui.TextDisabled("Per-debuff effects");
+        const string hardcore = "Hardcore effects";
+        ImGui.SameLine(RightEdge() - ImGui.CalcTextSize(hardcore).X);
+        ImGui.TextDisabled(hardcore);
+        Tip("What an effect does to you beyond being seen: holding you back, lifting you, soaking you, blocking your chat. Off, whatever grabs at you lets you walk or run past.");
         ImGui.Spacing();
 
         // Alphabetical for scanning; EffectManager's own order is a separate (layering) concern.
+        float names = 0f;
+        foreach (var effect in _sortedEffects) names = Math.Max(names, ImGui.CalcTextSize(effect.DisplayName).X);
         foreach (var effect in _sortedEffects)
-            changed |= EffectToggle(effect.Kind, effect.DisplayName, effect.Description);
-
-        ImGui.Separator();
-        ImGui.TextDisabled("Advanced");
-        ImGui.Spacing();
-
-        bool blockChat = _config.SilenceBlocksChat;
-        if (ImGui.Checkbox("Silence also blocks sending chat", ref blockChat)) { _config.SilenceBlocksChat = blockChat; changed = true; }
-        ImGui.TextWrapped(
-            "Uses a deeper game hook to block chat while silenced. Disable it first if a game update " +
-            "causes issues; visual effects are unaffected.");
-
-        bool soak = _config.SoakCharacter;
-        if (ImGui.Checkbox("Dropsy and Misery soak your character", ref soak)) { _config.SoakCharacter = soak; changed = true; }
-        ImGui.TextWrapped(
-            "Gives your character the game's own wet look while they last, the way Glamourer's wetness does. Only you see it.");
-
-        bool pose = _config.PoseCharacter;
-        if (ImGui.Checkbox("Disease, Hysteria, Heavy and Bind pull at your character", ref pose)) { _config.PoseCharacter = pose; changed = true; }
-        ImGui.TextWrapped(
-            "Bends your character's arms, legs and body while tentacles, chains or ropes have hold of them; Disease and Bind also lift you off the ground. It is only drawn that way: " +
-            "where you really stand doesn't change. Turn it off if a game update or another posing plugin causes issues.");
-
-        bool hold = _config.HoldMovement;
-        if (ImGui.Checkbox("Disease, Hysteria, Heavy and Bind hold you back", ref hold)) { _config.HoldMovement = hold; changed = true; }
-        ImGui.TextWrapped(
-            "While a tentacle or chain has hold of you, you can only walk, and can't jump. Heavy's chain keeps you in a circle round its pin until the debuff ends. While tentacles or one of Bind's snares lift you, you can't move, jump or turn. " +
-            "If Disease or Bind ends while they hold you, they hang on for almost 30 seconds more. In combat your controls are always left alone.");
-
-        if (pose)
-        {
-            bool share = _config.SharePose;
-            if (ImGui.Checkbox("Let others see it (needs SimpleHeels)", ref share)) { _config.SharePose = share; changed = true; }
-            ImGui.TextWrapped(
-                "Off, only you see it. On, a still of the pose you are held in goes out through SimpleHeels' LivePose data, " +
-                "at most every 5 seconds, to the people you sync with. Your own LivePose data is put back afterwards.");
-        }
+            changed |= EffectRow(effect, names);
 
         EffectPreviewPanel.Draw(kind => _config.Enabled && _config.IsEnabled(kind), _effects);
+        _poses.Draw();
 
         return changed;
     }
@@ -136,18 +115,56 @@ public sealed class ConfigWindow : Window
         return changed;
     }
 
-    private bool EffectToggle(DebuffKind kind, string label, string description)
+    /// One effect: on or off, which half of it is shown, and whether it may do more than look.
+    private bool EffectRow(ISceneEffect effect, float names)
     {
-        bool value = _config.IsEnabled(kind);
-        bool didChange = ImGui.Checkbox(label, ref value);
-        if (didChange) _config.SetEnabled(kind, value);
+        bool changed = false;
+        var kind = effect.Kind;
+        var style = ImGui.GetStyle();
+        float right = RightEdge(), box = ImGui.GetFrameHeight();
+        ImGui.PushID((int)kind);
 
+        bool on = _config.IsEnabled(kind);
+        if (ImGui.Checkbox(effect.DisplayName, ref on)) { _config.SetEnabled(kind, on); changed = true; }
         ImGui.SameLine();
         ImGui.TextDisabled("(?)");
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(description);
+        Tip(effect.Description);
 
-        return didChange;
+        var shown = effect.HasWorldHalf ? _config.ShownOf(kind) : Shown.Screen;
+        int at = (int)shown + 1;
+        float from = ImGui.GetCursorStartPos().X + box + style.ItemInnerSpacing.X + names + style.ItemSpacing.X * 3f + ImGui.CalcTextSize("(?)").X;
+        ImGui.SameLine(from);
+        ImGui.SetNextItemWidth(Math.Clamp(right - box - style.ItemSpacing.X * 4f - from, box * 4f, box * 7f));
+        ImGui.BeginDisabled(!on || !effect.HasWorldHalf);
+        if (ImGui.SliderInt("##shown", ref at, 0, 2, ShownNames[at], ImGuiSliderFlags.NoInput | ImGuiSliderFlags.AlwaysClamp)) { _config.SetShown(kind, (Shown)(at - 1)); changed = true; }
+        ImGui.EndDisabled();
+        Tip(effect.HasWorldHalf ? "Left: only what is on your screen. Middle: both. Right: only what stands in the world." : "This one is only on your screen.");
+
+        bool can = effect.HardcoreNote != null, reaches = !effect.HardcoreNeedsWorld || shown != Shown.Screen, hard = can && _config.IsHardcore(kind);
+        ImGui.SameLine(right - box);
+        ImGui.BeginDisabled(!on || !can || !reaches);
+        if (ImGui.Checkbox("##hardcore", ref hard)) { _config.SetHardcore(kind, hard); changed = true; }
+        ImGui.EndDisabled();
+        Tip(!can ? "This one has no hardcore effects." : reaches ? effect.HardcoreNote! : effect.HardcoreNote + "\n\nNeeds the world half: move the slider to the middle or the right.");
+
+        ImGui.PopID();
+        return changed;
+    }
+
+    private static readonly string[] ShownNames = ["Screen only", "Both", "World only"];
+
+    /// Where a line of the window ends, as SameLine counts.
+    private static float RightEdge() => ImGui.GetWindowContentRegionMax().X;
+
+    /// A tooltip on the item just drawn, wrapped, also where that is greyed out.
+    private static void Tip(string text)
+    {
+        if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) return;
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 26f);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
     }
 }
 

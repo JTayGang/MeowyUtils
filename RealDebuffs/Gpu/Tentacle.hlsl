@@ -99,6 +99,18 @@ struct FV
     nointerpolation uint first : TEXCOORD5;
 };
 
+#ifdef CASTING
+// the sun's camera, as the game's own shadow shaders have it (Cast.hlsl)
+Buffer<float4> SunCam : register(t15);       // five rows a cascade: the matrix, and whether there is one (SunShadows.Pick, LampShadows.Pick)
+cbuffer Sun : register(b2) { uint SunRow; uint3 _sun; };
+float4 FleshClip(float3 p, float4 h0, out float dist)
+{
+    dist = 0.0;
+    if (h0.z > 0.5 || SunCam[SunRow + 4].x < 0.5) return float4(2, 2, 2, 1);       // hangs over the screen, or the game drew nothing into this cascade: casts nothing
+    float4 q = float4(p, 1);
+    return float4(dot(SunCam[SunRow], q), dot(SunCam[SunRow + 1], q), dot(SunCam[SunRow + 2], q), dot(SunCam[SunRow + 3], q));       // the last is 1 for the sun, and the distance for a lamp
+}
+#else
 float4 FleshClip(float3 p, float4 h0, out float dist)
 {
     [branch] if (h0.z > 0.5) { dist = 0.0; return float4(ToClip(p.xy).xy, 0.5 + p.z / 16384.0, 1.0); }
@@ -106,6 +118,7 @@ float4 FleshClip(float3 p, float4 h0, out float dist)
     dist = c.w;
     return c;
 }
+#endif
 
 FV VSTentacle(uint id : SV_VertexID)
 {
@@ -287,31 +300,12 @@ float4 PSBurrow(VA i) : SV_Target
     float level = smoothstep(0.70, 0.30, abs(d.y)) * smoothstep(0.35, 0.75, n.y) * (1.0 - own) * a.y;
     if (level < 0.003) return 0;
 
-    // shadows of the arms, softer the higher they are
-    float shade = 0.0;
-    int arms = int(d4.w);
-    [loop] for (int m = 0; m < arms; m++)
-    {
-        uint first = uint(d5[m]); float4 h0 = Fl(first); int rows = int(h0.x);
-        float s = 0.0;
-        [loop] for (int r = 1; r < rows; r += 4)
-        {
-            float4 q = Fl(first + 4 + 2 * r);
-            float up = max(q.y - p.y, 0.0), wide = q.w * 1.25 + 0.05 + up * 0.38;
-            float2 off = q.xz - p.xz;
-            s = max(s, exp(-dot(off, off) / (wide * wide)) * q.w / wide * exp(-up * 0.9));
-        }
-        shade = 1.0 - (1.0 - shade) * (1.0 - s * 0.85 * Fl(first + 1).x);
-    }
-
-    shade *= smoothstep(3.2, 2.2, length(d.xz) / d3.w);      // running out before the piece of ground that is drawn does
-
     float2 q2 = p.xz + d4.z;
     float rag = Fbm3(float3(q2 * 5.5, 3.0));
     float rr = length(d.xz) / d3.w + (rag - 0.5) * 0.55, open = max(d4.x, 0.05), there = step(0.02, d4.x);
     float hole = smoothstep(0.62, 0.40, rr / open) * there, torn = smoothstep(1.35, 0.75, rr / open) * there;
     // Laid over the ground as thinly as each thing covers it, and never as a copy of the ground: that would show as a disc.
-    float4 lay = float4(0, 0, 0, shade * 0.80);
+    float4 lay = 0;
     // damp earth round the rim, and cracks that run out from it, each to its own length, thinning to nothing
     float damp = smoothstep(2.1, 0.7, rr + (rag - 0.5) * 1.2) * d4.y * 0.34;
     lay = float4(lay.rgb * (1.0 - damp), damp + lay.a * (1.0 - damp));
@@ -331,7 +325,7 @@ float4 PSBurrow(VA i) : SV_Target
         // wet with what came up through it
         float3 slick = lerp(float3(0.30, 0.36, 0.16), Lin(c.rgb) / max(Max3(Lin(c.rgb)), 0.05) * 0.4, c.a);
         float gloss = pow(saturate(dot(normalize(sod + float3(0, 0.6, 0)), normalize(key + V))), 60.0) * 0.5 + pow(1.0 - saturate(V.y), 4.0) * 0.06;
-        earth = (earth + slick * light * gloss) * (1.0 - shade * 0.80);
+        earth = (earth + slick * light * gloss);
         lay = lerp(lay, float4(earth, 1.0), torn * smoothstep(0.30, 0.55, fineN + torn * 0.45) * 0.92);
     }
     lay = lerp(lay, float4(0.012, 0.007, 0.009, 1.0), hole);

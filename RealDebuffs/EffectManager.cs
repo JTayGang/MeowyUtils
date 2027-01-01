@@ -60,6 +60,8 @@ public sealed class EffectManager
     private readonly PoseShare _share;
     private readonly MovementGrip _grip;
     private readonly BodyWetness _wetness;
+    private readonly ShadowCaster _shadows;
+    private readonly FxRenderer _fx;
     private int _seenBlocked;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
@@ -74,7 +76,7 @@ public sealed class EffectManager
         IReadOnlyList<ISceneEffect> effects,
         IClientState clientState, IObjectTable objectTable, ICondition condition, IGameGui gameGui,
         StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker,
-        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, BodyWetness wetness, IDataManager data)
+        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, BodyWetness wetness, ShadowCaster shadows, IDataManager data)
     {
         _presenter = new FramePresenter(gpu, fx);
         _order = effects.ToArray();
@@ -88,9 +90,10 @@ public sealed class EffectManager
         _poser = poser;
         _share = share;
         _grip = grip;
+        _shadows = shadows; _fx = fx;
         _wetness = wetness;
         var limbs = new LimbReader(data, log);
-        _body = new BodySampler(limbs); _poser.Worn = limbs.TakeWorn;
+        _body = new BodySampler(limbs); _poser.Worn = limbs.TakeWorn; _fx.Age = _body.Age;
         _customStatuses = customStatuses;
         _log = log;
         DrawGuard.Log = msg => _log.Warning(msg);
@@ -106,6 +109,7 @@ public sealed class EffectManager
         float dt = _lastTime <= 0f ? 0f : Math.Clamp(time - _lastTime, 0f, 0.25f);
         _lastTime = time;
 
+        ImageCamera.Next();
         bool suppressed = IsSuppressed();
         RefreshInputs();
 
@@ -119,7 +123,9 @@ public sealed class EffectManager
         }
         GatherWanted(live ? player : null);
 
-        _chatBlocker.SetSilenced(_config.SilenceBlocksChat && _wanted.Contains(DebuffKind.Silence));
+        bool Gags(DebuffKind kind) => _config.IsHardcore(kind) && _config.IsEnabled(kind) && _wanted.Contains(kind);
+        _chatBlocker.SetSilenced(Gags(DebuffKind.Silence));
+        _chatBlocker.SetAsleep(Gags(DebuffKind.Sleep));
 
         // Read even when nothing listens, so a block is never replayed later.
         int blockedNow = _chatBlocker.BlockedCount;
@@ -129,6 +135,7 @@ public sealed class EffectManager
         var screenSize = ImGui.GetIO().DisplaySize;
         if (screenSize.X < 64f || screenSize.Y < 64f) return;
 
+        _fx.Batch.Shadows = _shadows.Update(true);
         _presenter.Begin(_scene, screenSize);
         _scene.Overrides = live ? _materialOverrides : NoOverrides;
         _scene.ModifierColors = live ? _modifierColors : NoModifierColors;
@@ -151,13 +158,13 @@ public sealed class EffectManager
         }
 
         bool held = live && CanBeHauled();
-        _poser.Set(held && _config.PoseCharacter ? _scene.Hold : null);
+        _poser.Set(held ? _scene.Hold : null);
         // a drawing that hangs in the air must not slide about; but never at the price of a fight
-        bool grips = held && _config.HoldMovement && !_condition[ConditionFlag.InCombat];
+        bool grips = held && !_condition[ConditionFlag.InCombat];
         _grip.Set(grips && _scene.Hold.Slows, grips && (_scene.Hold.Stops || _poser.Aloft), _scene.Hold.Tether, grips ? _scene.Hold.Reach : 0f);
-        _poser.Share = _config.SharePose && _config.PoseCharacter;
+        _poser.Share = _config.SharePose;
         _share.Update(_poser.Shared);
-        _wetness.Set(player?.Address ?? 0, live && _config.SoakCharacter && _scene.Soaked);
+        _wetness.Set(player?.Address ?? 0, live && _scene.Soaked);
 
         _shed.Update(_scene, time, dt);
         _presenter.Present(_scene, time, _config.GlobalIntensity);
@@ -251,7 +258,6 @@ public sealed class EffectManager
     private void Emit(ISceneEffect effect, float alpha, Vector2 screenSize, float time, float dt, bool live, bool chatBlocked, nint character)
     {
         var kind = effect.Kind;
-        _scene.CurrentOwner = kind;
 
         if (chatBlocked && effect is IReactsToBlockedChat reactsToChat)
             reactsToChat.OnChatBlocked(time);
@@ -270,12 +276,17 @@ public sealed class EffectManager
         }
 
         long probe = FrameProbe.Start();
-        effect.Emit(_scene, screenSize, alpha * _shownStrength.GetValueOrDefault(kind, 1f), time, dt, ResolveColorOverride(kind, live));
+        _scene.Begin(kind, effect.HasWorldHalf ? _config.ShownOf(kind) : Shown.Both, _config.IsHardcore(kind));
+        try { effect.Emit(_scene, screenSize, alpha * _shownStrength.GetValueOrDefault(kind, 1f), time, dt, ResolveColorOverride(kind, live)); }
+        finally { _scene.End(); }
         FrameProbe.Emit(kind, probe);
     }
 
+    /// At every step of the game's logic: the character as that step left them (BodySampler.Keep).
+    public void KeepBody(long step, nint character) => _body.Keep(step, character);
+
     /// One line for '/realdebuffs gpu': whether the GPU renderers are running, why not, and their last GPU times.
-    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; skin: {_poser.SkinStatus}; pose sync: {_share.Status}; movement: {_grip.Status}; wetness: {_wetness.Status}";
+    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; skin: {_poser.SkinStatus}; pose sync: {_share.Status}; movement: {_grip.Status}; shadows: {_shadows.Status}; wetness: {_wetness.Status}";
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.
     public void StartGpuSweep() => _presenter.StartSweep();

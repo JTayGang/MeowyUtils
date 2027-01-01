@@ -3,6 +3,10 @@ namespace RealDebuffs.Effects;
 // Sleep cannot be acted through (the game lifts it on damage), so the eyes may shut for a moment.
 public sealed class SleepEffect : AfflictionEffect
 {
+    public override bool HasWorldHalf => false;     // the lids are all there is
+
+    public override string? HardcoreNote => "You talk in your sleep: whatever you say in chat comes out as \"zzz...\" or \"*snores*\", and others see it that way. Other commands still work.";
+
     public SleepEffect() : base(DebuffKind.Sleep, "Sleep", "You are falling asleep: sight blurs, heavy black eyelids slide shut, struggle open, and slide shut again.",
         PaintOrder.Sleep, "Sleep", ["sleep", "asleep", "sleepy", "drowsy", "slumber"], "region.drowse") { }
 }

@@ -8,7 +8,7 @@ namespace RealDebuffs;
 /// Preview an effect without a debuff: visual only (never triggers the chat lockout), temporary, nothing saved.
 internal static class EffectPreview
 {
-    public const float Seconds = 15f;
+    public const float Seconds = 100f;
 
     private static readonly Dictionary<DebuffKind, long> EndsAt = new();
     private static readonly Dictionary<DebuffKind, Vector4?> ForcedColor = new();

@@ -26,7 +26,7 @@ internal sealed unsafe class GameDepth : IDisposable
         {
             ControlStruct* control = ControlStruct.Instance();
             if (control == null) { Status = "Control.Instance() is unavailable."; return false; }
-            viewProjection = control->ViewProjectionMatrix;
+            if (!ImageCamera.TryGet(out viewProjection, out _)) viewProjection = control->ViewProjectionMatrix;
             return true;
         }
         catch (Exception ex) { Status = "Camera sampling failed: " + ex.Message; return false; }

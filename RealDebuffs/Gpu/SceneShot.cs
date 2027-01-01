@@ -14,6 +14,8 @@ public sealed class SceneShot
     public float[] Depth = [];     // reversed Z; empty when it could not be read
     public Matrix4x4 ViewProj;
     public BodyPose? Body;
+    /// Hair, tail and clothes beyond the body (WorldView.Loose). At the end of the file; older captures have none.
+    public Vector4[] Loose = [];
 
     public void Save(string path)
     {
@@ -31,6 +33,7 @@ public sealed class SceneShot
         }
         w.Write(Pixels);
         w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(Depth));
+        w.Write(Loose.Length); foreach (var v in Loose) { w.Write(v.X); w.Write(v.Y); w.Write(v.Z); w.Write(v.W); }
     }
 
     public static SceneShot Load(string path)
@@ -48,6 +51,8 @@ public sealed class SceneShot
         s.Pixels = r.ReadBytes(s.Width * s.Height * 4);
         s.Depth = new float[s.DepthWidth * s.DepthHeight];
         r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(s.Depth.AsSpan()));
+        try { s.Loose = new Vector4[Math.Clamp(r.ReadInt32(), 0, 4096)]; for (int i = 0; i < s.Loose.Length; i++) s.Loose[i] = new(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle()); }
+        catch (EndOfStreamException) { s.Loose = []; }
         return s;
     }
 }

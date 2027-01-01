@@ -248,7 +248,7 @@ float4 PSIron(IV i) : SV_Target
     return float4(sqrt(saturate(col)) * alpha, alpha);
 }
 
-// The ground about a stake: broken where it went in, and dark under the chain, more so the nearer the chain lies.
+// The ground about a stake: broken where it went in.
 // d3 foot, reach. d4 how broken 0..1, seed, the chain's first point in FleshData, how many. d5 half the chain's width
 float4 PSShackle(VA i) : SV_Target
 {
@@ -257,31 +257,16 @@ float4 PSShackle(VA i) : SV_Target
     float3 p;
     if (!SurfaceAt(px, p)) return 0;
     float4 a = Row(i.inst, 0), d3 = Row(i.inst, 3), d4 = Row(i.inst, 4), d5 = Row(i.inst, 5);
-    float shade = 0.0;
-    int n = int(d4.w); uint at = uint(d4.z);
-    float3 q0 = Fl(at).xyz;
-    [loop] for (int k = 1; k < n; k++)
-    {
-        float3 q1 = Fl(at + k).xyz, ba = q1 - q0;
-        float t = saturate(dot(p.xz - q0.xz, ba.xz) / max(dot(ba.xz, ba.xz), 1e-6)), high = lerp(q0.y, q1.y, t) - p.y;
-        if (high > -0.15)
-        {
-            float2 off = p.xz - q0.xz - ba.xz * t;
-            float w = d5.x * 1.15 + max(high, 0.0) * 0.42;
-            shade = max(shade, exp(-dot(off, off) / (w * w)) * saturate(d5.x * 1.15 / w) * exp(-max(high, 0.0) * 1.1));
-        }
-        q0 = q1;
-    }
     float3 d = p - d3.xyz;
     float rr = length(d.xz) / d3.w;
     bool byIt = rr < 3.0 && abs(d.y) < 0.5 && d4.x > 0.01;
-    if (shade < 0.004 && !byIt) return 0;
+    if (!byIt) return 0;
     float3 lx, nrm = NormalAt(px, p);
     float own = 0.0;
     if (WBody.w > 0.0) own = smoothstep(0.10, 0.02, BodyDist(p, lx)) * smoothstep(0.03, 0.08, p.y - WBody.y);
     float level = smoothstep(0.35, 0.75, nrm.y) * (1.0 - own) * a.y;
     if (level < 0.003) return 0;
-    float4 lay = float4(0, 0, 0, shade * 0.78);
+    float4 lay = 0;
     [branch] if (byIt)
     {
         float2 q = p.xz + d4.y;
@@ -297,7 +282,7 @@ float4 PSShackle(VA i) : SV_Target
         // earth and splinters heaved up round it
         float heap = smoothstep(1.05, 0.45, rr / max(d4.x, 0.05) + (rag - 0.5) * 0.9);
         float3 sod = normalize(float3((rag - 0.5) * 1.6, 1.0, (fineN - 0.5) * 1.6));
-        float3 earth = float3(0.120, 0.090, 0.066) * light * (0.30 + 1.0 * saturate(dot(sod, key))) * (0.45 + 1.1 * fineN) * (1.0 - shade * 0.7);
+        float3 earth = float3(0.120, 0.090, 0.066) * light * (0.30 + 1.0 * saturate(dot(sod, key))) * (0.45 + 1.1 * fineN);
         lay = lerp(lay, float4(earth, 1.0), heap * smoothstep(0.38, 0.56, fineN + heap * 0.30) * 0.92);
         lay = lerp(lay, float4(0.010, 0.008, 0.007, 1.0), smoothstep(0.30, 0.18, rr) * 0.9);
     }

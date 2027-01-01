@@ -50,6 +50,8 @@ public sealed class DropsyEffect : SceneEffect, IUsesWorld
     /// It runs off, rather than fading.
     public override float FadeOutSeconds => 4.5f;
 
+    public override string? HardcoreNote => "The water soaks your character with the game's own wet look. Only you see it.";
+
     public DropsyEffect() : base(DebuffKind.Dropsy, "Dropsy",
         "Water pours out of the air and floods the ground around you to the shins, with waves, wakes and splashes, while you are drenched: it sluices down your screen and soaks your character.",
         PaintOrder.Dropsy, "Dropsy",
@@ -82,7 +84,7 @@ public sealed class DropsyEffect : SceneEffect, IUsesWorld
             scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _flood });
         }
         _field.Emit(scene, f.Alpha);
-        scene.Soaked |= f.Age > 0.4f && f.Leave < 0.9f;     // from the first bucketful until the last has run off
+        scene.Soaked |= scene.Hardcore && f.Age > 0.4f && f.Leave < 0.9f;     // from the first bucketful until the last has run off
     }
 
     /// Starts a cast: how busy it is, and the pool's depth.

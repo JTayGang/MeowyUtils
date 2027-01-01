@@ -1,139 +1,77 @@
 namespace RealDebuffs.Effects;
 
-public sealed class SludgeEffect : AfflictionEffect
+/// Sludge: tar. In the world a wide pit of it wells up where the character is and stays there; in it they can only wade, and can walk out of it (TarPit).
+/// On the screen it creeps in round the edges and comes down in slow, heavy drips (Ooze, as tar), and a great bubble that bursts close by spatters it.
+public sealed class SludgeEffect : SceneEffect, IUsesWorld
 {
-    internal const int Prints = 6;
+    public override IReadOnlyList<SwappableSlot> Slots { get; } =
+    [
+        Slot.Region(RegionKind.EdgeGlow, "Tar on the glass", "region.ooze", hero: true),
+        Slot.Region(RegionKind.FlatFill, "Tar pit", "region.tar-pit"),
+    ];
 
-    public SludgeEffect() : base(DebuffKind.Sludge, "Sludge", "A pool of black mire wells up under your feet, climbs your boots, strings after you and leaves its prints, with gobs of it on your sight.",
-        PaintOrder.Sludge, "Sludge", ["sludge", "muck", "mire"], "region.tar-mire", vignette: 0xFF081014, thickness: 0.22f, strength: 0.45f) { }
+    const float FirstMin = 7f, FirstMax = 12f, GapMin = 13f, GapMax = 22f;
+    const int Fumes = 14;
+    /// How much of the leaving what is on the screen takes; the pit soaks away after it.
+    const float Clears = 0.22f;
 
-    internal sealed class Memory : AfflictionState
+    readonly WorldAura _aura = new();
+    readonly TarPit _pit = new();
+    internal TarPit Pit => _pit;
+    readonly Ooze _ooze = new() { Tar = true, Pace = 0.62f };
+    FlashSchedule _when;
+    float _deep, _until;
+
+    public override float FadeOutSeconds => 9f;
+    protected override float MaxStep => 0.05f;
+
+    public override string? HardcoreNote => "The tar slows you to a walk, and you can't jump while you stand in it. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
+
+    public SludgeEffect() : base(DebuffKind.Sludge, "Sludge",
+        "A wide pit of black, sticky tar wells up around you and stays where it is. While you are in it you can only wade: it strings after every step, climbs your boots and closes slowly over your footprints, while great bubbles burst and spatter your sight.",
+        PaintOrder.Sludge, "Sludge", keywords: ["sludge", "muck", "mire", "tar", "pitch"], envelope: true) { }
+
+    protected override void Emit(EffectScene scene, in CastFrame f)
     {
-        public Vector3 Pool, Last;
-        public readonly Vector3[] Print = new Vector3[Prints];
-        public readonly float[] PrintAt = new float[Prints];
-        public int Count;
-        public bool Placed;
-        public float Speed;
+        _aura.Update(scene, in f);
+        if (f.Fresh) { _deep = 0f; _until = -1f; _ooze.Begin(f.Seed); _when.Begin(f.Seed, HashRange(f.Seed + 6, FirstMin, FirstMax)); }
+        float strength = f.Leave < 0.999f ? Saturate(f.Alpha / (1f - f.Leave)) : 0f, clear = 1f - Smooth(Saturate(f.Leave / Clears)), shown = strength * clear;
+
+        if (_aura.On)
+        {
+            _pit.Update(scene, in f, _aura, strength);
+            scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _pit });
+            if (_pit.Spat(out int seed)) _ooze.Splat(f.Age, seed);
+        }
+        // out of the pit there is less of it on the glass
+        _deep += ((!_aura.On || _pit.Has ? 1f : 0f) - _deep) * (1f - Exp(-f.Dt * 0.8f));
+        if (shown <= 0.004f) return;
+
+        if (_until >= 0f && f.Age >= _until) { _until = -1f; _when.Finish(f.Age, GapMin, GapMax); }
+        if (!f.Leaving && _until < 0f && _when.TryStart(f.Age, out int s)) { _until = f.Age + 10f; if (_aura.On || Hash01(s) < 0.5f) _ooze.Pour(f.Age, s); else _ooze.Splat(f.Age, s); }
+
+        if (scene.Gpu.Fx is { } fx) Darken(fx, in f, shown);
+        scene.RequestVignette(0xFF081014, 0.20f, shown * 0.40f * Smooth(Saturate(f.Age / 2f)), priority: 20, f.Color);
+        float close = (1f - Exp(-f.Age * 0.9f)) * (0.62f + 0.30f * _deep + 0.04f * Sin(f.Age * 0.4f)) * clear;
+        _ooze.Update(in f, clear, close);
+        scene.AddRegion(new RegionPrimitive { Top = true, Bottom = true, Left = true, Right = true, Min = Vector2.Zero, Max = f.Size, Tint = TarColor.Body, Alpha = strength * Saturate(clear * 3f), ColorOverride = f.Color, State = _ooze });
     }
 
-    private protected override AfflictionState CreateState() => new Memory();
-
-    private protected override void Step(AfflictionState s, in CastFrame f)
+    /// The picture goes a little brown and dull, and a heavy haze lies over the pit.
+    void Darken(FxBatch fx, in CastFrame f, float shown)
     {
-        var m = (Memory)s;
-        if (f.Fresh) { m.Placed = false; m.Count = 0; m.Speed = 0f; }
-        if (s.World?.Body is not { } body) return;
-        if (!m.Placed || Vector3.DistanceSquared(m.Pool, body.Root) > 36f) { m.Pool = m.Last = body.Root; m.Placed = true; return; }
-        float dt = Max(f.Dt, 1e-3f);
-        float speed = Vector3.Distance(body.Root, m.Pool) / 0.35f;
-        m.Speed += (speed - m.Speed) * Saturate(dt * 8f);
-        // the pool drags after you; what you step out of stays behind
-        m.Pool = Vector3.Lerp(m.Pool, body.Root, Saturate(dt * 5f));
-        if (Vector3.Distance(body.Root, m.Last) > 0.62f * body.Scale)
+        Vector4? own = f.Color;
+        uint C(float r, float g, float b, float a = 1f) => WithAlpha(own is { } o ? Pack(o.X, o.Y, o.Z) : Pack(r, g, b), Saturate(a));
+        fx.Lens(FxLens.Grade, shown * Smooth(Saturate(f.Age / 1.6f)), 0.16f + 0.10f * _deep, 0.25f, C(1f, 0.90f, 0.74f), d3: new(0f, 0.08f, 0.24f, 1f * f.Px), d4: new(0f, 0f, 0.42f, 1f));
+        if (!_aura.On) return;
+        for (int i = 0; i < Fumes; i++)
         {
-            int i = m.Count++ % Prints;
-            m.Print[i] = m.Last; m.PrintAt[i] = f.Age; m.Last = body.Root;
+            int s = f.Seed + 7000 + i * 131; float x = f.Age / (4.5f + 2f * Hash01(s)) + Hash01(s + 1), lap = Floor(x), u = x - lap; int k = s + (int)lap * 7919;
+            float dir = Hash01(k + 1) * Tau + 0.4f * u, far = 6f * Sqrt(Hash01(k + 2)), r = 0.22f + 0.30f * u;
+            Vector3 at = _pit.Centre + new Vector3(Cos(dir) * far, 0f, Sin(dir) * far); if (_pit.Full(at) < 0.6f) continue;
+            at.Y = _pit.Top(at) + 0.10f + 0.55f * u;
+            fx.Spark(FxSpark.Vapor, at, at, r, r, C(0.20f, 0.17f, 0.12f, shown * 0.09f * Smooth(Saturate(u / 0.25f)) * (1f - Smooth(Saturate((u - 0.5f) / 0.5f)))), 1f, k, softness: 0.3f);
         }
-    }
-}
-
-internal sealed class RegionTarMire : AfflictionLook
-{
-    public override string Name => "region.tar-mire";
-
-    private protected override void InWorld(FxBatch fx, AfflictionState s, WorldView w, BodyPose body, float a)
-    {
-        float age = s.Age, k = body.Scale;
-        var m = s as SludgeEffect.Memory;
-        uint tar = Rgb(s, 30, 27, 22);
-        float well = Smooth(Saturate(age / 3.2f)) * (1f - 0.55f * s.Leave);
-        float run = m != null ? Saturate(m.Speed / 3f) : 0f;
-        float seed = (s.Seed & 255) * 0.0713f;
-
-        if (m != null)
-            for (int i = 0; i < Math.Min(m.Count, SludgeEffect.Prints); i++)
-            {
-                float old = age - m.PrintAt[i];
-                float fade = 1f - Smooth(Saturate((old - 4f) / 3f));
-                if (fade <= 0f) continue;
-                float radius = (0.24f + 0.10f * Hash01(i * 7 + s.Seed)) * k * (0.8f + 0.2f * Smooth(Saturate(old)));
-                if (GroundRect(w, m.Print[i], radius * 1.5f, 0.1f, s.Size, out var plo, out var phi))
-                    fx.World(FxWorld.Tar, a * fade, plo, phi, 0f, 1f, tar, d3: new(m.Print[i], radius), d4: new(0f, seed + i * 3.1f, 0.4f, 0f));
-            }
-
-        Vector3 pool = m is { Placed: true } ? m.Pool : body.Root;
-        float main = (0.18f + 0.66f * well) * k * (1f - 0.38f * run);
-        float climb = (0.10f + 0.20f * Smooth(Saturate((age - 0.6f) / 5f))) * body.Height * 0.62f * (1f - s.Leave);
-        bool any = GroundRect(w, pool, main * 1.55f, 0.15f, s.Size, out var lo, out var hi);
-        if (w.TryBodyRect(s.Size, 0.05f, out var blo, out var bhi)) { lo = any ? Vector2.Min(lo, blo) : blo; hi = any ? Vector2.Max(hi, bhi) : bhi; any = true; }
-        if (any)
-            fx.World(FxWorld.Tar, a, lo, hi, 0f, 1f, tar, d3: new(pool, main), d4: new(climb, seed, 1f, 1f));
-
-        // ropes of it from boots and fingertips
-        for (int i = 0; i < 6; i++)
-        {
-            bool leg = i < 4;
-            Vector3 from = body[leg ? ((i & 1) == 0 ? Joint.FootL : Joint.FootR) : ((i & 1) == 0 ? Joint.HandL : Joint.HandR)];
-            from += Scatter(s.Seed + i * 41) * (0.05f * k);
-            if (leg) from.Y += (0.07f + 0.08f * Hash01(i * 3)) * k;
-            float u = Life(s, i, 2.2f + 1.3f * Hash01(i * 23), out int ls);
-            Vector3 foot = new(pool.X + (from.X - pool.X) * 1.4f + Scatter(ls).X * 0.12f * k, body.Root.Y + 0.008f, pool.Z + (from.Z - pool.Z) * 1.4f + Scatter(ls).Z * 0.12f * k);
-            if (leg)
-            {
-                // a sagging strand that thins until it parts
-                float thin = 1f - Smooth(Saturate((u - 0.55f) / 0.4f));
-                if (thin <= 0.02f) continue;
-                Vector3 mid = Vector3.Lerp(from, foot, 0.5f) + new Vector3(0f, -0.06f * u * k, 0f);
-                const int N = 9;
-                for (int j = 0; j < N; j++)
-                {
-                    Vector3 At(float x) => Vector3.Lerp(Vector3.Lerp(from, mid, x), Vector3.Lerp(mid, foot, x), x);
-                    float R(float x) => (0.004f + 0.020f * Pow(Abs(x - 0.5f) * 2f, 2.2f)) * thin * k;
-                    fx.Spark(FxSpark.Strand, At(j / (float)N), At((j + 1) / (float)N), R(j / (float)N), R((j + 1) / (float)N), Rgb(s, 22, 20, 17, a), 0.9f, ls, minPx: 0.7f);
-                }
-            }
-            else
-            {
-                float fall = Saturate((u - 0.5f) / 0.5f) * 0.65f;
-                Vector3 at = from + new Vector3(0f, -0.05f * k - 4.9f * fall * fall, 0f);
-                if (at.Y < body.Root.Y) continue;
-                float r = 0.021f * k * Smooth(Saturate(u * 2.5f));
-                fx.Spark(FxSpark.Strand, at + new Vector3(0f, (0.03f + 0.10f * fall) * k, 0f), at, r * 0.3f, r, Rgb(s, 22, 20, 17, a), 1f, ls, minPx: 0.8f);
-            }
-        }
-
-        // drops thrown by bursting bubbles, and the reek off the top of it
-        for (int i = 0; i < 9; i++)
-        {
-            float u = Life(s, 100 + i, 1.4f + Hash01(i * 17), out int bs);
-            if (u > 0.4f) continue;
-            float t = u * 0.9f, ang = Hash01(bs) * Tau, rad = main * 0.8f * Sqrt(Hash01(bs + 1));
-            Vector3 v = new((Hash01(bs + 2) - 0.5f) * 0.5f, 0.9f + 0.9f * Hash01(bs + 3), (Hash01(bs + 4) - 0.5f) * 0.5f);
-            Vector3 p = pool + new Vector3(Cos(ang) * rad, 0.02f, Sin(ang) * rad) + v * t + new Vector3(0f, -4.9f * t * t, 0f);
-            if (p.Y < body.Root.Y) continue;
-            fx.Spark(FxSpark.Strand, p, p, 0.012f * k, 0.012f * k, Rgb(s, 26, 23, 18, a * well), 1.2f, bs, minPx: 0.9f);
-        }
-        for (int i = 0; i < 10; i++)
-        {
-            float u = Life(s, 200 + i, 3.5f + 2f * Hash01(i * 47), out int fs);
-            float ang = Hash01(fs) * Tau, rad = main * Sqrt(Hash01(fs + 1));
-            Vector3 at = pool + new Vector3(Cos(ang) * rad, (0.04f + 0.55f * u) * k, Sin(ang) * rad);
-            float r = (0.09f + 0.17f * u) * k;
-            fx.Spark(FxSpark.Vapor, at, at, r, r, Raw(44, 46, 30, a * well * 0.30f * Appear(u, 0.25f, 0.5f)), 1f, fs, softness: 0.3f);
-        }
-
-        Gobs(fx, s, a, 0.95f);
-    }
-
-    static void Gobs(FxBatch fx, AfflictionState s, float a, float amount) =>
-        fx.Lens(FxLens.Liquid, a, 2f, amount, Rgb(s, 26, 22, 16), d3: new(s.Age, s.Leave, (s.Seed & 255) * 0.219f, 0f), d4: new(new Vector3(3.0f, 3.2f, 3.5f), 0f));
-
-    private protected override void OnGlass(FxBatch fx, AfflictionState s, float a)
-    {
-        float age = s.Age;
-        float grow = Smooth(Saturate(age / 3f)) * (1f - 0.6f * s.Leave);
-        fx.Goo(Rgb(s, 30, 26, 12), a, grow, 0.10f, 0.97f, 0.75f);
-        Gobs(fx, s, a, 0.95f);
     }
 }

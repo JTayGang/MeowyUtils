@@ -1,28 +1,66 @@
 namespace RealDebuffs.Effects;
 
-public sealed class PetrificationEffect : AfflictionEffect
+/// Petrification: the character turns to granite where they stand. They fight it with whatever is still theirs, and what the stone reaches keeps the shape it was in (Anatomy.Statue).
+public sealed class PetrificationEffect : AfflictionEffect, IReceivesTimer
 {
-    public PetrificationEffect() : base(DebuffKind.Petrification, "Petrification", "Your own body turns to granite from the feet and hands upward, crusting the ground, and breaks away plate by plate as it lifts.",
+    public override string? HardcoreNote => "You can't move, jump or turn while you turn to stone. You struggle, and freeze as a statue. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
+
+    public PetrificationEffect() : base(DebuffKind.Petrification, "Petrification", "Your own body turns to granite from the feet and hands upward, hair and tail with it, while you struggle; what it has reached freezes as it was, and the colour drains out of the world in splotches until none is left. You can't move, turn or jump. It breaks away plate by plate as it lifts.",
         PaintOrder.Petrification, "Petrification", ["petrified", "petrify", "petrification"], "region.stone-skin") { }
+
+    /// Long enough for the plates to be seen falling and the limbs to come loose.
+    public override float FadeOutSeconds => 1.3f;
+
+    /// Seconds from the feet to the crown: most of a short status is spent as a statue, and a long one is not hurried.
+    const float Slowest = 8f, Quickest = 3.2f;
+    float _left, _whole = Slowest;
+    StoneState _stone = new();
+    public void SetTimeLeft(float seconds) => _left = seconds;
+    private protected override AfflictionState CreateState() => _stone = new StoneState();
+
+    private protected override void Step(AfflictionState s, in CastFrame f)
+    {
+        if (f.Fresh) _whole = _left > 0f ? Math.Clamp(_left * 0.55f, Quickest, Slowest) : Slowest;
+        float u = Saturate(f.Age / _whole), k = s.World?.Body?.Scale ?? 1f;
+        // it creeps, and gains by fits and starts
+        float creep = u + 0.026f * Sin(u * 23f + Hash01(f.Seed) * Tau) * Sin(u * PI);
+        _stone.Front = Max(0.075f * Smooth(Saturate(f.Age / 0.35f)), 1.22f * creep);
+        _stone.Arms = 0.80f * k * Saturate((creep - 0.21f) / 0.55f);
+    }
+
+    protected override void Emit(EffectScene scene, in CastFrame f)
+    {
+        base.Emit(scene, in f);
+        if (f.Leaving || !scene.Hardcore || scene.Shown == Shown.Screen) return;
+        scene.Hold.Stops = true;
+        scene.Hold.Stone = Max(_stone.Front, 1e-3f); scene.Hold.Hands = Max(_stone.Arms, 1e-3f); scene.Hold.StoneSeed = f.Seed & 0xFFFFFF;
+    }
 }
+
+/// How high the stone has come, of their height, and how far up the arms from the wrists, yalms.
+internal sealed class StoneState : AfflictionState { public float Front, Arms; }
 
 internal sealed class RegionStoneSkin : AfflictionLook
 {
     public override string Name => "region.stone-skin";
 
+    /// How much of the picture has lost its colour, 0..1: all of it when the stone closes over the crown. It comes back as the stone breaks away.
+    static float Drained(AfflictionState s) => Saturate(((s as StoneState)?.Front ?? s.Age / 7f) / 1.13f) * (1f - Smooth(Saturate(s.Leave * 1.1f)));
+
     private protected override void InWorld(FxBatch fx, AfflictionState s, WorldView w, BodyPose body, float a)
     {
         float age = s.Age, k = body.Scale;
         Vector2 size = s.Size;
-        // feet and shins seize at once, then it climbs to the crown over a few seconds
-        float front = 0.34f * Smooth(Saturate(age / 0.9f)) + 0.86f * Smooth(Saturate((age - 0.6f) / 5.0f));
-        float hands = 0.23f * k * Smooth(Saturate((age - 0.25f) / 2.2f));
+        var stone = s as StoneState; float front = stone?.Front ?? 1.2f, arms = stone?.Arms ?? k;
+        var loose = w.Loose?.Invoke();
         float crust = 0.62f * k * Smooth(Saturate(age / 2.4f));
         float crumble = Saturate(s.Leave * 1.15f);
         float hold = s.Leave > 0f ? Saturate(a * 3f) : a;   // while it breaks up the plates go one by one, not all faded
 
-        // the outer picture goes a little grey and cold
-        fx.Lens(FxLens.Grade, a * 0.9f, 0.55f, 0.25f, Raw(228, 232, 238), d3: new(0.5f, 0.1f, 0.22f, 0f), d4: new(0.02f, 0f, 0.55f, 1f));
+        // the colour goes out of everything as they turn, out of the place where they stand last
+        float grey = Drained(s); Vector2 focus = w.TryProject(body[Joint.Chest], size, out var mid, out _) ? Vector2.Clamp(mid, size * 0.25f, size * 0.75f) : size * 0.5f;
+        fx.Colourless(hold, grey, focus, s.Seed);
 
         Vector2 lo = Vector2.Zero, hi = Vector2.Zero;
         bool seen = w.TryBodyRect(size, 0.12f, out lo, out hi);
@@ -30,9 +68,10 @@ internal sealed class RegionStoneSkin : AfflictionLook
         {
             lo = seen ? Vector2.Min(lo, glo) : glo; hi = seen ? Vector2.Max(hi, ghi) : ghi; seen = true;
         }
-        if (seen)
-            fx.World(FxWorld.Stone, hold, lo, hi, front, crumble, Rgb(s, 188, 186, 180),
-                     d3: new(0.045f * k, crust, hands, 0f), d4: new(body[Joint.HandL], 0f), d5: new(body[Joint.HandR], 0f), top: true);
+        if (seen && loose != null)
+            foreach (var c in loose)
+                if (w.TrySphereRect(new(c.X, c.Y, c.Z), c.W + 0.04f, size, out var clo, out var chi)) { lo = Vector2.Min(lo, clo); hi = Vector2.Max(hi, chi); }
+        if (seen) fx.Stone(hold, lo, hi, front, arms, crumble, 0.045f * k, crust, Rgb(s, 188, 186, 180), loose, s.Color == null ? Smooth(Saturate((grey - 0.55f) / 0.45f)) : 0f);
 
         Span<Vector4> rig = stackalloc Vector4[BodyPose.Capsules * 2];
         body.Rig(rig);
@@ -56,7 +95,7 @@ internal sealed class RegionStoneSkin : AfflictionLook
             if (landed) at.Y = ground + 0.015f;
             float r = (0.009f + 0.022f * Hash01(seed + 5) * Hash01(seed + 6)) * k;
             float fade = a * (1f - Smooth(Saturate((u - 0.7f) / 0.3f)));
-            fx.Spark(FxSpark.Chip, at, at, r, r, Rgb(s, 138, 134, 126, fade), 1f, seed, minPx: 0.9f);
+            fx.Spark(FxSpark.Chip, at, at, r, r, Rgb(s, 134, 134, 134, fade), 1f, seed, minPx: 0.9f);
         }
 
         // grit dust breathing off the crust
@@ -67,33 +106,12 @@ internal sealed class RegionStoneSkin : AfflictionLook
             Vector3 at = body.Root + new Vector3(Cos(ang) * rad, 0.05f + 0.35f * u * k, Sin(ang) * rad);
             float r = (0.09f + 0.20f * u) * k;
             float puff = a * Appear(u, 0.2f, 0.45f) * (age < 4f ? 0.38f : 0.16f) * (1f + 1.5f * crumble);
-            fx.Spark(FxSpark.Vapor, at, at, r, r, Raw(150, 145, 134, puff), 1f, seed, softness: 0.25f);
+            fx.Spark(FxSpark.Vapor, at, at, r, r, Raw(145, 145, 145, puff), 1f, seed, softness: 0.25f);
         }
     }
 
     private protected override void OnGlass(FxBatch fx, AfflictionState s, float a)
     {
-        float px = s.Px, age = s.Age;
-        Vector2 size = s.Size;
-        float grow = (0.52f * Smooth(Saturate(age / 1.6f)) + 0.26f * Saturate(age / 12f)) * (1f - 0.7f * s.Leave);
-        fx.Stone(Rgb(s, 140, 132, 120), a, grow, s.Seed);
-        Span<Vector2> pts = stackalloc Vector2[14];
-        for (int i = 0; i < 6; i++)
-        {
-            int seed = s.Seed + 500 + i * 977;
-            Vector2 root = new((i & 1) * size.X, i < 4 ? (i >> 1) * size.Y : size.Y * HashRange(seed, 0.25f, 0.75f));
-            float len = s.Short * HashRange(seed + 1, 0.16f, 0.28f) * Smooth(Saturate((grow - 0.15f - 0.2f * Hash01(seed + 2)) * 2.4f));
-            if (len < 8f * px) continue;
-            Jagged(pts, root, root + Vector2.Normalize(size * 0.5f - root) * len, 22f * px, seed);
-            Line(fx, FxStrip.Fracture, pts, 2.6f * px, 0.1f, Raw(56, 52, 48, a * 0.9f), 5f * px, 0.7f, seed);
-        }
-        for (int i = 0; i < 16; i++)
-        {
-            float u = Life(s, i, 2.4f + Hash01(i * 7), out int seed);
-            float x = Hash01(seed + 1);
-            x = x < 0.5f ? x * 0.44f : 1f - (1f - x) * 0.44f;
-            Vector2 at = new(x * size.X, Hash01(seed + 2) * size.Y * 0.25f + u * u * size.Y * 0.85f);
-            fx.Shard(at, HashRange(seed + 3, 4f, 11f) * px, 4f * px, new(u * 7f + seed, u * 5f, u * 3f), a * grow * Appear(u), Rgb(s, 126, 120, 112), seed);
-        }
+        fx.Colourless(s.Leave > 0f ? Saturate(a * 3f) : a, Drained(s), s.Size * 0.5f, s.Seed);
     }
 }

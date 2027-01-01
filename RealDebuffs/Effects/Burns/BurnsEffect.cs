@@ -53,13 +53,13 @@ public sealed class BurnsEffect : SceneEffect
         for (int i = 0; i < _sites.Length; i++)
             _sites[i].Edge = (byte)(i < BottomSites ? 0 : i < BottomSites + SideSites ? 1 : 2);
 
-        _drift = new(0x8405, cinderMax: 96, smokeMax: 24, cinderPos: seed => Spawn(seed, 0f, 0.05f), smokePos: seed => Spawn(seed, 0.10f, 0.26f))
+        _drift = new(0x8405, cinderMax: 96, smokeMax: 24, cinderPos: seed => Spawn(seed, 0f, 0.05f), smokePos: seed => Spawn(seed, -0.04f, 0.13f))
         {
             CinderSpeed = new(150f, 420f), CinderRate = 4f, SmokeRate = 1.2f,
         };
     }
 
-    // Cinders and smoke leave from the bottom edge; smoke is lifted so it starts where the flames end.
+    // Cinders and smoke leave from the bottom edge; the smoke comes up out of the flames, from no one height.
     Vector2 Spawn(int seed, float liftLo, float liftHi)
     {
         Site s = _sites[(int)((uint)seed % BottomSites)];
@@ -146,14 +146,14 @@ public sealed class BurnsEffect : SceneEffect
     void FireField(FxBatch fx, in CastFrame f, float level)
     {
         float life = Sqrt(Saturate(f.Alpha));
-        float tallest = 0f;
+        float tallest = 0f, steadiest = 0f;
         for (int edge = 0; edge < 3; edge++)
         {
             int count = edge == 0 ? FxBatch.FireBottom : FxBatch.FireSide;
             int first = edge == 0 ? 0 : FxBatch.FireBottom + (edge - 1) * FxBatch.FireSide;
             for (int i = 0; i < count; i++)
             {
-                float s = (i + 0.5f) / count, sum = 0f, heat = 0f;
+                float s = (i + 0.5f) / count, sum = 0f, heat = 0f, calm = 0f;
                 foreach (ref readonly Site st in _sites.AsSpan())
                 {
                     if (st.Edge != edge) continue;
@@ -169,18 +169,21 @@ public sealed class BurnsEffect : SceneEffect
                     float flare = 1f + 0.45f * Exp(-since / 0.40f);
                     float tall = (edge == 0 ? 138f : 76f) * f.Px * st.Boost * build * puff * breath * flare * w;
                     sum += tall * tall * tall;
+                    float still = 138f * f.Px * st.Boost * build * w; calm += still * still * still;
                     heat = Max(heat, Saturate(build * 1.3f) * (0.72f + 0.28f * w) * (1f + 0.22f * Exp(-since / 0.5f)));
                 }
                 float h = sum > 0f ? Pow(sum, 1f / 3f) : 0f;
                 h *= life * (0.86f + 0.28f * Saturate(0.5f + 0.5f * Noise.Value(s * (edge == 0 ? 31f : 9f), f.Time * 0.9f + edge * 7.3f)));
                 if (edge != 0) h *= Smooth(Saturate((0.78f - s) / 0.35f));
-                fx.Fire[first + i] = new(h, heat, 0f, 0f);
+                float steady = calm > 0f ? Pow(calm, 1f / 3f) * life : 0f;
+                fx.Fire[first + i] = new(h, heat, steady, 0f);
+                if (edge == 0) steadiest = Max(steadiest, steady);
                 tallest = Max(tallest, h);
             }
         }
         if (tallest <= 2f) return;
-        fx.Full(FxScreen.Haze, 0xFFFFFFFF, Saturate(f.Alpha * f.Age), tallest * 2.3f);
-        fx.FireField(Min(1f, f.Alpha * 1.1f) * (0.92f + 0.08f * level), tallest, f.Color ?? Vector4.One, f.Color.HasValue ? 1f : 0f);
+        fx.Full(FxScreen.Haze, 0xFFFFFFFF, Saturate(f.Alpha * f.Age), steadiest * 2.9f);
+        fx.FireField(Min(1f, f.Alpha * 1.1f) * (0.92f + 0.08f * level), tallest, steadiest, f.Color ?? Vector4.One, f.Color.HasValue ? 1f : 0f);
     }
 
     // Layers outer, sites inner, so every back flame is drawn before any front one.

@@ -25,7 +25,7 @@ internal sealed unsafe class SceneCapture(IDalamudPluginInterface pi)
         if (world is { HasCamera: true })
         {
             shot.ViewProj = world.ViewProj;
-            if (world.Body is { } body) (shot.Body = new BodyPose()).CopyFrom(body);
+            if (world.Body is { } body) { (shot.Body = new BodyPose()).CopyFrom(body); shot.Loose = world.Loose?.Invoke()?.ToArray() ?? []; }
         }
         else throw new InvalidOperationException("The game's camera could not be read.");
 

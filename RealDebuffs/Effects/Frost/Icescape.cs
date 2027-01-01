@@ -24,6 +24,7 @@ internal sealed class Icescape : IRegionState
         public Vector2 Lean;
         public float Born, Left, Size, Spread, Pace, Behind, Distance;
         public int Seed;
+        public float Retry;      // no ground for it: looked for again then
     }
 
     readonly Cluster[] _ice = new Cluster[Places.Length];
@@ -73,7 +74,7 @@ internal sealed class Icescape : IRegionState
             bool feet = i >= Feet;
             if (!c.On)
             {
-                if (f.Leaving || feet && _still < 1.2f) continue;
+                if (f.Leaving || f.Age < c.Retry || feet && _still < 1.2f) continue;
                 bool first = c.Seed == 0 && !feet;
                 Raise(ref c, i, ahead, f.Age + (first ? Start + 0.20f * i : 0.05f + 0.5f * Hash01(_seed + i * 31 + _made)));
                 continue;
@@ -94,8 +95,10 @@ internal sealed class Icescape : IRegionState
         bool feet = i >= Feet;
         if (Abs(angle) < 40f && !feet) angle += (angle < 0f ? -28f : 28f) * _aura.Hurry;   // out of a runner's way
         float a = Atan2(ahead.X, ahead.Z) - (angle + HashRange(s + 1, -7f, 7f)) * PI / 180f;
-        Vector3 off = new Vector3(Sin(a), 0f, Cos(a)) * (away * HashRange(s + 2, 0.92f, 1.12f)), foot = (feet ? _aura.Root : _aura.Ahead(1f)) + off;
-        foot.Y = _aura.View.GroundAt(foot);
+        Vector3 off = new Vector3(Sin(a), 0f, Cos(a)) * (away * HashRange(s + 2, 0.92f, 1.12f)), foot = default; float? floor = null;
+        for (int k = 0; k < 4 && floor == null; k++) { foot = (feet ? _aura.Root : Vector3.Lerp(_aura.Root, _aura.Ahead(1f), 1f - k / 3f)) + off * (1f - 0.12f * k); floor = _aura.View.Solid(foot, 0.30f * size); }
+        if (floor == null) { c.Retry = _f.Age + 0.6f; return; }
+        foot.Y = floor.Value;
         Vector2 way = Vector2.Normalize(new(off.X, off.Z)), wind = new(Wind.X, Wind.Z);
         c = new()
         {

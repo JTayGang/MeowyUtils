@@ -26,6 +26,9 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PoseShare _share;
     private readonly MovementGrip _grip;
     private readonly BodyWetness _wetness;
+    private readonly ShadowCaster _shadows;
+    private readonly IFramework _framework;
+    private readonly IObjectTable _objects;
     private readonly EffectManager _effects;
     private readonly WindowSystem _windowSystem = new("RealDebuffs");
     private readonly ConfigWindow _configWindow;
@@ -63,11 +66,11 @@ public sealed class Plugin : IDalamudPlugin
 
         TooltipLanguage.Init(effects);
 
-        if (TooltipKeywordRule.Migrate(_config, effects))
+        if (TooltipKeywordRule.Migrate(_config, effects) | _config.MigrateHardcore(effects))
             SaveConfig();
 
         var catalog = new StatusCatalog(dataManager, effects, log);
-        _chatBlocker = new ChatBlocker(hooks, log);
+        _chatBlocker = new ChatBlocker(hooks, dataManager, log);
         _customStatuses = new CustomStatusWatcher(_pi, framework, objectTable, log, _config);
         _gpu = new GpuRenderer(_pi);
         _fx = new FxRenderer(_pi);
@@ -75,9 +78,12 @@ public sealed class Plugin : IDalamudPlugin
         _share = new PoseShare(pluginInterface, log);
         _grip = new MovementGrip(hooks, scanner, objectTable, framework, gameConfig, log);
         _wetness = new BodyWetness(objectTable, framework, log);
-        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, _wetness, dataManager);
+        _shadows = new ShadowCaster(_pi, hooks, _fx, log);
+        _framework = framework; _objects = objectTable;
+        _framework.Update += OnStep;
+        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, _wetness, _shadows, dataManager);
 
-        _configWindow = new ConfigWindow(_config, OnConfigEdited, _customStatuses, effects);
+        _configWindow = new ConfigWindow(_config, OnConfigEdited, _customStatuses, effects, new PoseSaver(_pi, objectTable, log), new PosePreview(_poser));
         _windowSystem.AddWindow(_configWindow);
 
         _cmd.AddHandler(CommandName, new CommandInfo(OnCommand)
@@ -97,8 +103,18 @@ public sealed class Plugin : IDalamudPlugin
         _log.Information($"RealDebuffs loaded. {effects.Count} effect(s) discovered.");
     }
 
+    /// Every step of the game's logic: keeps its camera, for the picture that is drawn from it later (ImageCamera).
+    private unsafe void OnStep(IFramework framework)
+    {
+        var control = FFXIVClientStructs.FFXIV.Client.Game.Control.Control.Instance();
+        if (control == null) return;
+        var me = _objects.LocalPlayer;
+        _effects.KeepBody(ImageCamera.Note(control->ViewProjectionMatrix, me?.Position ?? default), me?.Address ?? 0);
+    }
+
     public void Dispose()
     {
+        _framework.Update -= OnStep;
         _pi.UiBuilder.Draw -= OnDraw;
         _pi.UiBuilder.OpenConfigUi -= OnOpenConfig;
         _pi.UiBuilder.HideUi -= _share.Clear;
@@ -111,6 +127,7 @@ public sealed class Plugin : IDalamudPlugin
         _grip.Dispose();
         _wetness.Dispose();
         _poser.Dispose();
+        _shadows.Dispose();      // before what it draws with
         _gpu.Dispose();
         _fx.Dispose();
     }

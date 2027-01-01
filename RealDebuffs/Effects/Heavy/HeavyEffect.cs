@@ -65,6 +65,9 @@ public sealed class HeavyEffect : SceneEffect, IUsesWorld
     /// How far into that the last of those on the screen has dropped out of it.
     const float Fallen = 0.50f;
 
+    public override string? HardcoreNote => "The chain slows you to a walk and keeps you in a circle round its pin. Without this it breaks loose when you walk away. Your controls are left alone in combat.";
+    public override bool HardcoreNeedsWorld => true;
+
     public HeavyEffect() : base(DebuffKind.Heavy, "Heavy",
         "A heavy iron chain bursts out of the ground and shackles your ankle to the spot, weighing you down, while others are flung across the screen.",
         PaintOrder.Heavy, "Heavy",

@@ -417,6 +417,32 @@ float4 Grade(float2 px, float alpha, float desat, float blur, float3 tint, float
     return float4(col * k, k);
 }
 
+// ---- Petrification: the colour goes out of the picture in splotches. They start at the border, each at its own moment, spread and run into each other, and close in on `focus` last ----
+// grow 0..1: none to all of it. seed: where the splotches are
+float4 Colourless(float2 px, float alpha, float grow, float seed, float2 focus)
+{
+    const float Cell = 0.23;       // of the picture's height
+    float2 u = px * Screen.w;
+    // ragged like something soaking in, not round
+    float4 wide = Noise4(u * 0.42 + seed * 0.31), fine = Noise4(u * 1.75 + seed * 0.17);
+    float2 at = u + (wide.rg - 0.5) * 0.26 + (fine.rg - 0.5) * 0.085, cell = floor(at / Cell); float come = 9.0;
+    [loop] for (int gy = -2; gy <= 2; gy++)
+        [loop] for (int gx = -2; gx <= 2; gx++)
+        {
+            float2 id = cell + float2(gx, gy), r = float2(Hash(id + seed), Hash(id.yx * 1.7 + seed + 31.0)), mid = (id + 0.5 + (r - 0.5) * 0.9) * Cell, q = mid * Screen.y - focus;
+            // 0 at the border, 1 at the focus
+            q /= max(float2(q.x < 0.0 ? focus.x : Screen.x - focus.x, q.y < 0.0 ? focus.y : Screen.y - focus.y), 1.0); q *= q;
+            float deep = 1.0 - saturate(pow(dot(q * q, 1.0), 0.25)), own = Hash(id * 2.3 + seed + 7.0);
+            come = min(come, 0.04 + 0.66 * deep + 0.24 * own + length(at - mid) * lerp(0.75, 1.5, r.x));
+        }
+    come = min(come, 0.72) + (fine.b - 0.5) * 0.05;       // the last of it goes just before grow is 1
+    float gone = grow * 0.81 - come, k = smoothstep(0.0, 0.055, gone) * alpha;
+    if (k <= 0.002) return 0;
+    // no colour at all, and a little harder, as stone is; darkest along the edge of what has just turned
+    float l = Luma(Scene(px, 0.0)); l = lerp(l, l * l * (3.0 - 2.0 * saturate(l)), 0.16 * step(l, 1.0)) * (1.0 - 0.30 * exp(-gone * gone / 0.0016) * saturate((1.0 - grow) * 6.0));
+    return float4(l.xxx * k, k);
+}
+
 // ---- Windburn: what the gale does to one's own face and lashes ----
 float4 Flush(float2 px, float alpha, float gust, float sand, float3 tint, float4 d3)
 {
@@ -460,6 +486,18 @@ float4 Stale(float2 px, float alpha, float slotA, float slotB, float4 d3)
     return float4(col * k, k);
 }
 
+// ---- Vulnerability: what the pane mirrors, sheets of pale light lying slantwise across it. They slide as the camera turns, slower than the picture does ----
+float4 Glare(float2 px, float alpha, float seed, float bad)
+{
+    float2 u = (px - Screen.xy * 0.5) * Screen.w; float turn = WEye.w > 0.5 ? atan2(CamF.z, CamF.x) / 6.2831853 * 3.0 : 0.0, tip = WEye.w > 0.5 ? CamF.y * 0.35 : 0.0;      // whole turns of the noise: no seam
+    float d = dot(u, float2(0.88, 0.47)), l = dot(u, float2(-0.47, 0.88)), x = d * 0.34 + turn + tip + seed + Misc.x * 0.0016;
+    float broad = Noise4(float2(x, seed)).r, narrow = Noise4(float2(x * 3.0, seed + 0.37)).g, far = Noise4(float2(l * 0.22 + seed, d * 0.10 + turn)).b;
+    float sheet = smoothstep(0.52, 0.60, broad) * (0.55 + 0.45 * smoothstep(0.80, 0.58, broad)) + 0.55 * smoothstep(0.60, 0.66, narrow);
+    sheet *= smoothstep(0.30, 0.70, far) * lerp(0.55, 1.0, smoothstep(0.15, 0.85, length(u)));
+    float3 amb = Scene(px, 6.0); float lum = Luma(amb);
+    return float4(lerp(lum.xxx, amb, 0.5) * float3(0.97, 1.0, 1.04) * sheet * alpha * (0.10 + 0.06 * bad) + sheet * alpha * 0.0022, 0.0);
+}
+
 // The heavy styles have entry points of their own: FXC compiles (and the GPU runs) each far faster than one shader holding all.
 float4 PSLiquid(VA i) : SV_Target
 {
@@ -479,100 +517,12 @@ float4 PSLens(VA i) : SV_Target
     if (style == 1) return Concuss(px, alpha, a.z, a.w, d3, d4);
     if (style == 3) return Grade(px, alpha, a.z, a.w, Lin(c.rgb) / max(Luma(Lin(c.rgb)), 0.05), d3, d4);
     if (style == 4) return Flush(px, alpha, a.z, a.w, Lin(c.rgb), d3);
+    if (style == 6) return Colourless(px, alpha, a.z, a.w, d3.xy);
+    if (style == 7) return Glare(px, alpha, a.z, a.w);
     return Stale(px, alpha, a.z, a.w, d3);
 }
 
 // ================================================================ world passes
-
-// ---- Petrification: the body itself turned to granite, and the ground around the feet ----
-float4 Stone(float2 px, float alpha, float front, float crumble, float3 tint, float4 d3, float4 d4, float4 d5)
-{
-    float3 p;
-    if (!SurfaceAt(px, p) || WBody.w <= 0.0) return 0;
-    float3 root = WBody.xyz;
-    float tall = WBody.w;
-    float above = p.y - root.y;
-    float margin = d3.x;
-    float3 local;
-    float d = BodyDist(p, local) - margin;
-    float crustR = d3.y;
-    float flat = length(p.xz - root.xz);
-    bool ground = above < 0.05 && above > -0.45 && flat < crustR * 1.45;
-    bool body = d < 0.035 && above >= 0.022;
-    if (!ground && !body) return 0;
-
-    float3 scene = Scene(px, 0.0);
-    float lum = Luma(scene);
-    float3 n = NormalAt(px, p);
-    float3 key = KeyWorld();
-    float3 view = normalize(WEye.xyz - p);
-    float3 q = body ? local : float3(p.x, p.y * 0.2, p.z);
-
-    // how far the stone has come: up from the feet, and in from the hands
-    float ragged = (Fbm3(q * 8.0) - 0.5) * 0.26;
-    float hn = above / tall + ragged;
-    float grown, band;
-    if (body)
-    {
-        grown = smoothstep(front + 0.012, front - 0.012, hn);
-        band = exp(-pow((hn - front) / 0.032, 2.0)) * step(front, 1.25) * step(0.01, front);
-        float hands = min(length(p - d4.xyz), length(p - d5.xyz));
-        float reach = d3.z + ragged * 0.25;
-        grown = max(grown, smoothstep(reach + 0.012, reach - 0.012, hands) * step(0.005, d3.z));
-        band = max(band, exp(-pow((hands - reach) / 0.022, 2.0)) * step(0.005, d3.z) * step(front, 1.0));
-    }
-    else
-    {
-        float R = crustR * (0.62 + 0.75 * Fbm3(float3(p.xz * 4.2, 3.0)));
-        grown = smoothstep(R, R - 0.03, flat);
-        band = exp(-pow((flat - R) / 0.03, 2.0)) * 0.6;
-    }
-    if (max(grown, band) < 0.02) return 0;
-
-    float3 v = Voronoi3(q * (body ? 7.5 : 5.0) + (Fbm3(q * 15.0) - 0.5) * 0.65);
-    // as the curse lifts the shell breaks off plate by plate
-    if (v.z < crumble * 1.15) return 0;
-
-    // grain finer than a pixel only shimmers: let it fade into the base tone with distance
-    float pixel = length(p - WEye.xyz) * 2.0 / (CamR.w * Screen.y);
-    float fine = saturate(0.010 / pixel - 0.6), coarse = saturate(0.022 / pixel - 0.6);
-
-    // granite: the original's shading stays underneath, so every fold and buckle survives as carving
-    float shade = clamp(pow(max(lum, 0.0), 0.40) * 1.45, 0.34, 1.30);
-    float fb = Fbm3(q * 4.5 + 2.0);
-    float g1 = Noise3(q * 92.0), g2 = Noise3(q * 55.0 + 5.0), g3 = Noise3(q * 19.0 + 11.0);
-    float3 stone = lerp(float3(0.215, 0.218, 0.220), float3(0.420, 0.398, 0.362), smoothstep(0.28, 0.72, fb));
-    stone = lerp(stone, float3(0.62, 0.59, 0.54), smoothstep(0.70, 0.82, g1) * fine * 0.65);
-    stone = lerp(stone, float3(0.070, 0.066, 0.064), smoothstep(0.70, 0.82, g2) * coarse * 0.60);
-    stone = lerp(stone, float3(0.30, 0.215, 0.14), smoothstep(0.58, 0.85, g3) * smoothstep(0.62, 0.35, fb) * 0.55);   // iron staining
-    stone *= tint * shade;
-
-    // pitted relief bends the light
-    float3 bump = float3(Noise3(q * 34.0 + 3.0), Noise3(q * 34.0 + 17.0), Noise3(q * 34.0 + 29.0)) - 0.5;
-    float3 nb = normalize(n + bump * 0.85 * coarse);
-    float ndl = saturate(dot(nb, key) * 0.66 + 0.34);
-    stone *= 0.45 + 1.02 * ndl;
-    stone += pow(saturate(dot(reflect(-view, nb), key)), 18.0) * 0.11 * shade;
-    stone += smoothstep(0.82, 0.94, g1) * fine * pow(saturate(dot(reflect(-view, nb), key)), 6.0) * 0.35;   // mica flecks catch
-
-    // fissures: a dark split with a pale lip on the lit side
-    float wall = 1.0 - smoothstep(0.035, 0.11, v.y);
-    float open_ = smoothstep(0.34, 0.60, Noise3(q * 5.0 + 23.0));
-    stone *= 1.0 - 0.82 * wall * open_;
-    float lip = smoothstep(0.09, 0.13, v.y) * smoothstep(0.24, 0.15, v.y) * open_;
-    stone += lip * 0.12 * ndl * shade;
-    stone *= 0.90 + 0.20 * v.z;                    // each plate its own tone
-    if (!body) stone *= 0.70;
-
-    // the advancing edge blooms chalky, crusted like salt
-    float3 chalk = float3(0.62, 0.60, 0.54) * (0.30 + 0.80 * shade) * (body ? 0.80 + 0.4 * g2 * fine : 0.55);
-    stone = lerp(stone, chalk, saturate(band * (0.35 + 1.1 * smoothstep(0.35, 0.7, g3))) * (1.0 - crumble));
-    float cover = max(grown, saturate(band * 1.6 - 0.35) * 0.9);
-    if (body) cover *= smoothstep(0.035, 0.008, d);
-    else cover *= smoothstep(crustR * 1.45, crustR, flat) * (0.86 - 0.30 * smoothstep(0.3, 1.0, flat / max(crustR, 0.01)));
-    float k = saturate(cover) * alpha;
-    return float4(stone * k, k);
-}
 
 // ---- Sludge: a pool of black mire on the floor, and the same muck climbing the boots ----
 
@@ -1165,12 +1115,6 @@ float4 Pallor(float2 px, float alpha, float amount, float3 tint, float4 d3)
     return float4(col * k, k);
 }
 
-float4 PSStone(VA i) : SV_Target
-{
-    float4 a = Row(i.inst, 0);
-    if (Misc.y < 0.5 || WEye.w < 0.5) return 0;
-    return Stone(i.pos.xy * Misc.w, a.y, a.z, a.w, Lin(Row(i.inst, 2).rgb) * 1.9, Row(i.inst, 3), Row(i.inst, 4), Row(i.inst, 5));
-}
 float4 PSTar(VA i) : SV_Target
 {
     float4 a = Row(i.inst, 0);
@@ -1616,7 +1560,7 @@ float4 PSRelic(VA i) : SV_Target
     float sy = sin(d4.x), cy = cos(d4.x), sl = sin(d4.y), cl = cos(d4.y);
     float3 Z = float3(sy, 0, cy), X = float3(cy, 0, -sy), Y = float3(0, 1, 0);
     if (d5.x < 0.5) { float3 x2 = X * cl + Y * sl; Y = Y * cl - X * sl; X = x2; }
-    else { float3 z2 = Z * cl + Y * sl; Y = Y * cl - Z * sl; Z = z2; }
+    else { float3 z2 = Z * cl + Y * sl; Y = Y * cl - Z * sl; Z = z2; float sr = sin(d5.z), cr = cos(d5.z); float3 x3 = X * cr + Y * sr; Y = Y * cr - X * sr; X = x3; }     // and a skull rolls, by what is a horn's thickness
     float3 rw = RayDir(px), e = (WEye.xyz - d3.xyz) / S;
     float3 ro = float3(dot(e, X), dot(e, Y), dot(e, Z)), rd = float3(dot(rw, X), dot(rw, Y), dot(rw, Z));
     float3 mid = d5.x < 0.5 ? float3(0, 0.5, 0.62) : float3(0, 0.55, 0);
@@ -1748,8 +1692,6 @@ float4 PSCandle(VA i) : SV_Target
     if (SurfaceAt(px, sp))
     {
         far = length(sp - WEye.xyz) / R;
-        float3 g = (sp - d3.xyz) / R;                                         // its shadow, where it meets the floor
-        o.a = 0.50 * smoothstep(2.6, 1.0, length(g.xz)) * smoothstep(0.9, 0.2, abs(g.y));
     }
     float3 wax = lerp(float3(0.74, 0.60, 0.40), tint, 0.75 * c.a), melt = lerp(float3(1.0, 0.46, 0.12), tint, 0.8 * c.a);
     float glow = burn * (0.86 + 0.14 * flick), stop = far;

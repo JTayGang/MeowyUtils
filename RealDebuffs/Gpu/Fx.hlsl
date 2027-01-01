@@ -645,13 +645,13 @@ float4 PSFacet(V i) : SV_Target
     if (Misc.y > 0.5)
     {
         // behind a tilted piece the world steps sideways; near its edges the bevel bends it further
-        float2 off = tilt - outward * edge * 3.0;
-        float3 s = float3(Scene(px + off * 1.04, 0.0).r, Scene(px + off, 0.0).g, Scene(px + off * 0.96, 0.0).b);
-        s *= lerp(float3(1, 1, 1), tint * 1.2 + 0.35, 0.12 * tone);
+        float2 off = tilt - outward * edge * 5.0;
+        float3 s = float3(Scene(px + off * 1.10, 0.0).r, Scene(px + off, 0.0).g, Scene(px + off * 0.90, 0.0).b);
+        s *= lerp(float3(1, 1, 1), tint * 1.2 + 0.35, 0.03 * tone);
         a = alpha;
         rgb = s * a;
     }
-    float3 refl = Env(r) * (fres + sheen * 0.16) * alpha;
+    float3 refl = Env(r) * (fres + sheen * 0.16) * alpha * (0.12 + 0.88 * saturate(Luma(Scene(px, 5.0)) * 4.0));       // by night there is little to mirror
     rgb += refl;
     // the broken edge: a hairline that flashes on the lit side and shadows on the other
     float e = edge * saturate(alpha * 1.6);
@@ -703,7 +703,7 @@ V VSShard(uint id : SV_VertexID, uint inst : SV_InstanceID)
     o.a = float4(wn, face);
     o.b = float4(bary, B.w);
     o.c = C;
-    o.d = float4(A.z, S.x, p.z / max(th, 1e-3), 0);
+    o.d = float4(A.z, S.x, p.z / max(th, 1e-3), S.y);
     return o;
 }
 
@@ -715,7 +715,7 @@ float4 PSShard(V i) : SV_Target
     float3 r = float3(2.0 * n.z * n.x, 2.0 * n.z * n.y, 2.0 * n.z * n.z - 1.0);
     float fres = 0.04 + 0.96 * pow(1.0 - saturate(n.z), 4.0);
     float3 tint = Lin(i.c.rgb);
-    float alpha = i.b.w * i.c.a;
+    float alpha = i.b.w * i.c.a * Seen(px, i.d.w, 0.05);
     float3 through = Misc.y > 0.5 ? Scene(px - n.xy * i.d.x * 1.1, 0.0) : float3(0.06, 0.07, 0.08);
     float3 col = through * lerp(float3(0.93, 0.98, 0.95), tint + 0.35, 0.25);
     col = lerp(col, Env(r), saturate(fres + 0.06));
@@ -735,29 +735,6 @@ float4 PSShard(V i) : SV_Target
 // ---- afflictions ----
 
 float SMin(float a, float b, float k) { float h = saturate(0.5 + 0.5 * (b - a) / k); return lerp(b, a, h) - k * h * (1.0 - h); }
-
-float4 StoneSkin(float2 px, float grow, float seed, float3 tint, float alpha)
-{
-    float s = min(Screen.x, Screen.y);
-    float e = min(min(px.x, Screen.x - px.x), min(px.y, Screen.y - px.y)) / s;
-    float2 uv = px / s + seed * 0.0371;
-    float4 n = Noise4(uv * 0.8), f = Noise4(uv * 3.3);
-    float reach = e + (n.r - 0.5) * 0.15 + (f.g - 0.5) * 0.08;
-    float front = grow * 0.20 - 0.03;
-    float cover = smoothstep(front + 0.004, front - 0.004, reach);
-    float dust = smoothstep(front + 0.07, front, reach) * (1.0 - cover) * (0.4 + 0.6 * f.r) * saturate(grow * 6.0);
-    float2 warp = (f.rg - 0.5) * 0.045;                                   // ragged facets, not round pebbles
-    float c = Noise4(uv * 0.85 + warp).b;
-    float2 grad = float2(Noise4((px + float2(4, 0)) / s * 0.85 + seed * 0.0315 + warp).b - c, Noise4((px + float2(0, 4)) / s * 0.85 + seed * 0.0315 + warp).b - c);
-    float relief = saturate(0.55 + dot(grad, float2(-3.6, -5.0)) + (f.r - 0.5) * 0.60 + (n.g - 0.5) * 0.70);
-    float crack = smoothstep(0.72, 0.95, c + (f.g - 0.5) * 0.14);
-    float fresh = smoothstep(front - 0.035, front, reach);                 // the newest stone is pale
-    float3 rock = tint * (0.16 + 0.95 * relief * relief) * (1.0 - 0.72 * crack) * (1.0 + 0.9 * fresh);
-    rock *= 0.40 + 0.60 * smoothstep(0.0, 0.11, e);
-    float k = cover * alpha * 0.97;
-    float kd = dust * alpha * 0.30;
-    return float4(rock * k + tint * 0.55 * kd, k + kd * (1.0 - k));
-}
 
 float4 Drained(float2 px, float amount, float sag, float alpha)
 {
@@ -1026,10 +1003,9 @@ float4 PSScreenFx(V i) : SV_Target
             o = float4(near_ * k + (glow * 0.75 + col * 0.018) * alpha * p0 * breathe, k);
         }
     }
-    else if (style == 8)   // afflictions, by mode (p1): 0 stone creeping in, 1 strength draining, 2 a thick liquid
+    else if (style == 8)   // afflictions, by mode (p1): 1 strength draining, 2 a thick liquid
     {
         int mode = int(p1 + 0.5);
-        if (mode == 0) return StoneSkin(px, p0, i.b.x, col, alpha * i.c.a);
         if (mode == 1) return Drained(px, p0, i.b.w, alpha);
         return ThickLiquid(px, p0, i.b.x, i.b.y, i.b.z, col, alpha * i.c.a);
     }
@@ -1037,7 +1013,9 @@ float4 PSScreenFx(V i) : SV_Target
     {
         float h = max(p0, 1.0);
         float d = Screen.y - px.y;
-        float m = smoothstep(h, h * 0.6, d) * smoothstep(h * 0.30, h * 0.55, d) * alpha;   // above the flames
+        // no line above: here it reaches higher, there less, and it drifts
+        h *= 0.35 + 0.65 * Noise4(float2(px.x / 900.0 + t * 0.021, t * 0.047)).r;
+        float m = smoothstep(h, h * 0.35, d) * smoothstep(0.0, h * 0.30, d) * alpha;
         if (m < 0.004 || Misc.y < 0.5) return 0;
         float4 n = Noise4(float2(px.x / 190.0, px.y / 240.0 + t * 0.85));
         float4 f = Noise4(float2(px.x / 71.0, px.y / 90.0 + t * 1.7));
@@ -1093,14 +1071,6 @@ float4 FireWall(float d, float along, float4 prof, float unit, float intensity, 
     {
         o = FlameBody(dens, u, prof.y, n2, n3, tint.rgb, tintAmount);
     }
-    // soot rolling off the tips
-    float smoke = saturate((u - 0.55) * 2.0) * saturate((2.3 - u) * 1.1) * smoothstep(0.50, 0.95, n1.g + (n2.r - 0.5) * 0.6) * 0.34;
-    if (smoke > 0.0)
-    {
-        float3 sc = float3(0.030, 0.022, 0.020) + float3(0.10, 0.028, 0.004) * saturate(1.6 - u);
-        float k = smoke * (1.0 - o.a);
-        o += float4(sc * k, k);
-    }
     // its light on the air in front of it
     float fade = saturate(1.0 - u / 2.3);
     float light = exp(-max(d, 0.0) / (H * 0.7)) * fade * fade * 0.030;
@@ -1148,6 +1118,19 @@ float4 FireRingPixel(VPlaced i, float2 px)
     return FlameBody(dens, up, 1.0, n2, n3, i.b.rgb, i.c.z) * intensity * i.b.a;
 }
 
+// The smoke going up from the fire along the bottom: wisps that rise out of the flames and thin out on their way, at no height in particular.
+// S: how tall the fire is here without its flicker; with the flicker it would be a band that hops up and down with the flames
+float4 FireSmoke(float d, float x, float S, float unit)
+{
+    float t = Misc.x, u = d / max(S, 1.0), X = x / unit, y = d / unit;
+    if (S < 2.0 || u > 4.6) return 0;
+    float4 w = Noise4(float2(X / 900.0, y / 760.0 - t * 0.16)); X += (w.r - 0.5) * 260.0 * saturate(u * 0.5); y += (w.g - 0.5) * 120.0;
+    float4 a = Noise4(float2(X / 310.0 + 0.2, y / 820.0 - t * 0.27)), b = Noise4(float2(X / 120.0 + 0.6, y / 300.0 - t * 0.46)), c = Noise4(float2(X / 1500.0 + t * 0.012, y / 1900.0 - t * 0.07));
+    float thick = a.r * 0.62 + b.g * 0.38 + (c.r - 0.5) * 0.55, need = lerp(0.50, 0.80, saturate(u / 4.2));      // higher up only the thickest is left
+    float k = smoothstep(need, need + 0.30, thick) * smoothstep(0.15, 1.10, u) * smoothstep(4.6, 1.2, u) * 0.36;
+    return float4((float3(0.030, 0.023, 0.021) + float3(0.10, 0.028, 0.004) * saturate(1.7 - u)) * k, k);
+}
+
 float4 PSFire(V i) : SV_Target
 {
     float2 px = i.pos.xy * Misc.w;
@@ -1163,6 +1146,7 @@ float4 PSFire(V i) : SV_Target
         float4 f = FireWall(dr, db * 1.05 + 977.0, FireProfile(v, 384, 128), unit, intensity, tint, tintAmount);
         o = f + o * (1.0 - f.a);
     }
+    float4 smoke = FireSmoke(db, px.x, FireProfile(px.x * Screen.z, 0, 256).z, unit) * saturate(intensity); o += smoke * (1.0 - o.a);
     if (db < tallest * 2.3)
     {
         float4 f = FireWall(db, px.x, FireProfile(px.x * Screen.z, 0, 256), unit, intensity, tint, tintAmount);

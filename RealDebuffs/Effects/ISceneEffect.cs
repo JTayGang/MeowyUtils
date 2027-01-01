@@ -22,6 +22,14 @@ public interface ISceneEffect
     /// The materials this effect draws with, each replaceable by the user or by a status's words.
     IReadOnlyList<SwappableSlot> Slots { get; }
 
+    /// It has a half that stands in the world, apart from the one on the screen, so that either can be shown without the other.
+    bool HasWorldHalf => this is IUsesWorld;
+
+    /// What it does to the player beyond being seen, in a sentence for the settings; null: nothing. It may only while EffectScene.Hardcore says so.
+    string? HardcoreNote => null;
+    /// That is done by what stands in the world, so there is none of it without that half.
+    bool HardcoreNeedsWorld => false;
+
     /// How long the effect takes to go once its status is over. When everything is hidden (a cutscene, switched off) it goes in QuickFade however long this is.
     float FadeOutSeconds => QuickFade;
     const float QuickFade = 0.6f;
@@ -56,6 +64,9 @@ public abstract class SceneEffect : ISceneEffect
     public IReadOnlyList<string> TriggerKeywords { get; }
     public abstract IReadOnlyList<SwappableSlot> Slots { get; }
     public virtual float FadeOutSeconds => ISceneEffect.QuickFade;
+    public virtual bool HasWorldHalf => this is IUsesWorld;
+    public virtual string? HardcoreNote => null;
+    public virtual bool HardcoreNeedsWorld => false;
 
     public void Emit(EffectScene scene, Vector2 screenSize, float alpha, float time, float dt, Vector4? colorOverride) =>
         Emit(scene, _cast.Frame(screenSize, alpha, time, Min(dt, MaxStep), colorOverride));

@@ -56,6 +56,56 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
         });
     }
 
+    /// A model that is worn, whether it swings by itself (hair, tail, ears), and the bones of all the character's skeletons in the pose they were modelled in.
+    public sealed record Figure(Dictionary<string, (Vector3 At, Quaternion Turn)> Bones, Vector4[] Body, float Margin, float K);
+
+    volatile List<OutlinePart>? _outline; volatile bool _outlining; string _outlined = "";
+    /// Where the models reach beyond the body's capsules, once that is measured.
+    public IReadOnlyList<OutlinePart>? Outline => _outline;
+    public string OutlineStatus { get; private set; } = "not measured yet";
+
+    /// Has the outline measured on a worker if they wear something else than when it last was. figure is only asked for then.
+    public void LookRound(CharacterBase* character, Func<Figure?> figure)
+    {
+        if (_outlining || character == null || character->Models == null) return;
+        var paths = new List<(string Path, bool Loose)>();
+        // head, body, hands, legs, feet; rings and the like are too small to miss; then hair, face, tail or ears and what is worn on the face
+        for (int slot = 0; slot < character->SlotCount; slot++)
+        {
+            if (slot is > 4 and < 10) continue;
+            var model = character->Models[slot];
+            if (model == null || model->ModelResourceHandle == null) continue;
+            string name = model->ModelResourceHandle->ResourceHandle.FileName.ToString();
+            if (name.StartsWith('|') && name.LastIndexOf('|') is var bar and > 0) name = name[(bar + 1)..];
+            if (name.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)) paths.Add((name, slot is 10 or 12));
+        }
+        ushort race = character->GetModelType() == CharacterBase.ModelType.Human ? ((Human*)character)->RaceSexId : (ushort)0;
+        string key = race + "\n" + string.Join('\n', paths.Select(p => p.Path));
+        if (key == _outlined || paths.Count == 0 || figure() is not { } f) return;
+        _outlined = key; _outline = null; _outlining = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                _deformer ??= Read("chara/xls/boneDeformer/human.pbd") is { } pbd ? RaceDeformer.TryRead(pbd) : null;
+                var models = new List<(IReadOnlyList<ModelVertex>, bool)>();
+                foreach (var (path, loose) in paths)
+                {
+                    if (Read(path) is not { } file || !ModelFile.TryRead(file, MaxVertices, out var skin, out _)) continue;
+                    var match = RaceInName.Match(Path.GetFileName(path));
+                    if (race != 0 && match.Success && ushort.TryParse(match.Groups[1].Value, out ushort made) && made != race) _deformer?.TryReshape(skin, made, race);
+                    models.Add((skin, loose));
+                }
+                var parts = Effects.Framework.Anatomy.Outline.Measure(models, n => f.Bones.TryGetValue(n, out var b) ? b : null, f.Body, f.Margin, f.K);
+                if (parts.Count > 0) _outline = parts;
+                OutlineStatus = $"{parts.Count} parts on {parts.Select(p => p.Bone).Distinct().Count()} bones from {models.Count} of {paths.Count} models, {clock.ElapsedMilliseconds} ms";
+            }
+            catch (Exception ex) { OutlineStatus = "failed, using a guess: " + ex.GetBaseException().Message; log.Warning(ex, "RealDebuffs: the character's hair, tail and clothes could not be measured; a guess is used."); }
+            finally { _outlining = false; }
+        });
+    }
+
     byte[]? Read(string path) => Path.IsPathRooted(path) ? File.Exists(path) ? File.ReadAllBytes(path) : null : data.GetFile(path)?.Data;
 
     void Measure(List<string> paths, ushort race, float[] length, float[] girth)

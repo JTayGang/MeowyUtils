@@ -1,12 +1,13 @@
 using Dalamud.Configuration;
 using RealDebuffs.Effects;
+using RealDebuffs.Effects.Framework;
 
 namespace RealDebuffs;
 
 [Serializable]
 public class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public bool Enabled { get; set; } = true;
     public bool HideDuringCutscenes { get; set; } = true;
@@ -26,6 +27,38 @@ public class Configuration : IPluginConfiguration
     {
         if (enabled) DisabledKinds.Remove(kind);
         else         DisabledKinds.Add(kind);
+    }
+
+    /// Which half of an effect is shown, on the screen or in the world; absent means both.
+    public Dictionary<DebuffKind, Shown> ShownHalves { get; set; } = new();
+
+    public Shown ShownOf(DebuffKind kind) => ShownHalves.GetValueOrDefault(kind);
+
+    public void SetShown(DebuffKind kind, Shown shown)
+    {
+        if (shown == Shown.Both) ShownHalves.Remove(kind);
+        else                     ShownHalves[kind] = shown;
+    }
+
+    /// Effects that may do more than look (ISceneEffect.HardcoreNote): none until the user says so.
+    public HashSet<DebuffKind> HardcoreKinds { get; set; } = new();
+
+    public bool IsHardcore(DebuffKind kind) => HardcoreKinds.Contains(kind);
+
+    public void SetHardcore(DebuffKind kind, bool on)
+    {
+        if (on) HardcoreKinds.Add(kind);
+        else    HardcoreKinds.Remove(kind);
+    }
+
+    /// To version 3: one switch for all that holds the player, one for what soaks them and one for chat became one per effect.
+    public bool MigrateHardcore(IReadOnlyList<ISceneEffect> effects)
+    {
+        if (Version >= 3) return false;
+        foreach (var e in effects)
+            if (e.HardcoreNote != null) SetHardcore(e.Kind, e.Kind switch { DebuffKind.Silence => SilenceBlocksChat, DebuffKind.Sleep => false, DebuffKind.Dropsy or DebuffKind.Misery => SoakCharacter, _ => PoseCharacter && HoldMovement });
+        Version = 3;
+        return true;
     }
 
     /// Material overrides: "{Kind}.{Stroke|Particle}.{Role}" or "{Kind}.Region.{EdgeGlow|FlatFill}" to a registry name.
@@ -55,16 +88,16 @@ public class Configuration : IPluginConfiguration
     /// Version 1 only: kinds whose default rule was seeded into TooltipKeywordRules; read once by TooltipKeywordRule.Migrate.
     public HashSet<DebuffKind> SeededKinds { get; set; } = new();
 
-    /// OFF by default: actually stop outgoing chat while silenced. See ChatBlocker.cs.
+    /// Up to version 2, read once by MigrateHardcore: whether Silence stops outgoing chat.
     public bool SilenceBlocksChat { get; set; }
 
-    /// Effects that take hold of the character may pull its limbs about, on this PC only. See Posing/BodyPoser.cs.
+    /// Up to version 2, read once by MigrateHardcore: whether what takes hold of the character pulls its limbs about.
     public bool PoseCharacter { get; set; } = true;
 
-    /// What has hold of the character slows them to a walk without jumping, a chain keeps them within its reach, and lifted off the ground they cannot move, jump or turn. Never in combat. See Posing/MovementGrip.cs.
+    /// Up to version 2, read once by MigrateHardcore: whether what has hold of the character holds them back.
     public bool HoldMovement { get; set; } = true;
 
-    /// Dropsy and Misery soak the character with the game's own wet look, on this PC only. See Posing/BodyWetness.cs.
+    /// Up to version 2, read once by MigrateHardcore: whether Dropsy and Misery soak the character.
     public bool SoakCharacter { get; set; } = true;
 
     /// OFF by default: while the character is lifted or held down, show others the pose through SimpleHeels. See Posing/PoseShare.cs.

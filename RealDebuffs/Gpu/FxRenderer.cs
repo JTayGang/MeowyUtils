@@ -24,7 +24,8 @@ public sealed unsafe class FxRenderer : IDisposable
     ID3D11DeviceContext? _immediate, _deferred;
     readonly ID3D11VertexShader?[] _vs = new ID3D11VertexShader?[(int)FxPipe.Count];
     readonly ID3D11PixelShader?[] _ps = new ID3D11PixelShader?[(int)FxPipe.Count];
-    static readonly int[] Verts = { 6, 6, 6, 24, 36, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 * 3 * 2200 /* FlurryEach, Afflict.hlsl */, 6, 6 * 3 * 9000 /* DownpourEach */, 6, 6 };
+    /// Vertices to an instance; a quad unless it says otherwise.
+    static int VertsOf(FxPipe p) => p switch { FxPipe.Facet => 24, FxPipe.Shard => 36, FxPipe.Flurry => 6 * 3 * 2200 /* FlurryEach, Afflict.hlsl */, FxPipe.Downpour => 6 * 3 * 9000 /* DownpourEach */, _ => 6 };
     ID3D11VertexShader? _vsFull;
     ID3D11PixelShader? _psSoftUp, _psBlit, _psCompose, _psSnapshot;
     ID3D11Buffer? _cb, _worldCb;
@@ -103,7 +104,7 @@ public sealed unsafe class FxRenderer : IDisposable
             using var reader = new StreamReader(stream, Encoding.UTF8);
             return reader.ReadToEnd();
         }
-        string source = Embedded("Fx.hlsl") + "\n" + Embedded("Afflict.hlsl") + "\n" + Embedded("Tentacle.hlsl") + "\n" + Embedded("Flood.hlsl") + "\n" + Embedded("Chain.hlsl") + "\n" + Embedded("Rope.hlsl") + "\n" + Embedded("Shade.hlsl");
+        string source = Embedded("Fx.hlsl") + "\n" + Embedded("Afflict.hlsl") + "\n" + Embedded("Tentacle.hlsl") + "\n" + Embedded("Flood.hlsl") + "\n" + Embedded("Chain.hlsl") + "\n" + Embedded("Rope.hlsl") + "\n" + Embedded("Shade.hlsl") + "\n" + Embedded("Tar.hlsl") + "\n" + Embedded("Slime.hlsl") + "\n" + Embedded("Shatter.hlsl") + "\n" + Embedded("Stone.hlsl") + "\n" + Embedded("Volt.hlsl") + "\n" + Embedded("Gale.hlsl") + "\n" + Embedded("Lily.hlsl") + "\n" + Embedded("Curse.hlsl");
 
         ID3D11VertexShader Vs(string e) => _device.CreateVertexShader(GpuRenderer.Compile(source, e, "vs_5_0"));
         ID3D11PixelShader Ps(string e) => _device.CreatePixelShader(GpuRenderer.Compile(source, e, "ps_5_0"));
@@ -119,14 +120,20 @@ public sealed unsafe class FxRenderer : IDisposable
             (FxPipe.Snow, "VSAfflict", "PSSnow"), (FxPipe.Ice, "VSAfflict", "PSIce"), (FxPipe.Flesh, "VSAfflict", "PSFlesh"), (FxPipe.Burrow, "VSAfflict", "PSBurrow"),
             (FxPipe.Flurry, "VSFlurry", "PSFlurry"), (FxPipe.Drench, "VSAfflict", "PSDrench"), (FxPipe.Downpour, "VSDownpour", "PSDownpour"),
             (FxPipe.Shackle, "VSAfflict", "PSShackle"), (FxPipe.Shade, "VSAfflict", "PSShade"),
+            (FxPipe.Gel, "VSAfflict", "PSGel"), (FxPipe.Ooze, "VSAfflict", "PSOoze"), (FxPipe.Pitch, "VSAfflict", "PSPitch"), (FxPipe.Shatter, "VSAfflict", "PSShatter"),
+            (FxPipe.Bolt, "VSAfflict", "PSBolt"), (FxPipe.Gale, "VSAfflict", "PSGale"), (FxPipe.Lily, "VSAfflict", "PSLily"), (FxPipe.Curse, "VSAfflict", "PSCurse"),
         };
         foreach (var (pipe, vs, ps) in pipes) { _vs[(int)pipe] = Vs(vs); _ps[(int)pipe] = Ps(ps); }
         _vsFull = Vs("VSFxFull");
         _vsArm = Vs("VSTentacle"); _vsCup = Vs("VSCup"); _psArm = Ps("PSTentacle");
+        _vsTar = Vs("VSTar"); _psTar = Ps("PSTarMesh");
         _vsFlood = Vs("VSFlood"); _psFlood = Ps("PSFloodMesh"); _vsStream = Vs("VSStream"); _psStream = Ps("PSStream");
         _vsCrown = Vs("VSCrown"); _psCrown = Ps("PSCrown"); _vsDroplet = Vs("VSDroplet"); _psDroplet = Ps("PSDroplet");
         _vsIron[0] = Vs("VSLink"); _vsIron[1] = Vs("VSCuff"); _vsIron[2] = Vs("VSStake"); _psIron = Ps("PSIron");
         _vsCord = Vs("VSCord"); _vsFuzz = Vs("VSFuzz"); _psCord = Ps("PSCord");
+        string casting = "#define CASTING 1\n" + source + "\n" + Embedded("Cast.hlsl");
+        for (int i = 0; i < _vsCast.Length; i++) _vsCast[i] = _device.CreateVertexShader(GpuRenderer.Compile(casting, "VSCast" + (CastMesh)i, "vs_5_0"));
+        _psCast = _device.CreatePixelShader(GpuRenderer.Compile(casting, "PSCast", "ps_5_0"));
         _psSoftUp = Ps("PSSoftUp"); _psBlit = Ps("PSBlit"); _psCompose = Ps("PSCompose"); _psSnapshot = Ps("PSSnapshot");
 
         _cb = _device.CreateBuffer(new BufferDescription(FrameBytes, BindFlags.ConstantBuffer));
@@ -212,6 +219,106 @@ public sealed unsafe class FxRenderer : IDisposable
     ID3D11Buffer? _floodIndex, _streamIndex, _crownIndex, _dropIndex;
     ID3D11Texture2D? _waterGrid;
     ID3D11ShaderResourceView? _waterGridSrv;
+    // the tar's (Tar.hlsl), a sheet of the same size
+    ID3D11VertexShader? _vsTar;
+    ID3D11PixelShader? _psTar;
+    ID3D11Texture2D? _tarGrid;
+    ID3D11ShaderResourceView? _tarGridSrv;
+
+    // ---- the same meshes as the sun sees them, drawn into the game's shadow maps in the frame after (Cast.hlsl, SunShadows.cs, ShadowCaster.cs) ----
+
+    enum CastMesh : byte { Arm, Cup, Link, Cuff, Stake, Cord, Shape }
+    readonly record struct Caster(CastMesh Mesh, int First, int Count, bool Faint, int Index);
+    readonly ID3D11VertexShader?[] _vsCast = new ID3D11VertexShader?[7];
+    ID3D11PixelShader? _psCast;
+    // stand-ins for what has no mesh (FxShapes.cs, Cast.hlsl)
+    const int ShapeRings = 9, ShapeSectors = 8, ShapeRows = FxBatch.MostShapes * FxBatch.ShapeTexels / Wide;
+    ID3D11Texture2D? _shapes;
+    ID3D11ShaderResourceView? _shapesSrv;
+    ID3D11Buffer? _shapeIndex;
+    readonly Vector4[] _shapeData = new Vector4[ShapeRows * Wide];
+    readonly List<Caster> _casters = new(48);
+    float _castTime;
+    volatile int _castAge = 99;
+
+    /// Whether the last frame had anything in the world, solid or not: also the camera that it is laid over the game's picture with is measured where the shadows are cast (ImageCamera). Run out after a few frames of the game without a new picture of ours, so that a shadow never outlives what casts it.
+    public bool HasCasters => _worldly && _castAge <= 3;
+    volatile bool _worldly;
+    public void CastDone() => _castAge++;
+    /// Whether any of it casts a shadow, and a ball that all of that is in.
+    public bool HasSolid => _solid && _castAge <= 3;
+    volatile bool _solid;
+    public (Vector3 Centre, float Reach) CastBounds { get; private set; }
+
+    /// Which step's body the picture shows is measured with the depth that is read here (BodyAge).
+    internal BodyAge? Age;
+    DepthProbe? _probe;
+
+    /// Remembers what this frame drew in the world; FleshData stays on the GPU until the next.
+    void KeepCasters(float time)
+    {
+        _casters.Clear(); _castTime = time; _castAge = 0; _worldly = Batch.Shadows && Batch.UsesWorld;
+        if (!Batch.Shadows) return;
+        int solid = Batch.Solid.Count, fine = Batch.Fine.Count;
+        if (solid + fine > 0)
+        {
+            if (_shapes == null)
+            {
+                _shapes = _device!.CreateTexture2D(Format.R32G32B32A32_Float, Wide, ShapeRows, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+                _shapesSrv = _device.CreateShaderResourceView(_shapes); _shapeIndex = Grid(ShapeRings, ShapeSectors);
+            }
+            Batch.Solid.CopyTo(_shapeData); Batch.Fine.CopyTo(_shapeData, solid); WriteTo(_shapes, _shapeData, 0, solid + fine);
+            if (solid > 0) _casters.Add(new(CastMesh.Shape, 0, solid / FxBatch.ShapeTexels, true, 0));
+            if (fine > 0) _casters.Add(new(CastMesh.Shape, solid, fine / FxBatch.ShapeTexels, true, 1));
+        }
+        if (_fleshData == null || Batch.FleshUsed == 0) return;
+        foreach (var arm in Batch.Arms) { Add(CastMesh.Arm, arm.First, 1, 0); if (arm.Cups > 0) Add(CastMesh.Cup, arm.First, arm.Cups, 0); }
+        foreach (var iron in Batch.Irons) Add((CastMesh)((int)CastMesh.Link + (int)iron.Kind), iron.First, iron.Count, iron.Kind == FxBatch.IronKind.Link ? 3 : (int)iron.Kind);
+        foreach (var cord in Batch.Cords) Add(CastMesh.Cord, cord.First, 1, cord.Long ? 0 : 2);
+        void Add(CastMesh mesh, int first, int count, int index)
+        {
+            float alpha = Batch.FleshData[first + 1].X;
+            if (count <= 0 || Batch.FleshData[first].Z > 0.5f || alpha < 0.04f) return;       // Z: hangs over the screen
+            _casters.Add(new(mesh, first, count, alpha < 0.97f, index));
+        }
+    }
+
+    /// The ball round all that casts. Irons and crystals are noted by their middles or feet, hence a yalm to spare.
+    (Vector3, float) Around()
+    {
+        Vector3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        void Take(Vector4 p) { var at = new Vector3(p.X, p.Y, p.Z); lo = Vector3.Min(lo, at); hi = Vector3.Max(hi, at); }
+        var data = Batch.FleshData; if (!_solid) return default;
+        foreach (var list in (List<Vector4>[])[Batch.Solid, Batch.Fine]) for (int i = 0; i < list.Count; i += FxBatch.ShapeTexels) { Take(list[i]); if (list[i + 3].Y > 0.5f) Take(list[i] + new Vector4(0f, list[i].W, 0f, 0f)); else Take(list[i + 1]); }
+        foreach (var c in _casters)
+        {
+            if (c.Mesh is CastMesh.Cup or CastMesh.Shape) continue;
+            int stride = c.Mesh == CastMesh.Arm ? 2 : c.Mesh == CastMesh.Cord ? 3 : 4, n = stride == 4 ? c.Count : (int)data[c.First].X;
+            for (int i = 0; i < n; i++) Take(data[c.First + 4 + stride * i]);
+        }
+        return lo.X > hi.X ? default : ((lo + hi) * 0.5f, Vector3.Distance(lo, hi) * 0.5f + 1f);
+    }
+
+    /// Draws them into one cascade, or one tile of a lamp's map (SunShadows.Casters).
+    public void Cast(ID3D11DeviceContext ctx, int cascade)
+    {
+        ctx.VSSetConstantBuffer(0, _cb); ctx.VSSetConstantBuffer(1, _worldCb);
+        ctx.VSSetShaderResource(1, _noiseSrv!); ctx.VSSetSampler(0, _wrap); ctx.VSSetSampler(1, _clamp);
+        foreach (var c in _casters)
+        {
+            bool shape = c.Mesh == CastMesh.Shape;
+            if ((c.Mesh == CastMesh.Cup || shape && c.Index == 1) && cascade > 0 || shape && cascade > 3) continue;       // too small for the wider ones
+            var (index, quads) = c.Mesh switch
+            {
+                CastMesh.Arm => (_armCoarse, ArmRings * ArmSectors / 4), CastMesh.Cup => (_cupCoarse, (CoarseCup.Length - 1) * CupSectors / 2),
+                CastMesh.Cord => (_cordIndex[c.Index], CordQuads[c.Index]), CastMesh.Shape => (_shapeIndex, ShapeRings * ShapeSectors), _ => (_ironIndex[c.Index], IronQuads[c.Index]),
+            };
+            if (index == null) continue;
+            Frame(ctx, _castTime, default, false, c.First, 1f); ctx.VSSetShaderResource(11, (shape ? _shapesSrv : _fleshDataSrv)!);
+            ctx.VSSetShader(_vsCast[(int)c.Mesh]); ctx.PSSetShader(c.Faint ? _psCast : null); ctx.IASetIndexBuffer(index, Format.R16_UInt, 0);
+            ctx.DrawIndexedInstanced((uint)quads * 6, (uint)c.Count, 0, 0, 0);
+        }
+    }
 
     ID3D11Buffer Grid(int rings, int sectors) => Grid(Enumerable.Range(0, rings + 1).ToArray(), sectors, 1);
 
@@ -234,7 +341,7 @@ public sealed unsafe class FxRenderer : IDisposable
     /// Sends the frame's arms and water up, making what they need on first use; false when there are none.
     bool PrepareFlesh()
     {
-        bool meshes = Batch.Arms.Count > 0 || Batch.Irons.Count > 0 || Batch.Cords.Count > 0 || Batch.HasWater;
+        bool meshes = Batch.Arms.Count > 0 || Batch.Irons.Count > 0 || Batch.Cords.Count > 0 || Batch.HasWater || Batch.HasTar;
         if (!meshes)
         {
             if (_flesh != null && ++_fleshIdle > FleshIdle) ReleaseFlesh();
@@ -280,9 +387,20 @@ public sealed unsafe class FxRenderer : IDisposable
             {
                 _waterGrid = _device!.CreateTexture2D(Format.R32G32B32A32_Float, side, side, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
                 _waterGridSrv = _device.CreateShaderResourceView(_waterGrid);
-                _floodIndex = Grid(FloodRings, FloodRings); _streamIndex = Grid(StreamRings, StreamSectors); _crownIndex = Grid(CrownRings, CrownSectors); _dropIndex = Grid(DropRings, DropSectors);
+                _floodIndex ??= Grid(FloodRings, FloodRings); _streamIndex = Grid(StreamRings, StreamSectors); _crownIndex = Grid(CrownRings, CrownSectors); _dropIndex = Grid(DropRings, DropSectors);
             }
             fixed (Vector4* p = Batch.WaterGrid) _immediate!.UpdateSubresource(_waterGrid, 0u, null, (IntPtr)p, side * 16u, 0u);
+        }
+        if (Batch.HasTar)
+        {
+            const int side = FxBatch.WaterSide;
+            if (_tarGrid == null)
+            {
+                _tarGrid = _device!.CreateTexture2D(Format.R32G32B32A32_Float, side, side, arraySize: 1, mipLevels: 1, initialData: null, bindFlags: BindFlags.ShaderResource, usage: ResourceUsage.Default);
+                _tarGridSrv = _device.CreateShaderResourceView(_tarGrid);
+                _floodIndex ??= Grid(FloodRings, FloodRings);
+            }
+            fixed (Vector4* p = Batch.TarGrid) _immediate!.UpdateSubresource(_tarGrid, 0u, null, (IntPtr)p, side * 16u, 0u);
         }
         return true;
     }
@@ -322,6 +440,12 @@ public sealed unsafe class FxRenderer : IDisposable
             int mesh = cord.Long ? 0 : cord.Round ? 1 : 2;
             Mesh(_vsCord, _psCord, _cordIndex[mesh], CordQuads[mesh], cord.First, 1);
             Mesh(_vsFuzz, _psCord, _cordIndex[3], CordQuads[3], cord.First, cord.Hairs);
+        }
+        if (Batch.HasTar && Batch.TarOver == over)
+        {
+            ctx.OMSetBlendState(_over);
+            ctx.VSSetShaderResource(14, _tarGridSrv!); ctx.PSSetShaderResource(14, _tarGridSrv!); ctx.VSSetSampler(1, _clamp);
+            Mesh(_vsTar, _psTar, _floodIndex, FloodRings * FloodRings, Batch.TarFirst, 1);
         }
         if (Batch.HasWater && Batch.WaterOver == over)
         {
@@ -410,6 +534,8 @@ public sealed unsafe class FxRenderer : IDisposable
             bool timed = !_timers[slot].pending && _timers[slot].disjoint != null;
             if (timed) { _immediate!.Begin(_timers[slot].disjoint); _immediate.End(_timers[slot].start); }
             Draw(time, keyLight, beneath);
+            KeepCasters(time);
+            _solid = _casters.Count > 0; CastBounds = Around();
             if (timed) { _immediate!.End(_timers[slot].end); _immediate.End(_timers[slot].disjoint); _timers[slot].pending = true; _timer = (slot + 1) % _timers.Length; }
         }
         catch (Exception ex) { Fail(ex); }
@@ -447,6 +573,7 @@ public sealed unsafe class FxRenderer : IDisposable
         {
             uint dw = 0, dh = 0;
             if (_depth!.TryDepth(_device!, out var view, out dw, out dh)) _depthSrv = view;
+            if (Age != null && _depthSrv != null) { _probe ??= new(_device!); _probe.Collect(imm, Age); _probe.Take(ctx, Age, _depthSrv, dw, dh); }
             b.WorldData[9] = new(dw, dh, _depthSrv != null ? 1f : 0f, b.WorldData[9].W);
             fixed (Vector4* p = b.WorldData) imm.UpdateSubresource(_worldCb!, 0u, null, (IntPtr)p, 0u, 0u);
         }
@@ -526,8 +653,9 @@ public sealed unsafe class FxRenderer : IDisposable
             ctx.PSSetShaderResource(2, (scene ? world : null)!);
             if (flesh)
             {
-                ctx.PSSetShaderResource(11, _fleshDataSrv!);   // the burrows read the arms for their shadows
-                bool any = b.HasWater && b.WaterOver == (layer == 1);
+                ctx.PSSetShaderResource(11, _fleshDataSrv!);
+                if (b.HasTar) ctx.PSSetShaderResource(14, _tarGridSrv!);      // what stands in the tar is melted into it
+                bool any = b.HasWater && b.WaterOver == (layer == 1) || b.HasTar && b.TarOver == (layer == 1);
                 foreach (var arm in b.Arms) any |= arm.Over == (layer == 1);
                 foreach (var iron in b.Irons) any |= iron.Over == (layer == 1);
                 foreach (var cord in b.Cords) any |= cord.Over == (layer == 1);
@@ -575,7 +703,7 @@ public sealed unsafe class FxRenderer : IDisposable
                 Frame(ctx, time, keyLight, scene, first + run.First, layoutPerTarget);
                 ctx.VSSetShader(_vs[pipe]);
                 ctx.PSSetShader(_ps[pipe]);
-                ctx.DrawInstanced((uint)Verts[pipe], (uint)run.Count, 0, 0);
+                ctx.DrawInstanced((uint)VertsOf(run.Pipe), (uint)run.Count, 0, 0);
             }
         }
     }
@@ -653,6 +781,7 @@ public sealed unsafe class FxRenderer : IDisposable
     void Release()
     {
         ReleaseTargets(); ReleaseScene();
+        _casters.Clear(); for (int i = 0; i < _vsCast.Length; i++) Drop(ref _vsCast[i]); Drop(ref _psCast); Drop(ref _shapesSrv); Drop(ref _shapes); Drop(ref _shapeIndex);
         Drop(ref _vsArm); Drop(ref _vsCup); Drop(ref _psArm); Drop(ref _armIndex); Drop(ref _cupIndex); Drop(ref _armCoarse); Drop(ref _cupCoarse); Drop(ref _fleshDataSrv); Drop(ref _fleshData); Drop(ref _nearer); Drop(ref _noDepth);
         for (int i = 0; i < _vsIron.Length; i++) Drop(ref _vsIron[i]);
         for (int i = 0; i < _ironIndex.Length; i++) Drop(ref _ironIndex[i]);
@@ -660,9 +789,10 @@ public sealed unsafe class FxRenderer : IDisposable
         for (int i = 0; i < _cordIndex.Length; i++) Drop(ref _cordIndex[i]);
         Drop(ref _vsFlood); Drop(ref _psFlood); Drop(ref _vsStream); Drop(ref _psStream); Drop(ref _vsCrown); Drop(ref _psCrown); Drop(ref _vsDroplet); Drop(ref _psDroplet);
         Drop(ref _floodIndex); Drop(ref _streamIndex); Drop(ref _crownIndex); Drop(ref _dropIndex); Drop(ref _waterGridSrv); Drop(ref _waterGrid);
+        Drop(ref _vsTar); Drop(ref _psTar); Drop(ref _tarGridSrv); Drop(ref _tarGrid);
         for (int i = 0; i < _vs.Length; i++) { Drop(ref _vs[i]); Drop(ref _ps[i]); }
         Drop(ref _vsFull); Drop(ref _psSoftUp); Drop(ref _psBlit); Drop(ref _psCompose); Drop(ref _psSnapshot);
-        _depth?.Dispose(); _depth = null; _depthSrv = null;
+        _depth?.Dispose(); _depth = null; _depthSrv = null; _probe?.Dispose(); _probe = null;
         Drop(ref _worldCb);
         Drop(ref _cb); Drop(ref _wrap); Drop(ref _clamp); Drop(ref _over); Drop(ref _straight); Drop(ref _opaque); Drop(ref _raster);
         Drop(ref _instSrv); Drop(ref _inst); Drop(ref _noiseSrv); Drop(ref _noise); Drop(ref _frostSrv); Drop(ref _frostTex); _frostBaked = null;

@@ -130,7 +130,7 @@ public sealed class FrostEffect : SceneEffect, IUsesWorld
             _mist.Stream(f.Time, f.Dt, (0.30f, 0.75f), new ParticleSpawn(_mistPos, _mistVel, (3.5f, 5.5f), (70f * f.Px, 140f * f.Px)));
         }
         int firstPuff = scene.Particles.Count;
-        _mist.Emit(scene, f.Time, new ParticleStyle(PrimitiveRole.Mist, onGlass * Saturate(f.Age * 0.6f), f.Color));
+        if (scene.Shown != Shown.World) _mist.Emit(scene, f.Time, new ParticleStyle(PrimitiveRole.Mist, onGlass * Saturate(f.Age * 0.6f), f.Color));
         _cold.Intensity = 0.55f * onGlass * Smooth(Saturate((f.Age - 0.6f) / 3f)); _cold.Wind = _aura.On ? _ice.Wind * 0.5f : new(_windDir.X * 0.5f, 0f, 0.15f); _cold.Seed = (f.Seed & 1023) * 0.0137f;
         foreach (ref var puff in System.Runtime.InteropServices.CollectionsMarshal.AsSpan(scene.Particles)[firstPuff..]) puff.Volume = _cold;
 

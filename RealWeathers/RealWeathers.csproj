@@ -3,7 +3,7 @@
     <!-- Let Dalamud.NET.Sdk resolve game references and select its current target framework. -->
     <Authors>Meowmeowmeow Cat</Authors>
     <Company>Meowmeowmeow Cat</Company>
-    <Version>1.0.0.0</Version>
+    <Version>1.1.1.0</Version>
     <Description>Gives FFXIV's weather natural variety: the same forecast, never quite the same sky.</Description>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

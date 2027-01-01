@@ -13,6 +13,8 @@ public static class Snowy
             { Snow = 0.95f, SnowSize = 0.9f, SnowFall = 1.5f, Wind = 5.5f, Gust = 0.9f, Spells = 0.95f, Haze = 0.020f, HazePatch = 0.8f, Cloud = 0.8f, CloudDark = 0.15f, Drain = 0.18f, Warm = -0.28f, Cover = 0.45f }),
         new("snow.wet", WeatherKind.Snow, "Wet snow", "Snow turning to rain on the way down; slush underfoot.", 12f, new()
             { Rain = 0.35f, RainSize = 0.8f, RainFall = 7f, Snow = 0.55f, SnowSize = 1.1f, SnowFall = 2.4f, Wind = 1.6f, Haze = 0.010f, Cloud = 0.9f, CloudDark = 0.25f, Dim = 0.10f, Drain = 0.30f, Warm = -0.30f, Wet = 0.8f, Cover = 0.22f, Glass = 0.4f }),
+        new("snow.sunlit", WeatherKind.Snow, "Sunlit snow", "Flakes lit gold out of a broken sky, and blue shadows crossing the drifts.", 8f, new()
+            { Snow = 0.38f, SnowSize = 1.2f, SnowFall = 0.95f, Wind = 1.1f, Gust = 0.5f, Spells = 0.6f, Haze = 0.0030f, HazeR = 1.08f, HazeG = 1.02f, HazeB = 0.95f, Cloud = 0.45f, CloudDark = 0.08f, Warm = 0.16f, Shafts = 0.5f, Shade = 0.7f, Ring = 0.3f, Cover = 0.55f }) { Hours = Hours.Day },
     ];
 
     public static readonly Variant[] Blizzards =

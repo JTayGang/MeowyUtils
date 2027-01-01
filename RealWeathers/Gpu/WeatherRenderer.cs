@@ -23,7 +23,7 @@ public interface IFrameSource
 public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFolder) : IDisposable
 {
     // name, motes to a box (three boxes), in the shader's order
-    static readonly (string Name, int Each)[] Motes = [("rain", 15000), ("snow", 9000), ("hail", 1800), ("dust", 9000), ("leaves", 700), ("pollen", 1300), ("fireflies", 512)];
+    static readonly (string Name, int Each)[] Motes = [("rain", 15000), ("snow", 9000), ("hail", 1800), ("dust", 9000), ("leaves", 700), ("pollen", 1300), ("fireflies", 512), ("petals", 1400), ("eaves", 4608)];
     const int RoofSide = ShelterMap.Side;
 
     ID3D11Device? _device;
@@ -101,7 +101,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
         c.VSSetShader(_vsFull); c.PSSetShader(_psWorld); c.Draw(3, 0);
 
         // how thick each falls, where Conductor put it
-        ReadOnlySpan<float> thick = [d[17].X, d[20].X, d[21].X, d[21].Z, d[21].W, d[28].Z, d[28].W];
+        ReadOnlySpan<float> thick = [d[17].X, d[20].X, d[21].X, d[21].Z, d[21].W, d[28].Z, d[28].W, d[32].X, d[27].X > 0.05f ? 1f : 0f];
         c.OMSetBlendState(_over); c.VSSetShader(_vsMote); c.PSSetShader(_psMote);
         for (int kind = 0; kind < Motes.Length; kind++)
         {

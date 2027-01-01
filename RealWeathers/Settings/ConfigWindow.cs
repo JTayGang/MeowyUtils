@@ -27,6 +27,7 @@ internal sealed class ConfigWindow : Window
         if (!ImGui.BeginTabBar("##RealWeathersTabs")) return;
         bool changed = false;
         if (ImGui.BeginTabItem("Weathers")) { changed |= DrawWeathers(); ImGui.EndTabItem(); }
+        if (ImGui.BeginTabItem("Sound")) { changed |= DrawSound(); ImGui.EndTabItem(); }
         if (ImGui.BeginTabItem("Settings")) { changed |= DrawSettings(); ImGui.EndTabItem(); }
         ImGui.EndTabBar();
         if (changed) _save();
@@ -105,6 +106,34 @@ internal sealed class ConfigWindow : Window
         if (v.Only.Length > 0) s += "\nOnly in zones that are " + string.Join(" or ", v.Only.Select(b => b.ToString().ToLowerInvariant())) + ".";
         if (v.Hours != Hours.Any) s += v.Hours == Hours.Day ? "\nNot from midnight to 8 in the morning." : "\nNot from 8 in the morning to 4 in the afternoon.";
         return s;
+    }
+
+    bool DrawSound()
+    {
+        bool changed = false, on = _config.Sound;
+        if (ImGui.Checkbox("Weather sounds", ref on)) { _config.Sound = on; changed = true; }
+        ImGui.TextDisabled("Made as you listen, from the same gusts, drops and lightning you see.");
+        ImGui.Spacing();
+        bool Slide(string label, float value, Action<float> set, string about)
+        {
+            float percent = value * 100f;
+            ImGui.SetNextItemWidth(220);
+            bool hit = ImGui.SliderFloat(label, ref percent, 0f, 100f, "%.0f%%");
+            if (hit) set(Math.Clamp(percent / 100f, 0f, 1f));
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(about);
+            return hit;
+        }
+        ImGui.BeginDisabled(!on);
+        changed |= Slide("Volume", _config.Volume, v => _config.Volume = v, "On top of the game's own master and ambient volume.");
+        ImGui.Separator();
+        changed |= Slide("Rain and hail", _config.RainSound, v => _config.RainSound = v, "Also the drumming on a roof over you, and dripping afterwards.");
+        changed |= Slide("Wind", _config.WindSound, v => _config.WindSound = v, "Also rustling leaves, hissing sand and the hush of snow.");
+        changed |= Slide("Thunder", _config.ThunderSound, v => _config.ThunderSound = v, "It follows the flash by as long as sound takes to arrive.");
+        changed |= Slide("Insects", _config.LifeSound, v => _config.LifeSound = v, "Crickets on firefly nights, cicadas in the heat.");
+        ImGui.EndDisabled();
+        ImGui.Spacing();
+        ImGui.TextWrapped("The game's sound settings count here too: mute it, or its ambient sounds, and this is silent. In the background it plays only if the game does.");
+        return changed;
     }
 
     bool DrawSettings()

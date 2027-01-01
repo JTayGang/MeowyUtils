@@ -22,6 +22,14 @@ public class Configuration : IPluginConfiguration
     /// Drops on the lens, 0 to 1.
     public float LensDrops { get; set; } = 0.6f;
 
+    /// Weather is heard as well as seen. Volumes 0 to 1, on top of the game's own master and ambient volume.
+    public bool Sound { get; set; } = true;
+    public float Volume { get; set; } = 0.5f;
+    public float RainSound { get; set; } = 1f;
+    public float WindSound { get; set; } = 1f;
+    public float ThunderSound { get; set; } = 1f;
+    public float LifeSound { get; set; } = 1f;
+
     /// Weathers that are always left as the game made them.
     public HashSet<WeatherKind> DisabledKinds { get; set; } = new();
     /// Percent by Variant.Id, where it differs from the variation's own default.

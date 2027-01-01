@@ -22,6 +22,8 @@ public static class Misty
         new("gloom.creeping", WeatherKind.Gloom, "Creeping mist", "A grey mist crawling along the ground.", 24f, new()
             { Wind = 0.9f, Haze = 0.045f, HazeFrom = 3f, HazeR = 0.88f, HazeG = 0.92f, HazeLow = 0.95f, HazePatch = 0.95f, Cloud = 0.7f, CloudDark = 0.55f, Dim = 0.18f, Drain = 0.30f, Warm = -0.12f }),
         new("gloom.silentstorm", WeatherKind.Gloom, "Silent storm", "Lightning without rain, deep in black cloud.", 20f, new()
-            { Wind = 2.4f, Gust = 0.7f, Haze = 0.007f, HazeR = 0.86f, HazeG = 0.88f, Cloud = 1f, CloudDark = 0.95f, Dim = 0.32f, Drain = 0.32f, Warm = -0.2f, Strikes = 3f, Near = 0.3f }),
+            { Wind = 2.4f, Gust = 0.7f, Haze = 0.007f, HazeR = 0.86f, HazeG = 0.88f, Cloud = 1f, CloudDark = 0.95f, Dim = 0.32f, Drain = 0.32f, Warm = -0.2f, Strikes = 3f, Near = 0.3f, Crawl = 0.6f, Billow = 0.6f }),
+        new("gloom.weeping", WeatherKind.Gloom, "Weeping sky", "A thin dark rain that makes no promise of ending.", 10f, new()
+            { Rain = 0.4f, RainSize = 0.7f, RainFall = 5.6f, Wind = 0.6f, Gust = 0.3f, Spells = 0.3f, Haze = 0.012f, HazeR = 0.86f, HazeG = 0.88f, HazeB = 0.96f, HazePatch = 0.5f, Cloud = 1f, CloudDark = 0.75f, Billow = 0.3f, Dim = 0.28f, Drain = 0.44f, Warm = -0.2f, Wet = 0.75f, Glass = 0.3f }),
     ];
 }

@@ -33,6 +33,12 @@ public struct Atmosphere
     public float Dust, Leaves, Pollen, Fireflies;
     /// Heat rising from the ground, shafts of sunlight, a rainbow opposite the sun.
     public float Shimmer, Shafts, Rainbow;
+    /// Petals on the air; shadows of cloud crossing the ground; cloud that hangs in pouches; a whirl of dust wandering about.
+    public float Petals, Shade, Billow, Whirl;
+    /// What a clear sky may show: northern lights, shooting stars, a ring of ice light round the sun or moon.
+    public float Aurora, Meteors, Ring;
+    /// How much of the lightning runs through the cloud and never comes down 0..1.
+    public float Crawl;
     /// Drops on the lens, before the player's setting for them.
     public float Glass;
 
@@ -57,7 +63,26 @@ public struct Atmosphere
         return most;
     }
 
+    /// The same weather as it comes this once: a little heavier or lighter, windier or stiller, darker or paler. No two visits are alike, and the same seed is always the same.
+    /// What a weather does not have it does not get, and no amount passes 1.
+    public static Atmosphere Once(Atmosphere a, int seed)
+    {
+        float Of(int n, float least, float most) => least + (most - least) * Forecast.Unit(seed, n, 77);
+        static float Part(float v, float by) => Min(v * by, Max(v, 1f));
+        float force = Of(0, 0.82f, 1.14f), air = Of(1, 0.72f, 1.25f);        // what belongs together goes together
+        a.Rain = Part(a.Rain, force * Of(2, 0.92f, 1.08f)); a.Snow = Part(a.Snow, force * Of(3, 0.92f, 1.08f)); a.Hail = Part(a.Hail, force * Of(4, 0.8f, 1.2f));
+        a.RainSize *= Of(5, 0.86f, 1.16f); a.RainFall *= Of(6, 0.93f, 1.08f); a.SnowSize *= Of(7, 0.82f, 1.22f); a.SnowFall *= Of(8, 0.85f, 1.2f);
+        a.Wind *= Of(9, 0.72f, 1.22f); a.Gust = Part(a.Gust, Of(10, 0.8f, 1.2f)); a.Spells = Part(a.Spells, Of(11, 0.7f, 1.25f)); a.Sheets = Part(a.Sheets, Of(12, 0.75f, 1.2f));
+        a.Haze *= air; a.HazeFrom *= Of(13, 0.85f, 1.25f); a.HazePatch = Part(a.HazePatch, Of(14, 0.7f, 1.2f));
+        a.CloudDark = Part(a.CloudDark, Of(15, 0.82f, 1.12f)); a.Dim *= Of(16, 0.85f, 1.12f); a.Warm *= Of(17, 0.8f, 1.2f); if (a.Cloud < 0.9f) a.Cloud *= Of(18, 0.82f, 1.1f);
+        a.Strikes *= Of(19, 0.6f, 1.5f); a.Near = Part(a.Near, Of(20, 0.7f, 1.25f)); a.Crawl = Part(a.Crawl, Of(21, 0.7f, 1.3f));
+        a.Dust = Part(a.Dust, Of(22, 0.8f, 1.15f)); a.Leaves = Part(a.Leaves, Of(23, 0.6f, 1.25f)); a.Petals = Part(a.Petals, Of(24, 0.65f, 1.25f)); a.Pollen = Part(a.Pollen, Of(25, 0.7f, 1.2f)); a.Fireflies = Part(a.Fireflies, Of(26, 0.6f, 1.3f));
+        a.Shafts = Part(a.Shafts, Of(27, 0.75f, 1.15f)); a.Shade = Part(a.Shade, Of(28, 0.75f, 1.2f)); a.Aurora = Part(a.Aurora, Of(29, 0.55f, 1.3f)); a.Meteors = Part(a.Meteors, Of(30, 0.5f, 1.5f)); a.Ring = Part(a.Ring, Of(31, 0.7f, 1.2f));
+        return a;
+    }
+
     /// Whether any of it would show.
     public readonly bool Visible => Max(Max(Max(Rain, Hail), Max(Snow, Haze * 40f)), Max(Max(Max(Cloud, Dim), Max(Drain, Abs(Warm))), Max(Max(Max(Wet, Cover), Max(Dust, Leaves)),
-        Max(Max(Pollen, Fireflies), Max(Max(Shimmer, Shafts), Rainbow))))) > 0.002f;
+        Max(Max(Pollen, Fireflies), Max(Max(Shimmer, Shafts), Rainbow))))) > 0.002f
+        || Max(Max(Max(Petals, Shade), Max(Aurora, Meteors)), Max(Ring, Whirl)) > 0.002f;
 }

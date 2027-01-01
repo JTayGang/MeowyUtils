@@ -13,18 +13,25 @@ public sealed class FlashLimiter
 public sealed class StormClock
 {
     readonly FlashLimiter _limit = new();
-    readonly Random _random = new();
+    Random _random = new();
     float _wait = -1f, _since = 99f, _again, _gap, _strength;
 
     /// The way it stands (xz), how bright it is now, and which way its bolt runs (0: only the clouds light up).
     public Vector2 From = Vector2.UnitY;
     public float Flash, Bolt;
+    /// The bolt of now ran through the cloud and never came down.
+    public bool InCloud;
+    /// The stroke that came in this very step, to be heard later.
+    public Strike? Struck;
+
+    /// From here on the same seed brings the same storm.
+    public void Begin(int seed) { _random = new(seed); _wait = -1f; }
 
     float Next() => (float)_random.NextDouble();
 
-    public void Step(float strikes, float near, Vector3 ahead, float dt)
+    public void Step(float strikes, float near, float crawl, Vector3 ahead, Vector3 right, float dt)
     {
-        _since += dt;
+        _since += dt; Struck = null;
         if (strikes < 0.05f) _wait = -1f;
         else
         {
@@ -38,7 +45,10 @@ public sealed class StormClock
                 _strength = (0.35f + 0.65f * near) * (close ? 1f : 0.55f) * (0.7f + 0.3f * Next());
                 float a = Atan2(ahead.Z, ahead.X) + (Next() - 0.5f) * 2.4f;      // mostly somewhere ahead, where it is seen
                 From = new(Cos(a), Sin(a));
-                Bolt = close ? 0.05f + 0.9f * Next() : 0f;
+                InCloud = Next() < crawl;
+                Bolt = close || InCloud ? 0.05f + 0.9f * Next() : 0f;
+                float away = close ? (1900f - 1500f * near) * (0.55f + 0.9f * Next()) : (9500f - 5500f * near) * (0.6f + 0.6f * Next());
+                Struck = new(away, Math.Clamp(Vector2.Dot(From, new(right.X, right.Z)), -1f, 1f), InCloud, _random.Next());
             }
         }
         Flash = _limit.Take(0.13f * _strength * (Swell(_since) + _again * Swell(_since - _gap)), dt);

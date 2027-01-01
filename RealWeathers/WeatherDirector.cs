@@ -6,6 +6,7 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RealWeathers.Game;
 using RealWeathers.Gpu;
+using RealWeathers.Sound;
 
 namespace RealWeathers;
 
@@ -26,19 +27,25 @@ internal sealed class WeatherDirector : IDisposable
     readonly WeatherRenderer _renderer;
     readonly SceneCapture _capture;
     readonly Conductor _sky = new();
+    readonly GameVolume _volume;
+    readonly Synth _synth = new();
+    readonly Speaker _speaker;
     readonly Stopwatch _clock = Stopwatch.StartNew();
 
     float _last, _ease = 1f;
     uint _territory;
     bool _arrived = true, _captureNext, _errorLogged;
     string? _shown;                     // the variation the sky is turning into, null for the game's own weather
+    int _seed;                          // of this one visit of it: see Atmosphere.Once
     long _previewUntil;
+    int _previewSeed;
 
-    public WeatherDirector(IDalamudPluginInterface pi, IClientState client, ICondition condition, IGameGui gui, IObjectTable objects, IDataManager data, IPluginLog log, Configuration config)
+    public WeatherDirector(IDalamudPluginInterface pi, IClientState client, ICondition condition, IGameGui gui, IObjectTable objects, IDataManager data, IGameConfig gameConfig, IPluginLog log, Configuration config)
     {
         _client = client; _condition = condition; _gui = gui; _log = log; _config = config;
-        _catalog = new(data, log); _reader = new(objects); _frame = new(pi); _capture = new(pi, _frame);
+        _catalog = new(data, log); _reader = new(objects); _frame = new(pi); _capture = new(pi, _frame); _volume = new(gameConfig);
         _renderer = new(_frame, Path.Combine(pi.GetPluginConfigDirectory(), "shaders"));
+        _speaker = new(_synth);
     }
 
     // ---- for the settings window ----
@@ -53,11 +60,11 @@ internal sealed class WeatherDirector : IDisposable
     public string? Error => _renderer.Error;
 
     /// Shows one variation whatever the weather, for a minute and a half; null ends it.
-    public void Show(Variant? v) { Preview = v; _previewUntil = Environment.TickCount64 + 90_000; }
+    public void Show(Variant? v) { Preview = v; _previewSeed = Random.Shared.Next(1, int.MaxValue); _previewUntil = Environment.TickCount64 + 90_000; }
     public void Capture() => _captureNext = true;
 
     public string Status => $"{_catalog.NameOf(WorldReader.WeatherId())} -> {Current?.Name ?? "unchanged"}{(Preview != null ? " (preview)" : "")}; climate {Biome}; {(Quiet == null ? "showing" : Quiet)}; "
-        + $"renderer {_renderer.Error ?? _renderer.Status}, GPU {_renderer.GpuMs:0.00} ms; roofs {(_sky.Shelter.Complete ? "mapped" : "being mapped")}";
+        + $"renderer {_renderer.Error ?? _renderer.Status}, GPU {_renderer.GpuMs:0.00} ms; roofs {(_sky.Shelter.Complete ? "mapped" : "being mapped")}; sound {(_config.Sound ? _speaker.Status : "off")}, the game's volume {_volume.Now * 100f:0}%";
 
     // ---- the frame ----
 
@@ -86,6 +93,7 @@ internal sealed class WeatherDirector : IDisposable
         Decide(zone);
         _ease += ((_config.EaseInCombat && _condition[ConditionFlag.InCombat] ? 0.5f : 1f) - _ease) * Math.Min(1f, dt * 0.8f);
         _sky.Step(world, dt, _config.Strength * _ease, _config.LensDrops);
+        Listen();
         if (!_sky.Visible) return;
         _sky.Shelter.Update(world.Eye, WorldReader.Under, Rays);
 
@@ -99,6 +107,14 @@ internal sealed class WeatherDirector : IDisposable
         else if (_renderer.Error is { } error && !_errorLogged) { _errorLogged = true; _log.Error($"RealWeathers: drawing stopped for this session: {error}"); }
     }
 
+    /// The same wind, rain and strikes, to be heard. Nothing is sent while nothing is shown, and then the speaker falls silent by itself.
+    void Listen()
+    {
+        float volume = _config.Sound ? _config.Volume * _volume.Read() : 0f;
+        if (volume > 0f && _sky.Storm.Struck is { } strike) _synth.Hear(strike);
+        _speaker.Feed(_sky.Sound, new Mix(_config.RainSound, _config.WindSound, _config.ThunderSound, _config.LifeSound), volume);
+    }
+
     /// Which variation this stretch of weather gets, and the turn toward it when that changes.
     void Decide(WeatherCatalog.Zone zone)
     {
@@ -106,10 +122,12 @@ internal sealed class WeatherDirector : IDisposable
         GameWeather = _catalog.NameOf(id); Kind = _catalog.KindOf(id); Biome = zone.Biome;
         long period = Forecast.PeriodAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var want = Preview ?? (Kind == WeatherKind.None ? null : Forecast.Roll(Kind, zone.Biome, period, _config.Salt, _config.ChanceOf));
-        if (want?.Id == _shown && !_arrived) return;
-        _shown = want?.Id;
+        // another stretch, another zone: the same weather comes a little different
+        int seed = Preview != null ? _previewSeed : (int)((period * 2654435761L + _territory * 40503L) & 0x7FFFFFFF);
+        if (want?.Id == _shown && seed == _seed && !_arrived) return;
+        _shown = want?.Id; _seed = seed;
         // at once after a loading screen; quickly for someone trying one out
-        _sky.Turn(want?.Air ?? Atmosphere.Calm, (int)(period & 0xFFFFFF), _arrived ? 0f : Preview != null ? 3f : Conductor.TurnSeconds);
+        _sky.Turn(want == null ? Atmosphere.Calm : Atmosphere.Once(want.Air, seed), seed, _arrived ? 0f : Preview != null ? 3f : Conductor.TurnSeconds);
         _arrived = false;
     }
 
@@ -127,5 +145,5 @@ internal sealed class WeatherDirector : IDisposable
         return null;
     }
 
-    public void Dispose() { _renderer.Dispose(); _frame.Dispose(); }
+    public void Dispose() { _speaker.Dispose(); _renderer.Dispose(); _frame.Dispose(); }
 }

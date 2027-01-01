@@ -1,6 +1,6 @@
 # Real Weathers
 
-A Dalamud plugin that gives FFXIV's weathers natural variations. Each time the game brings a weather there is a chance that it turns into something more: half of all Rain becomes a thunderous downpour, Fog may roll past in banks, Snow may come in squalls. 63 variations of 16 weathers.
+A Dalamud plugin that gives FFXIV's weathers natural variations. Each time the game brings a weather there is a chance that it turns into something more: half of all Rain becomes a thunderous downpour, Fog may roll past in banks, Snow may come in squalls. 79 variations of 16 weathers, no two visits of one quite alike, seen and heard.
 
 What comes next and what is unproven: [`docs/ROADMAP.md`](docs/ROADMAP.md). Tests and the offline viewer: `../RealWeathers-dev/`.
 
@@ -10,7 +10,7 @@ Add `bin\Release\RealWeathers.dll` to Dalamud's dev plugin locations (`/xlsettin
 
 | Command | Does |
 | --- | --- |
-| `/realweathers` | Settings: the chance of every variation, a **Show** button to try one for 90 seconds, strength, lens drops |
+| `/realweathers` | Settings: the chance of every variation, a **Show** button to try one for 90 seconds, strength, lens drops, sound |
 | `/realweathers toggle` | On or off |
 | `/realweathers reroll` | Another outcome for the present weather and all that follow |
 | `/realweathers status` | Logs what is shown, why not, and its GPU cost |
@@ -29,12 +29,17 @@ It shows outdoors only: cities, open world, residential districts, field operati
 | When | `WeatherDirector` | Turns the sky toward the outcome, keeps quiet where it should |
 | How it moves | `Weathers/Conductor` | Blends two `Atmosphere`s, wind and gusts, wetting and drying, lightning; packs the shader's constants |
 | What is under a roof | `Weathers/ShelterMap` | Height of the topmost thing over each square yalm, from a few collision rays a frame |
+| What is heard | `Sound/Synth`, `Sound/Thunder`, `Sound/Speaker` | Rain, wind, hail, leaves, insects and thunder from arithmetic, no recordings; played through winmm on a thread of its own |
 | Drawing | `Gpu/WeatherRenderer`, `Gpu/Weather.hlsl` | World pass (cloud, wet ground, snow, haze), particles, final pass (shimmer, lens, interface mask) |
 
-`Weathers/**` must not reference Dalamud, game structs or D3D: the tests compile it as is.
+`Weathers/**` and `Sound/**` must not reference Dalamud, game structs or D3D: the tests compile it as is.
 
 ## Adding a variation
 
 Add a `new(...)` to an array in `Weathers/Variants/`; it is found by reflection. An `Atmosphere` is a set of amounts, all zero in calm air. `Hours` and `Only` limit it to a time of day or a climate. Ids are saved in settings: never rename one. Then `bash rw.sh check` and `bash rw.sh view sheet your.id 6 work/out.png`.
+
+`Atmosphere.Once` makes each visit differ a little, and `Conductor` gives the weather moods of some minutes.
+
+Sound comes from the same numbers as the picture (`Conductor.Sound`), so a gust is heard as it is seen. It falls silent by itself when frames stop coming, and obeys the game's master and ambient volume, mute and background settings (`Game/GameVolume`).
 
 Keep wind and fall uneven (`Gust`, `Spells`, `Sheets`): even motion looks false. Lightning goes through `FlashLimiter` and nothing else may flash.

@@ -58,9 +58,12 @@ public sealed class Synth
     /// A drop, a hailstone: a short ringing that dies away. Tone 1: a pure note (a bubble), 0: a tick of noise.
     struct Voice { public float Phase, Step, Rise, Amp, Fade, Tone, Left, Right; }
 
+    /// A leaf that comes down: it scrapes and ticks a few times and lies still.
+    struct Leaf { public int Left; public float Next, Loud, Hz, Pan; }
+
     struct Cricket { public float Hz, Pan, Gap, Pulse, Loud, T, Phase; public int Pulses; }
 
-    struct Side { public Pink Pink, Hush; public Filter RainLow, RainHigh, Deep, Body, Whistle, Howl, Rustle, Grit, Cicada; public Filter Roof; public Drift Shimmer, Turb, TurbFast, Meander; public float Grain; }
+    struct Side { public Pink Pink, Hush; public Filter RainLow, RainHigh, Deep, Body, Whistle, Howl, Grit, Cicada; public Filter Roof; public Drift Shimmer, Turb, TurbFast, Meander; public float Grain; }
 
     sealed class Clap(float[] left, float[] right, long at) { public readonly float[] Left = left, Right = right; public long At = at; }
 
@@ -69,6 +72,7 @@ public sealed class Synth
     Dice _dice = new(0x9E3779B9);
     readonly Side[] _side = [new(), new()];
     readonly Voice[] _voices = new Voice[Most]; int _voicesOn;
+    readonly Leaf[] _leaves = new Leaf[32]; Drift _stir;
     readonly Cricket[] _crickets = new Cricket[6];
     readonly List<Clap> _claps = new();
     readonly ConcurrentQueue<Clap> _coming = new();
@@ -122,6 +126,7 @@ public sealed class Synth
         float under = 1f - s.Open, rain = Math.Clamp(s.Rain, 0f, 1f), wind = Max(s.Wind, 0f);
 
         Drops(s, rain, under, dt);
+        Litter(s.Leaves * _mix.Wind, wind, under, dt);
 
         Span<float> cicada = stackalloc float[Block]; cicada.Clear();
         float hot = s.Cicadas * _mix.Life;
@@ -144,11 +149,10 @@ public sealed class Synth
             float v = wind * (1f + 0.16f * turb + 0.07f * quick), breath = v <= 0.9f ? 0f : Pow((v - 0.9f) / 11f, 1.45f) * 0.8f * _mix.Wind * (1f - 0.55f * under);
             c.Deep.Tune(95f + 7f * v, 0.7f); c.Body.Tune((190f + 34f * v + 70f * bend) * (1f - 0.3f * under), 0.9f); c.Whistle.Tune(520f + 48f * v + 190f * bend, 5f); c.Howl.Tune(310f + 26f * v + 95f * bend + 20f * side, 16f);
             float whistle = Curve(4.5f, 13f, v) * 0.55f, howl = Curve(7f, 15f, v) * 1.5f * (0.5f + 0.5f * turb);
-            // ---- leaves rustle when the gust shakes them; sand hisses; snow is next to silent
-            float shake = Max(0f, 0.55f + 0.6f * turb + 0.35f * quick), rustle = s.Leaves * Curve(1.5f, 9f, v) * shake * shake * 0.30f * _mix.Wind * (1f - 0.6f * under);
+            // ---- sand hisses; snow is next to silent
             float grit = s.Dust * Curve(2.5f, 11f, v) * (0.75f + 0.35f * turb) * 0.13f * _mix.Wind * (1f - 0.8f * under), hush_ = s.Snow * 0.080f * _mix.Wind * (1f - 0.5f * under);
-            c.Rustle.Tune(3300f, 0.6f); c.Grit.Tune(5200f + 900f * bend, 0.6f); c.Cicada.Tune(5300f + 350f * side, 7f);
-            bool rains = bed + drum > 1e-5f, blows = breath > 1e-5f, rustles = rustle + grit > 1e-6f;
+            c.Grit.Tune(5200f + 900f * bend, 0.6f); c.Cicada.Tune(5300f + 350f * side, 7f);
+            bool rains = bed + drum > 1e-5f, blows = breath > 1e-5f, grinds = grit > 1e-6f;
             for (int i = 0; i < Block; i++)
             {
                 float white = _dice.White(), sum = 0f;
@@ -163,11 +167,11 @@ public sealed class Synth
                     c.Deep.Put(p); c.Body.Put(p); c.Whistle.Put(p); c.Howl.Put(p);
                     sum += (c.Deep.Band * 0.42f + c.Body.Band * 1.35f + c.Whistle.Band * whistle + c.Howl.Band * howl) * breath;
                 }
-                if (rustles)
+                if (grinds)
                 {
                     // dry things touch one another in little bursts
                     float g = Abs(_dice.White()); c.Grain += (g * g * g - c.Grain) * 0.02f; float n = _dice.White() * (0.25f + 3f * c.Grain);
-                    c.Rustle.Put(n); c.Grit.Put(n); sum += c.Rustle.High * rustle + c.Grit.Band * grit;
+                    c.Grit.Put(n); sum += c.Grit.Band * grit;
                 }
                 if (hush_ > 1e-5f) { c.Cicada.Low += (white - c.Cicada.Low) * 0.06f; sum += c.Cicada.Low * hush_; }
                 if (cicada[i] > 1e-6f) { c.Cicada.Put(_dice.White()); sum += c.Cicada.Band * cicada[i] * 0.20f; }
@@ -209,10 +213,33 @@ public sealed class Synth
         for (int n = Came(s.Hail * 190f); n > 0; n--) { float u = _dice.Unit(), loud = u * u * u; Drop((under > 0.5f ? 500f : 2100f) + 3600f * _dice.Unit(), 0.0025f + 0.007f * _dice.Unit(), (0.014f + 0.20f * loud) * r, 0.55f, 0f, 1f); }
     }
 
-    void Drop(float hz, float fade, float amp, float tone, float rise, float wide)
+    /// Many leaves, each so faint that it is hardly there: a crackle of dry little ticks with silence between them, and a soft pat as it lies down. More of them as the gust lets go.
+    void Litter(float leaves, float wind, float under, float dt)
+    {
+        float stir = Curve(-0.7f, 0.8f, _stir.Step(ref _dice, 0.5f));
+        float come = leaves < 0.002f ? 0f : leaves * Curve(0.8f, 7f, wind) * (0.3f + 0.7f * stir) * 65f * (1f - 0.8f * under) * dt;
+        bool one = _dice.Unit() < come;
+        for (int i = 0; i < _leaves.Length; i++)
+        {
+            ref var l = ref _leaves[i];
+            if (l.Left == 0)
+            {
+                if (!one) continue;
+                float u = _dice.Unit(); one = false;
+                l = new() { Left = 2 + (int)(6f * _dice.Unit()), Loud = (0.024f + 0.125f * u * u * u) * Min(1f, 0.5f + leaves), Hz = 1900f + 2900f * _dice.Unit(), Pan = _dice.White() * 0.95f };
+            }
+            if ((l.Next -= dt) > 0f) continue;
+            float r = _dice.Unit();
+            if (--l.Left == 0) Drop(330f + 260f * r, 0.0055f, l.Loud * 0.9f, 0.92f, 0f, 0.05f, l.Pan);
+            else Drop(l.Hz * (0.7f + 0.7f * r), 0.0006f + 0.0014f * _dice.Unit(), l.Loud * (0.35f + 0.65f * _dice.Unit()), 0.6f, 0f, 0.08f, l.Pan);
+            l.Next = 0.005f + 0.045f * r * r;
+        }
+    }
+
+    void Drop(float hz, float fade, float amp, float tone, float rise, float wide, float middle = 0f)
     {
         if (_voicesOn == Most) return;
-        float pan = (_dice.White() * wide + 1f) * (PI / 4f);
+        float pan = (Math.Clamp(middle + _dice.White() * wide, -1f, 1f) + 1f) * (PI / 4f);
         _voices[_voicesOn++] = new() { Step = Tau * hz / Rate, Rise = 1f + rise / (fade * 6f * Rate), Amp = amp, Fade = Exp(-1f / (fade * Rate)), Tone = tone, Left = Cos(pan), Right = Sin(pan) };
     }
 

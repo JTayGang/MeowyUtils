@@ -13,18 +13,6 @@ public class Configuration : IPluginConfiguration
     public bool ShowInDuties { get; set; }
     /// Half as strong while fighting.
     public bool EaseInCombat { get; set; } = true;
-    /// Leave the game's own interface unpainted.
-    public bool KeepInterface { get; set; } = true;
-
-    /// Turn down the game's own rain, splashes and snow where they contradict what is shown. The one thing that writes to the game, so nothing is hooked until it is switched on.
-    public bool HideGameWeather { get; set; }
-
-    /// On trial: most variations of bad weather take their sky, light and fog from the game's own weathers of other zones (Borrowed). When that fails they show nothing, so that it is noticed.
-    public bool RealSkies { get; set; }
-
-    /// On trial: northern lights and blowing sand from the game's own effect files (RealEffect), and none of the zone's own that contradict what is shown. Broken, they show nothing.
-    public bool RealEffects { get; set; }
-
     /// How strong it all is, MinStrength to 1.
     public float Strength { get; set; } = 1f;
     public const float MinStrength = 0.2f;

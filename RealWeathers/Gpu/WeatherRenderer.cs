@@ -47,22 +47,25 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
     Task<Compiled>? _compiling;
     sealed record Compiled(byte[] Full, byte[] Mote, byte[] Tone, byte[] World, byte[] PsMote, byte[] Final, byte[] Noise);
 
+    /// What ended drawing for this session, or null.
     public string? Error { get; private set; }
-    public string Status { get; private set; } = "not used yet";
+    /// Why nothing can be drawn now, or null: an error, or a frame that could not be read so many times on end. The latter may pass: call Look.
+    public string? Fault => Error ?? (_failed >= Enough ? _note : null);
+    public string Status => Error ?? (_drawing ? $"on, {_sceneW}x{_sceneH} {_sceneFormat}, depth {_depthW}x{_depthH}" : _note);
+    const int Enough = 120;
+    string _note = "not used yet"; bool _drawing; int _failed; uint _depthW, _depthH;
     public double GpuMs { get; private set; }
     /// The finished picture, straight alpha.
     public nint Picture => _outSrv?.NativePointer ?? 0;
 
     /// Reads the game's frame and draws the weather over it. False when there is nothing to show this frame.
-    public bool Render(int w, int h, Conductor sky, bool keepInterface)
+    /// keepInterface: off only for the viewer, to measure the weather where the interface lies.
+    public bool Render(int w, int h, Conductor sky, bool keepInterface = true)
     {
         if (Error != null || w < 64 || h < 64) return false;
         try
         {
-            if (!Prepare(w, h)) return false;
-            if (!Capture()) return false;
-            if (source.Depth(_device!, out uint dw, out uint dh) is not { } depth) { Status = "the scene's depth cannot be read"; return false; }
-
+            if (Read(w, h, out uint dw, out uint dh) is not { } depth) return false;
             Vector4[] d = sky.Data;
             d[0] = new(w, h, 1f / w, 1f / h); d[1].Y = keepInterface ? 1f : 0f; d[11] = new(dw, dh, 1f, d[11].W);
             fixed (Vector4* p = d) _imm!.UpdateSubresource(_frame!, 0u, null, (IntPtr)p, 0u, 0u);
@@ -77,11 +80,37 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             if (timed) { _imm!.Begin(_timers[slot].Disjoint); _imm.End(_timers[slot].Start); }
             Draw(depth, d);
             if (timed) { _imm!.End(_timers[slot].End); _imm.End(_timers[slot].Disjoint); _timers[slot].Pending = true; _timer = (slot + 1) % _timers.Length; }
-            Status = $"on, {_sceneW}x{_sceneH} {_sceneFormat}, depth {dw}x{dh}";
             return true;
         }
-        catch (Exception ex) { Error = ex.GetBaseException().Message; Release(); return false; }
+        catch (Exception ex) { Stop(ex); return false; }
     }
+
+    /// Gets ready to draw, before there is anything to. False while it needs more time; true as well when it has failed, which Fault tells.
+    public bool Warm()
+    {
+        if (Error != null || _device != null) return true;
+        try { return CreateDevice() || _failed >= Enough; } catch (Exception ex) { Stop(ex); return true; }
+    }
+
+    /// Tries to read a frame without drawing anything, to find out whether what was wrong has passed.
+    public void Look(int w, int h)
+    {
+        if (Error != null || w < 64 || h < 64) return;
+        try { Read(w, h, out _, out _); } catch (Exception ex) { Stop(ex); }
+    }
+
+    void Stop(Exception ex) { Error = ex.GetBaseException().Message; Release(); }
+
+    /// The game's frame and depth, or null when one of them cannot be had this time.
+    ID3D11ShaderResourceView? Read(int w, int h, out uint dw, out uint dh)
+    {
+        dw = dh = 0;
+        if (!Prepare(w, h) || !Capture()) return null;
+        if (source.Depth(_device!, out dw, out dh) is not { } depth) { Not("the scene's depth cannot be read"); return null; }
+        _depthW = dw; _depthH = dh; _drawing = true; _failed = 0;
+        return depth;
+    }
+    bool Not(string why) { _note = why; _drawing = false; if (_failed < Enough) _failed++; return false; }
 
     void Draw(ID3D11ShaderResourceView depth, Vector4[] d)
     {
@@ -122,7 +151,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
     bool Capture()
     {
         using ID3D11Texture2D? back = source.BackBuffer();
-        if (back == null) { Status = "no back buffer"; return false; }
+        if (back == null) return Not("the game's picture cannot be had");
         Texture2DDescription d = back.Description;
         Format f = d.Format switch
         {
@@ -131,7 +160,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             Format.R10G10B10A2_UNorm or Format.R10G10B10A2_Typeless => Format.R10G10B10A2_UNorm,
             _ => Format.Unknown,
         };
-        if (f == Format.Unknown) { Status = $"back buffer format {d.Format} is not handled"; return false; }
+        if (f == Format.Unknown) return Not($"the game's picture has a format that is not handled, {d.Format}");
         if (_scene == null || _sceneFormat != f || _sceneW != d.Width || _sceneH != d.Height)
         {
             Drop(ref _sceneSrv); Drop(ref _scene);
@@ -167,7 +196,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
     bool CreateDevice()
     {
         nint borrowed = source.DeviceHandle;
-        if (borrowed == 0) return false;
+        if (borrowed == 0) return Not("the game's graphics device cannot be had");
         _compiling ??= Task.Run(() =>
         {
             using var stream = typeof(WeatherRenderer).Assembly.GetManifestResourceStream("Weather.hlsl") ?? throw new InvalidOperationException("Weather.hlsl is not embedded.");
@@ -177,12 +206,12 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             Task.WaitAll(all);
             return new Compiled(all[0].Result, all[1].Result, all[2].Result, all[3].Result, all[4].Result, all[5].Result, all[6].Result);
         });
-        if (!_compiling.IsCompleted) { Status = "compiling shaders"; return false; }
+        if (!_compiling.IsCompleted) { _note = "compiling shaders"; return false; }
         var ready = _compiling.GetAwaiter().GetResult();
 
         Guid iid = typeof(ID3D11Device).GUID;
         Marshal.ThrowExceptionForHR(Marshal.QueryInterface(borrowed, in iid, out nint owned));
-        var dev = new ID3D11Device(owned);
+        var dev = _device = new ID3D11Device(owned);      // from here on Release lets go of it, should any of the rest fail
         _imm = dev.ImmediateContext; _ctx = dev.CreateDeferredContext();
         _vsFull = dev.CreateVertexShader(ready.Full); _vsMote = dev.CreateVertexShader(ready.Mote);
         _psTone = dev.CreatePixelShader(ready.Tone); _psWorld = dev.CreatePixelShader(ready.World); _psMote = dev.CreatePixelShader(ready.PsMote); _psFinal = dev.CreatePixelShader(ready.Final);
@@ -204,7 +233,6 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             _imm.ClearRenderTargetView(_toneRtv[i]!, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
         }
         for (int i = 0; i < _timers.Length; i++) _timers[i] = (dev.CreateQuery(QueryType.TimestampDisjoint), dev.CreateQuery(QueryType.Timestamp), dev.CreateQuery(QueryType.Timestamp), false);
-        _device = dev;
         return true;
     }
 
@@ -235,13 +263,14 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
     public void Dispose() => Release();
 }
 
-/// FXC, the compiler that comes with Windows. What it makes is kept by a hash of the source, so only the first run pays for it.
+/// FXC, the compiler that comes with Windows. What it makes is kept by a hash of the source, so only the first run pays for it. Its own hash follows it in the file:
+/// what a crash or a full disk has damaged is made anew.
 public static unsafe class Shaders
 {
     public static byte[] Compile(string source, string entry, string target, string? cache)
     {
         string? kept = cache == null ? null : Path.Combine(cache, $"{entry}-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entry + target + source)))[..24]}.cso");
-        try { if (kept != null && File.Exists(kept)) return File.ReadAllBytes(kept); } catch (IOException) { }
+        if (kept != null && Load(kept) is { } known) return known;
         byte[] src = Encoding.UTF8.GetBytes(source);
         nint code = 0, errors = 0;
         byte[] made;
@@ -253,8 +282,27 @@ public static unsafe class Shaders
             made = Blob(code);
         }
         finally { if (code != 0) Marshal.Release(code); if (errors != 0) Marshal.Release(errors); }
-        if (kept != null) try { Directory.CreateDirectory(cache!); File.WriteAllBytes(kept, made); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (kept != null) Save(kept, made);
         return made;
+    }
+
+    static byte[]? Load(string file)
+    {
+        try
+        {
+            if (!File.Exists(file)) return null;
+            byte[] all = File.ReadAllBytes(file); int n = all.Length - SHA256.HashSizeInBytes;
+            return n > 0 && SHA256.HashData(all.AsSpan(0, n)).AsSpan().SequenceEqual(all.AsSpan(n)) ? all[..n] : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// Written beside its place and then moved there, so that it is never there by half. Without it the next run compiles again, no more.
+    static void Save(string file, byte[] made)
+    {
+        string beside = $"{file}.{Guid.NewGuid():N}.tmp";
+        try { Directory.CreateDirectory(Path.GetDirectoryName(file)!); File.WriteAllBytes(beside, [.. made, .. SHA256.HashData(made)]); File.Move(beside, file, true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { try { File.Delete(beside); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { } }
     }
 
     static byte[] Blob(nint blob)

@@ -28,12 +28,14 @@ internal sealed unsafe class GameWeather(IGameInteropProvider interop, ISigScann
     volatile float _rain = 1f, _splash = 1f, _snow = 1f, _dust = 1f;
     long _told;
 
-    public string Status { get; private set; } = "left alone";
+    /// What is wrong, or null.
+    public string? Fault { get; private set; }
+    public string Status => Fault ?? (_hook == null ? "left alone" : "turned down where it does not fit");
 
     /// How much of each to leave, 0 to 1. Call every frame; the game is not touched before the first call.
     public void Leave(float rain, float splash, float snow, float dust)
     {
-        if (_hook == null && Status == "left alone") Begin();
+        if (_hook == null && Fault == null) Begin();
         _rain = rain; _splash = splash; _snow = snow; _dust = dust;
         Volatile.Write(ref _told, Environment.TickCount64);
     }
@@ -41,28 +43,22 @@ internal sealed unsafe class GameWeather(IGameInteropProvider interop, ISigScann
     /// Everything as the game has it.
     public void LeaveAll() => Volatile.Write(ref _told, 0);
 
-    [SuppressMessage("Design", "CA1031", Justification = "After a game update this may not be found; the rest works without it.")]
+    [SuppressMessage("Design", "CA1031", Justification = "Whatever goes wrong is told to the player as a fault.")]
     void Begin()
     {
         try
         {
             _hook = interop.HookFromAddress<ComputeDelegate>(scanner.ScanText(Signature), Compute);
             _hook.Enable();
-            Status = "turned down where it does not fit";
         }
-        catch (Exception ex) { Status = "not found in this version of the game"; log.Warning(ex, "RealWeathers: the game's own rain and snow cannot be turned down."); }
+        catch (Exception ex) { Fault = "The game's own rain and snow cannot be hidden where they don't fit: the place where it works out its weather was not reached."; log.Error(ex, "RealWeathers: " + Fault); }
     }
 
     void Compute(EnvManager* env, float time, float dt)
     {
         bool mine = env != null && env == EnvManager.Instance();
         byte* state = mine ? (byte*)&env->EnvState : null;
-        if (mine && _changed)
-        {
-            // what someone else has written since is theirs
-            for (int i = 0; i < 3; i++) { float* at = (float*)(state + Places[i]); if (*at == _ours[i]) *at = _theirs[i]; }
-            _changed = false;
-        }
+        if (mine) PutBack(state);
         _hook!.Original(env, time, dt);
         if (!mine || Environment.TickCount64 - Volatile.Read(ref _told) > Patience) return;
 
@@ -78,5 +74,17 @@ internal sealed unsafe class GameWeather(IGameInteropProvider interop, ISigScann
         _changed = true;
     }
 
-    public void Dispose() { _hook?.Disable(); _hook?.Dispose(); }
+    /// The game's own numbers again. What someone else has written since is theirs.
+    void PutBack(byte* state)
+    {
+        if (!_changed) return;
+        _changed = false;
+        for (int i = 0; i < 3; i++) { float* at = (float*)(state + Places[i]); if (*at == _ours[i]) *at = _theirs[i]; }
+    }
+
+    public void Dispose()
+    {
+        _hook?.Disable(); _hook?.Dispose();
+        if (_hook != null && EnvManager.Instance() is var env && env != null) PutBack((byte*)&env->EnvState);
+    }
 }

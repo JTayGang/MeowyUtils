@@ -20,7 +20,7 @@ It shows outdoors only: cities, open world, residential districts, field operati
 
 ## Architecture
 
-**It reads the game, and changes it in two places only**, each behind a setting that is off at first, and only the picture on this PC: `Game/GameWeather` and `Game/GameSky`. The weather is painted over the finished picture, using the scene's depth to put it in the world.
+**It reads the game, and changes little of it**, and only the picture and sound on this PC: its weather's numbers (`Game/GameWeather`, `Game/GameSky`, `Game/GameStars`) and its weather's sounds (`Game/GameHush`). There is no setting for that and nothing to fall back on: what breaks shows nothing, and the settings window says why in red. The weather is painted over the finished picture, using the scene's depth to put it in the world.
 
 | Step | Owner | Does |
 | --- | --- | --- |
@@ -30,9 +30,9 @@ It shows outdoors only: cities, open world, residential districts, field operati
 | How it moves | `Weathers/Conductor` | Blends two `Atmosphere`s, wind and gusts, wetting and drying, lightning; packs the shader's constants |
 | What is under a roof | `Weathers/ShelterMap` | Height of the topmost thing over each square yalm, from a few collision rays a frame: down for roofs and ground, then up, since many ceilings are solid from below only |
 | What the game still shows | `Game/GameWeather`, `Atmosphere.Fit` | Turns down the game's own rain, splashes, snow and dust where they contradict the variation |
-| Real skies (trial) | `Game/GameSky`, `Weathers/RealSky` | Most variations of bad weather (`Borrowed`) take sky, light and fog from a weather of another zone. Any fault: they show nothing, and the settings window says why |
-| Real effects (trial) | `Game/GameSky`, `Weathers/RealEffect` | Northern lights and blowing sand from the game's own effect files, named in the same numbers; the zone's own that contradict the weather go. Any fault: those weathers show nothing, and the settings window says why |
-| The game's rain unheard | `Game/GameHush` | In dry weather the game is handed the number of a dry weather of the same zone when it looks up its sounds. Part of hiding the game's rain and snow; a fault is told in the settings window |
+| Real skies | `Game/GameSky`, `Weathers/RealSky` | Most variations of bad weather (`Borrowed`) take sky, light and fog from a weather of another zone. Any fault: they show nothing, and the settings window says why |
+| Real effects | `Game/GameSky`, `Weathers/RealEffect` | Northern lights, blowing sand and wind from the game's own effect files, named in the same numbers; the zone's own that contradict the weather go. Any fault: those weathers show nothing, and the settings window says why |
+| The game's rain unheard | `Game/GameHush` | In dry weather the game is handed the number of a dry weather of the same zone when it looks up its sounds. A fault is told in the settings window |
 | What is heard | `Sound/Synth`, `Sound/Thunder`, `Sound/Speaker` | Rain, wind, hail, leaves, insects and thunder from arithmetic, no recordings; played through winmm on a thread of its own |
 | Drawing | `Gpu/WeatherRenderer`, `Gpu/Weather.hlsl` | World pass (cloud, wet ground, snow, haze), particles, final pass (shimmer, lens, interface mask) |
 

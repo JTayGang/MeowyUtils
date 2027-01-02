@@ -37,7 +37,7 @@ internal sealed class ConfigWindow : Window
     {
         if (_director.Error is { } error) { ImGui.TextColored(Bad, "Drawing stopped for this session."); ImGui.TextWrapped(error); return; }
         if (_director.Fault is { } fault) { ImGui.PushStyleColor(ImGuiCol.Text, Bad); ImGui.TextWrapped(fault); ImGui.PopStyleColor(); }
-        if (_director.SoundFault is { } unheard) { ImGui.PushStyleColor(ImGuiCol.Text, Bad); ImGui.TextWrapped(unheard); ImGui.PopStyleColor(); }
+        foreach (var left in _director.LeftOver) { ImGui.PushStyleColor(ImGuiCol.Text, Bad); ImGui.TextWrapped(left); ImGui.PopStyleColor(); }
         if (_director.Quiet is { } quiet) ImGui.TextDisabled($"Nothing is shown: {quiet}.");
         else if (_director.Preview is { } trial)
         {
@@ -159,10 +159,6 @@ internal sealed class ConfigWindow : Window
         if (ImGui.SliderFloat("Drops on the lens", ref drops, 0f, 100f, "%.0f%%")) { _config.LensDrops = Math.Clamp(drops / 100f, 0f, 1f); changed = true; }
         ImGui.Spacing();
 
-        changed |= Check("Hide the game's rain and snow where they don't fit", _config.HideGameWeather, v => _config.HideGameWeather = v, "No vanilla rain in a dry thunderstorm, seen or heard, and no gentle snow in a blizzard. Changes the game's picture on your PC only.");
-        changed |= Check("Real skies (trial)", _config.RealSkies, v => _config.RealSkies = v, "Storms, rain, fog, gloom, heat, dust, sand, snow and blizzards borrow the game's own skies, light and fog from zones that have them.\nIf that breaks they show nothing, and the reason appears at the top of this window.");
-        changed |= Check("Real effects (trial)", _config.RealEffects, v => _config.RealEffects = v, "Northern lights, and sand blowing past you, from the game's own effect files; effects of the zone's weather that don't fit go away.\nIf that breaks those weathers show nothing, and the reason appears at the top of this window.");
-        changed |= Check("Keep the interface clear", _config.KeepInterface, v => _config.KeepInterface = v, "Weather stays behind the hotbars, chat and nameplates.");
         changed |= Check("Ease off in combat", _config.EaseInCombat, v => _config.EaseInCombat = v, "Half as strong while you fight.");
         changed |= Check("Show in duties", _config.ShowInDuties, v => _config.ShowInDuties = v, "Can hide what a fight wants you to see.");
         changed |= Check("Hide during cutscenes", _config.HideDuringCutscenes, v => _config.HideDuringCutscenes = v, "Group pose never shows it.");

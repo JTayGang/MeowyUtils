@@ -49,29 +49,33 @@ internal sealed unsafe class GameSky(IGameInteropProvider interop, ISigScanner s
     volatile float _level, _effectFade;
     long _effectUntil;
 
-    /// What is wrong, or null. It stays until the plugin is loaded again.
+    // files that could not be used, and why: only what needs one goes without
+    readonly Dictionary<(string File, int Weather), string> _bad = new();
+
+    /// What is wrong with all of it, or null. It stays until the plugin is loaded again.
     public string? Fault { get; private set; }
     public string Status => Fault ?? (_onCopy == null ? "not used yet" : _sky is { } s && _much > 0f ? $"{_much * 100f:0}% of sky {s.Sky} over the game's {_theirSky}" : "ready");
 
-    /// Whether these effects can be shown.
-    public bool CanPlay(RealEffect want)
+    /// Null if these effects can be shown, or else why not.
+    public string? CannotPlay(RealEffect want)
     {
-        if (!Ready(null)) return false;
+        if (Cannot(null) is { } why) return why;
         foreach (string file in want.Files)
         {
             if (_paths.ContainsKey(file)) continue;
-            if (!data.FileExists(file)) { Fail($"{file} is not among the game's files"); return false; }
+            if (_bad.TryGetValue((file, 0), out string? known)) return known;
+            if (!data.FileExists(file)) return Bad((file, 0), "it is not among the game's files");
             _paths[file] = Marshal.StringToCoTaskMemUTF8(file);
         }
-        return true;
+        return null;
     }
 
-    /// Call every frame, after Show. level: how bright an effect of the night is. air: what is shown, so that the zone's own effects that contradict it go; null leaves them all.
-    public void Play(RealEffect? want, float level, Atmosphere? air, float seconds)
+    /// Call every frame, after Show. night: how bright an effect of the night is. air: what is shown, so that the zone's own effects that contradict it go; null leaves them all.
+    public void Play(RealEffect? want, float night, Atmosphere? air, float seconds)
     {
         if (Fault != null || _onCopy == null) { _effect = null; _fits = false; return; }
         if (want != _effect) { _effectFade = seconds; Volatile.Write(ref _effectUntil, Environment.TickCount64 + (long)(seconds * 1000f) + Loading); }
-        _level = Math.Clamp(level, 0f, 1f); _effect = want; _fits = air != null;
+        _level = Math.Clamp(want is { Night: true } ? night : 1f, 0f, 1f); _effect = want; _fits = air != null;
         if (air is { } a) { _rain = a.GameRain; _snow = a.GameSnow; _dust = a.GameDust; }
         long now = Environment.TickCount64;
         if (want != null && now - _quietFrom > Silence && now - Volatile.Read(ref _heard) > Silence) Fail("the game does not ask for its weather's effects where it used to");
@@ -86,41 +90,48 @@ internal sealed unsafe class GameSky(IGameInteropProvider interop, ISigScanner s
                 if (*(byte**)(state + at) is var path && path != null && RealEffect.Clashes(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(path), _rain, _snow, _dust)) *(byte**)(state + at) = null;
         var e = _effect;
         if (e == null) { if (Environment.TickCount64 < Volatile.Read(ref _effectUntil)) *(float*)(state + RealEffect.FadeAt) = _effectFade; return; }
-        float level = e.Night ? _level : 1f;
+        float level = _level;
         if (e.Far is { } far && level > 0f)
         {
             *(nint*)(state + RealEffect.FarAt) = _paths[far]; *(Vector3*)(state + RealEffect.FarColourAt) = e.FarColour * level; *(float*)(state + RealEffect.FarPaceAt) = 1f;
         }
         if (e.Near is { } near)
         {
-            *(nint*)(state + RealEffect.NearAt) = _paths[near]; *(Vector3*)(state + RealEffect.NearColourAt) = e.NearColour; *(float*)(state + RealEffect.NearPaceAt) = 1f;
+            *(nint*)(state + RealEffect.NearAt) = _paths[near]; *(Vector3*)(state + RealEffect.NearColourAt) = e.NearColour * level; *(float*)(state + RealEffect.NearPaceAt) = 1f;
             *(state + RealEffect.KindAt) = e.Kind;
         }
         *(float*)(state + RealEffect.FadeAt) = _effectFade;
     }
 
-    /// Whether this sky can be shown, or without one whether the sun can be dimmed. Reads and hooks what it takes the first time it is asked.
+    /// Null if this sky can be shown, or without one if the sun can be dimmed; or else why not. Reads and hooks what it takes the first time it is asked.
     [SuppressMessage("Design", "CA1031", Justification = "Whatever goes wrong is told to the player as a fault.")]
-    public bool Ready(Borrowed? want)
+    public string? Cannot(Borrowed? want)
     {
-        if (Fault != null) return false;
-        if (_onCopy != null && (want == null || _read.ContainsKey(want.Source))) return true;
+        if (Fault != null) return Fault;
+        if (want != null && !_read.ContainsKey(want.Source))
+        {
+            if (_bad.TryGetValue(want.Source, out string? known)) return known;
+            try { _read[want.Source] = RealSky.Read(data.GetFile(want.File)?.Data ?? throw new InvalidDataException("it is not among the game's files"), want.Weather); }
+            catch (Exception ex) { return Bad(want.Source, ex.Message, ex); }
+        }
+        if (_onCopy != null) return null;
         try
         {
-            if (want != null && !_read.ContainsKey(want.Source))
-                _read[want.Source] = RealSky.Read(data.GetFile(want.File)?.Data ?? throw new InvalidDataException($"{want.File} is not among the game's files"), want.Weather);
-            if (_onCopy == null)
-            {
-                nint at = scanner.ScanText(Signature);
-                _onCompute = interop.HookFromAddress<ComputeDelegate>(scanner.ScanText(Computing), Compute);
-                _onBlend = interop.HookFromAddress<BlendDelegate>(at + 12 + *(int*)(at + 8), Blend);
-                _onCopy = interop.HookFromAddress<CopyDelegate>(at + 26 + *(int*)(at + 22), Copy);
-                _onCompute.Enable(); _onBlend.Enable(); _onCopy.Enable();
-                Volatile.Write(ref _heard, Environment.TickCount64);
-            }
-            return true;
+            nint at = scanner.ScanText(Signature);
+            _onCompute = interop.HookFromAddress<ComputeDelegate>(scanner.ScanText(Computing), Compute);
+            _onBlend = interop.HookFromAddress<BlendDelegate>(at + 12 + *(int*)(at + 8), Blend);
+            _onCopy = interop.HookFromAddress<CopyDelegate>(at + 26 + *(int*)(at + 22), Copy);
+            _onCompute.Enable(); _onBlend.Enable(); _onCopy.Enable();
+            Volatile.Write(ref _heard, Environment.TickCount64);
+            return null;
         }
-        catch (Exception ex) { Fail(ex.Message, ex); return false; }
+        catch (Exception ex) { Fail(ex.Message, ex); return Fault; }
+    }
+
+    string Bad((string File, int Weather) what, string why, Exception? ex = null)
+    {
+        why = $"{what.File} cannot be used: {why}"; _bad[what] = why; log.Error(ex, $"RealWeathers: {why}");
+        return why;
     }
 
     void Fail(string what, Exception? ex = null) { Fault = what; _much = 0f; log.Error(ex, $"RealWeathers: real skies are broken: {what}"); }

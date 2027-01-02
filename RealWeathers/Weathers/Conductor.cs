@@ -1,10 +1,11 @@
+using System.Runtime.InteropServices;
 namespace RealWeathers.Weathers;
 
 /// Carries the sky from one Atmosphere to the next and moves what is in it: wind that sways and gusts, rain that comes in spells, ground that wets and dries.
 /// Step once a frame, then Data is what Weather.hlsl reads (cbuffer Frame, in the same order).
 public sealed class Conductor
 {
-    public const int Vectors = 41 + WorldView.MostOthers;
+    public const int Vectors = 41 + WorldView.MostOthers + ShelterMap.Wide * ShelterMap.Wide / 4;
     /// How long one weather takes to turn into another.
     public const float TurnSeconds = 25f;
 
@@ -41,11 +42,10 @@ public sealed class Conductor
 
     /// How much of the light of sun or moon comes through the cloud, 1 all of it: a gap that passes before the sun lets it out.
     public float Sunlight => _sunlight;
-    /// Whether the game's own sun is dimmed by that. If it is, there are no patches of shade on the ground while the sun is hidden.
-    /// The northern lights are the game's own, and not painted. Lights is how bright either are, Dark how far night has come.
-    public bool RealLights { get; set; }
+    /// How bright the game's northern lights are to be, and how far night has come.
     public float Lights { get; private set; }
     public float Dark { get; private set; }
+    /// Whether the game's own sun is dimmed by Sunlight. If it is, there are no patches of shade on the ground while the sun is hidden.
     public bool DimsSun { get; set; }
 
     /// Turn into another state over some seconds; 0 is at once, as after a loading screen: then the ground already looks as if it had lasted a while.
@@ -159,12 +159,15 @@ public sealed class Conductor
         float stands = w.Tall > 0f ? w.Root.Y : w.Eye.Y - 1.6f, floor = w.Floor ?? (float.IsNaN(_floor) || Abs(stands - _floor) > 15f ? stands : _floor);
         _floor = float.IsNaN(_floor) || Abs(floor - _floor) > 15f ? floor : _floor + (floor - _floor) * (1f - Exp(-dt / 0.5f));
         // the haze of a storm reaches up to whoever flies in it
-        d[29] = new(_floor, ShelterMap.Side, Max(_floor, stands - 12f), 0f);
+        // but what stands or lies elsewhere goes by the ground there
+        Shelter.Settle(w.Eye, _floor, dt); Shelter.Lie.CopyTo(MemoryMarshal.Cast<Vector4, float>(d.AsSpan(41 + WorldView.MostOthers)));
+        float foot = Shelter.Foot(_whirl.X, _whirl.Y); _foot = _whirlAge < 0.5f || float.IsNaN(_foot) ? foot : _foot + (foot - _foot) * (1f - Exp(-dt / 0.6f));
+        d[29] = new(_floor, ShelterMap.Side, Max(_floor, stands - 12f), _foot);
         // stars and northern lights wait until the sky is dark, and that is well after the sun has set
         float night = Smooth(0.34f, 0.08f, w.Light);
         Stars = a.Meteors * night; Dark = night;
         Lights = a.Aurora * night;
-        d[30] = new(RealLights ? 0f : Lights, _dripped, a.Ring, a.Shade * Smooth(0.05f, 0.35f, w.Day) * (DimsSun ? _sunlight : 1f));
+        d[30] = new(0f, _dripped, a.Ring, a.Shade * Smooth(0.05f, 0.35f, w.Day) * (DimsSun ? _sunlight : 1f));
         float stand = Smooth(0f, 5f, _whirlAge) * Smooth(_whirlLasts, _whirlLasts - 6f, _whirlAge);
         d[31] = new(_whirl, stand * Min(1f, strength), _whirlWide); d[32] = new(a.Petals * (0.45f + 0.55f * spell), Forecast.Unit(_seed, 12, 0), 1f - _sunlight, w.Light);
 
@@ -179,6 +182,7 @@ public sealed class Conductor
     }
 
     /// A whirl of dust gets up somewhere ahead, wanders off with the wind in curves, and falls apart; after a while comes another.
+    float _foot = float.NaN;     // of the whirl
     void Whirl(WorldView w, float much, float dt)
     {
         _whirlAge += dt;

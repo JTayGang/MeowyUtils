@@ -29,13 +29,14 @@ cbuffer Frame : register(b0)
     float4 StormP;       // the way it stands xz, brightness, its bolt (0 none)
     float4 GroundP;      // wet, open sky over the camera, lens drops, rainbow
     float4 AirP;         // shimmer, shafts, pollen, fireflies
-    float4 PlaceP;       // height of the ground mist lies on, side of the shelter map, height haze thins out from
-    float4 NightP;       // northern lights, a clock for drips, ring of ice light, shadows of cloud
+    float4 PlaceP;       // height of the ground under the character, side of the shelter map, height haze thins out from, height of the ground under the whirl
+    float4 NightP;       // unused, a clock for drips, ring of ice light, shadows of cloud
     float4 WhirlP;       // whirl of dust: where it stands xz, how much of it, how wide
     float4 MoreP;        // petals, a number of this weather's own, how much of the sun the cloud hides, light of the hour 0..1
     float4 Tail[6];      // the character's tail from root to tip, w its thickness; all 0 without one
     float4 Lane[2];      // two ways for what runs along the ground: the way xz, how far it has run, how much of it shows
     float4 Others[12];   // where other players stand, w how high their knees are
+    float4 Lie[64];      // ShelterMap.Lie: how high ground or water is, over squares of eight yalms
 };
 cbuffer Draw : register(b1) { float4 MoteP; }   // kind, motes to a box
 
@@ -147,7 +148,17 @@ float Dry(float3 p)
     float bare = max(smoothstep(0.12, 0.80, wet / all + ragged * saturate(wet / all * 4.0)), smoothstep(0.05, 0.16, max(deep, top - p.y)));
     return 1.0 - bare * (1.0 - smoothstep(0.06, 0.28, p.y - level));      // what stands clear of the water keeps its snow
 }
+float LieOf(int2 c) { c &= 15; return Lie[c.y * 4 + (c.x >> 2)][c.x & 3]; }
+// how high the ground or the water is about a place, houses left out; beyond the map as at its rim
+float GroundAt(float2 xz)
+{
+    float2 q = clamp(xz, Eye.xz - 40.0, Eye.xz + 40.0) / 8.0 - 0.5, f = frac(q);      // ShelterMap.Reach
+    int2 c = int2(floor(q));
+    return lerp(lerp(LieOf(c), LieOf(c + int2(1, 0)), f.x), lerp(LieOf(c + int2(0, 1)), LieOf(c + int2(1, 1)), f.x), f.y);
+}
 bool Mapped(float2 xz) { return all(abs(xz - Eye.xz) < PlaceP.y * 0.5 - 2.0); }
+// water the collision does not know: 0 on what lies level with nothing solid under it
+float Solid(float3 p, float3 n) { return n.y > 0.985 ? smoothstep(0.9, 0.45, p.y - RoofAt(int2(floor(p.xz)))) : 1.0; }
 // 1 under the open sky, 0 under a roof
 float Open1(float3 p) { return !Mapped(p.xz) || p.y > RoofAt(int2(floor(p.xz))) - 0.6 ? 1.0 : 0.0; }
 // the same without the squares of the map: between the four round a point, steep where the point is under the roof by a hand or two
@@ -257,26 +268,6 @@ float StormCrawl(float3 r, float2 dir, float seed)
 
 // ---------------------------------------------------------------- what a clear sky may show
 
-// curtains of light, read off at heights one above another: green where they are lowest, violet at the top
-float3 Aurora(float3 rd, float2 px)
-{
-    if (rd.y < 0.03) return 0.0;
-    float3 sum = 0.0;
-    float j = Dither(px), t = Misc.x, past = 0.0;
-    [loop] for (int i = 0; i < 18; i++)
-    {
-        float k = (i + j) / 18.0;
-        float2 p = rd.xz / (rd.y + 0.16) * (0.80 + 0.62 * k) * 0.30 + MoreP.y * 7.0;
-        float2 bend = (Noise4(p * 0.55 + float2(t * 0.0011, -t * 0.0007)).rg - 0.5) * 0.42 + (Noise4(p * 1.9 - float2(t * 0.0030, 0.0)).gr - 0.5) * 0.07;
-        float n = Noise4(p * float2(0.75, 0.42) + bend + float2(t * 0.0016, 0.0)).r, line_ = 1.0 - saturate(abs(n - 0.5) * 9.0);
-        float rays = 0.15 + 1.9 * pow(Noise4((rd.xz / (rd.y + 0.16) * 0.30 + bend * 0.5) * 7.0 + float2(t * 0.012, t * 0.004)).g, 1.6);       // the folds of the curtain flicker along it
-        float body = line_ * line_ * rays * exp(-k * 2.3) * smoothstep(0.0, 0.10, k);
-        past = lerp(past, body, 0.55);
-        sum += past * lerp(lerp(float3(0.10, 1.0, 0.42), float3(0.14, 0.75, 0.80), smoothstep(0.15, 0.5, k)), float3(0.62, 0.22, 0.95), smoothstep(0.40, 0.95, k));
-    }
-    float swell = 0.55 + 0.75 * Noise4(float2(t * 0.0045, MoreP.y)).r, part = smoothstep(0.34, 0.60, Noise4(rd.xz * 0.30 + float2(t * 0.0009, MoreP.y)).g);
-    return sum / 18.0 * swell * (0.25 + 0.75 * part) * smoothstep(0.03, 0.22, rd.y) * 1.15;
-}
 // light bent by ice high in the air: 22 degrees from sun or moon, red within, and a bright spot at either side when the light stands low
 float3 IceRing(float3 rd)
 {
@@ -412,9 +403,12 @@ float OnBody(float3 p)
     return max(on, others);
 }
 
-float3 Wetten(float3 col, float2 px, float3 p, float3 n, float3 rd, float dist, float open, float3 tone, inout float mirror, inout float3 seen)
+float3 Wetten(float3 col, float2 px, float3 p, float3 n, float3 rd, float dist, float open, float dry, float3 tone, inout float mirror, inout float3 seen)
 {
     float wet = GroundP.x * open * smoothstep(60.0, 30.0, dist);
+    if (wet < 0.004) return col;
+    // no puddles on a sea or a pool
+    if (n.y > 0.3 && Mapped(p.xz)) wet *= dry * Solid(p, n);
     if (wet < 0.004) return col;
     wet *= 1.0 - OnBody(p);
     float falls = saturate(RainP.x * 1.4) * open;
@@ -468,9 +462,7 @@ float3 LieSnow(float3 col, float2 px, float3 p, float3 n, float dist, float open
     float deep = SnowP.w;
     if (deep < 0.01 || !Mapped(p.xz)) return col;
     if (dry <= 0.0) return col;
-    // water the collision does not know: what stands level with nothing solid under it takes no snow
-    float ground = RoofAt(int2(floor(p.xz)));
-    float solid = n.y > 0.985 ? smoothstep(0.9, 0.45, p.y - ground) : 1.0;
+    float solid = Solid(p, n);
     float2 off = abs(p.xz - Eye.xz) / (PlaceP.y * 0.5);
     float reach = smoothstep(0.96, 0.60, max(off.x, off.y));
     float pixel = dist * 2.0 / (CamR.w * Screen.y);
@@ -527,7 +519,7 @@ float HazeDepth(float3 rd, float dist, float2 px)
     {
         float k = (i + 1) / 10.0, next = from + (end - from) * k * k, t = lerp(was, next, j);
         float3 p = Eye.xyz + rd * t;
-        float over = max(p.y - PlaceP.x, 0.0);
+        float over = low > 0.01 ? max(p.y - GroundAt(p.xz), 0.0) : 0.0;
         float2 at = p.xz - Carry.xy * 0.55;
         float2 broad = Noise4(at / 71.0 + p.y * 0.011).rg;
         float n = broad.r * 0.65 + Noise4(at / 23.0 + 0.4 - p.y * 0.03).g * 0.35;
@@ -575,7 +567,7 @@ float3 Halo(float2 px, float3 tone)
 float WhirlAt(float3 rd, float dist)
 {
     float2 flat = rd.xz, to = WhirlP.xy - Eye.xz;
-    float l2 = max(dot(flat, flat), 1e-4), base = PlaceP.x, sum = 0.0;
+    float l2 = max(dot(flat, flat), 1e-4), base = PlaceP.w, sum = 0.0;
     float mid = dot(to, flat) / l2;                                 // where the look passes nearest to it
     if (mid < 1.0) return 0.0;
     float j = Hash(flat) - 0.5;
@@ -688,7 +680,6 @@ float4 PSWorld(VF i) : SV_Target
 
     if (!hit)
     {
-        [branch] if (NightP.x > 0.004) col += Aurora(rd, px) * NightP.x * 1.5;
         col = Cloud(col, rd, tone);
         [branch] if (NightP.z > 0.004) col += IceRing(rd) * NightP.z * (tone * 0.60 + 0.002) * (1.0 - 0.7 * CloudP.x * CloudP.y);
     }
@@ -696,9 +687,9 @@ float4 PSWorld(VF i) : SV_Target
     {
         n = NormalAt(px, p, 1.5);
         open = OpenAt(p);
-        col = Wetten(col, px, p, n, rd, dist, open, tone, mirror, seen);
         float blown = max(FlyP.z, SnowP.x * smoothstep(3.0, 9.0, WindP.w) * 0.7) * smoothstep(2.0, 7.0, WindP.w), dry = 1.0;
-        [branch] if (n.y > 0.3 && open > 0.0 && max(SnowP.w, blown) > 0.01 && Mapped(p.xz)) dry = Dry(p);
+        [branch] if (n.y > 0.3 && open > 0.0 && (max(SnowP.w, blown) > 0.01 || GroundP.x > 0.004 && dist < 60.0) && Mapped(p.xz)) dry = Dry(p);
+        col = Wetten(col, px, p, n, rd, dist, open, dry, tone, mirror, seen);
         col = LieSnow(col, px, p, n, dist, open, dry, tone);
         [branch] if (blown > 0.02 && n.y > 0.7 && open > 0.0)
         {
@@ -730,7 +721,7 @@ float4 PSWorld(VF i) : SV_Target
     {
         float2 g = p.xz - Carry.xy * 0.8;
         float sheet = Noise3(float3(g * 0.16, 5.0)) * 0.6 + Noise3(float3(g * 0.55, 8.0)) * 0.4;
-        float mist = smoothstep(0.35, 1.0, RainP.x) * exp(-max(p.y - PlaceP.x, 0.0) * 1.4) * smoothstep(3.0, 22.0, dist) * (0.05 + 0.30 * smoothstep(0.42, 0.72, sheet) * (0.4 + 0.6 * WindP.z));
+        float mist = smoothstep(0.35, 1.0, RainP.x) * exp(-max(p.y - GroundAt(p.xz), 0.0) * 1.4) * smoothstep(3.0, 22.0, dist) * (0.05 + 0.30 * smoothstep(0.42, 0.72, sheet) * (0.4 + 0.6 * WindP.z));
         col = lerp(col, tone * 0.95, mist * OpenAt(p));
     }
     // over baking ground the far flats give back the sky, as if water lay there
@@ -919,7 +910,7 @@ VM VSMote(uint id : SV_VertexID)
     float fade = edge * settled * smoothstep(0.7, kind == 1 || kind == 4 || kind == 7 ? 3.4 : kind == 0 ? 4.0 : 2.0, w);
     fade *= kind == 0 || kind == 3 ? saturate(size / drawn + (kind == 0 ? 0.24 : 0.16)) : min(1.0, size * size / (drawn * drawn) + 0.22);
     if (kind == 1 || kind == 2) fade *= lerp(1.0, 0.45, saturate(len / (drawn * 14.0)));   // the longer the blur, the thinner it is spread
-    if (kind == 3) fade *= exp(-max(at.y - PlaceP.x, 0.0) * 0.30) * (0.35 + 0.65 * WindP.z);
+    if (kind == 3) fade *= exp(-max(at.y - GroundAt(at.xz), 0.0) * 0.30) * (0.35 + 0.65 * WindP.z);
     float glow = 1.0;
     if (kind == 6) { float beat = frac(t * (0.16 + 0.14 * hs) + hl); glow = smoothstep(0.0, 0.10, beat) * smoothstep(0.42, 0.14, beat); fade = edge * smoothstep(0.7, 2.0, w) * glow * settled; drawn = max(size * 5.0, 4.2 * Screen.y / 1440.0 + 0.6); }
     if (fade < 0.01) return o;
@@ -1038,7 +1029,7 @@ float4 PSFinal(VF i) : SV_Target
         float3 p;
         bool hit = SurfaceAt(px, p);
         float dist = hit ? length(p - Eye.xyz) : 200.0;
-        float over = hit ? p.y - PlaceP.x : (RayDir(px).y * 60.0);
+        float over = hit ? p.y - GroundAt(p.xz) : (RayDir(px).y * 60.0);
         float k = AirP.x * smoothstep(9.0, 50.0, dist) * exp(-max(over, 0.0) * 0.16) * GroundP.y;
         float2 s = px / Screen.y;
         float2 bend = Noise4(float2(s.x * 2.6, s.y * 5.2 + Misc.x * 0.16)).rg + Noise4(float2(s.x * 6.1 + 0.3, s.y * 11.0 + Misc.x * 0.31)).gr * 0.5 - 0.75;

@@ -104,6 +104,10 @@ public sealed class WorldView
     public Action? MeasureLimbs;
     /// The character's hair, tail and the like this frame (Anatomy.LooseParts), read when asked for; null when nothing can say.
     public Func<IReadOnlyList<Vector4>>? Loose;
+    /// The skin and clothes of the character as triangles, and how their bones stand this frame, read when asked for; null until the models are read, and when they cannot be.
+    public Func<Anatomy.WornPose?>? Worn;
+    /// Whether Worn may still come to give something.
+    public Func<bool>? WornPending;
     /// Null when there is no local character to speak of.
     public BodyPose? Body;
 

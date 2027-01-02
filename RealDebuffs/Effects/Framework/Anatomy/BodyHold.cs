@@ -17,6 +17,8 @@ public sealed class BodyHold
     public readonly LimbPull[] Limbs = new LimbPull[TentacleHoldController.Limbs];
     /// Scales every pull.
     public float Strength = 1f;
+    /// They are trying to get free just now: how hard, 0..1, over the struggling they do anyway. The host's to say (EscapeTrial.Effort).
+    public float Effort;
     /// How much free arms go out for balance, 0..1.
     public float Balance = 1f;
 
@@ -25,6 +27,8 @@ public sealed class BodyHold
     public int Choice;
     /// It weighs on the character enough that they can only walk; or they are held fast and go nowhere. The host may make that so (MovementGrip).
     public bool Slows, Stops;
+    /// Their feet do not go where they are told: in which way (Astray), 0 if they do.
+    public int Lost;
     /// They are made fast to a place, and get no farther from it than Reach (yalms, level); 0: they are not.
     public Vector3 Tether;
     public float Reach;
@@ -40,6 +44,6 @@ public sealed class BodyHold
     /// Limbs held or not, there is something to pose the body for.
     public bool Poses => Stone > 0f || Any;
 
-    public void Clear() { Stone = Hands = 0f; StoneSeed = 0; Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; Tether = default; Reach = 0f; }
-    public void CopyFrom(BodyHold o) { Stone = o.Stone; Hands = o.Hands; StoneSeed = o.StoneSeed; o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; Tether = o.Tether; Reach = o.Reach; }
+    public void Clear() { Lost = 0; Effort = 0f; Stone = Hands = 0f; StoneSeed = 0; Array.Clear(Limbs); Strength = Balance = 1f; Take = HoldTake.Haul; Choice = 0; Slows = Stops = false; Tether = default; Reach = 0f; }
+    public void CopyFrom(BodyHold o) { Lost = o.Lost; Effort = o.Effort; Stone = o.Stone; Hands = o.Hands; StoneSeed = o.StoneSeed; o.Limbs.CopyTo(Limbs, 0); Strength = o.Strength; Balance = o.Balance; Take = o.Take; Choice = o.Choice; Slows = o.Slows; Stops = o.Stops; Tether = o.Tether; Reach = o.Reach; }
 }

@@ -10,7 +10,8 @@ public readonly record struct ModelVertex(Vector3 Position, string Bone, (string
 /// Anything that does not add up returns false; nothing is guessed.
 public static class ModelFile
 {
-    public static bool TryRead(byte[] data, int maxVertices, out List<ModelVertex> vertices, out string error)
+    /// triangles: filled with three vertices each when given, and then every vertex is read, none thinned out.
+    public static bool TryRead(byte[] data, int maxVertices, out List<ModelVertex> vertices, out string error, List<int>? triangles = null)
     {
         vertices = new List<ModelVertex>();
         error = string.Empty;
@@ -24,6 +25,7 @@ public static class ModelFile
             int declarations = r.ReadUInt16();
             r.ReadUInt16();                                       // materials
             uint vertexData = r.ReadUInt32();                     // the finest level of detail
+            s.Position = 28; uint indexData = r.ReadUInt32();     // its triangles
             s.Position = 68;
 
             // One declaration per mesh: up to 17 elements of 8 bytes, ended by stream 255.
@@ -60,13 +62,15 @@ public static class ModelFile
             s.Position += 56 + 2 * 60;                            // rest of this level and the other two
             if ((flags & 0x10) != 0) s.Position += 3 * 40;        // extra levels
 
-            var meshes = new (int Count, int Table, uint[] Offset, byte[] Stride)[meshCount];
+            var meshes = new (int Count, int Table, uint[] Offset, byte[] Stride)[meshCount]; var faces = new (uint Count, uint Start)[meshCount];
             for (int m = 0; m < meshCount; m++)
             {
                 int count = r.ReadUInt16();
-                s.Position += 2 + 4 + 2 + 2 + 2;                  // padding, index count, material, submeshes
+                s.Position += 2;                                  // padding
+                uint corners = r.ReadUInt32();
+                s.Position += 2 + 2 + 2;                          // material, submeshes
                 int table = r.ReadUInt16();
-                r.ReadUInt32();                                   // start index
+                faces[m] = (corners, r.ReadUInt32());
                 meshes[m] = (count, table, new[] { r.ReadUInt32(), r.ReadUInt32(), r.ReadUInt32() },
                     new[] { r.ReadByte(), r.ReadByte(), r.ReadByte() });
                 r.ReadByte();                                     // stream count
@@ -118,7 +122,9 @@ public static class ModelFile
                     continue;
 
                 // Thin very dense meshes evenly: the outline survives and the work stays bounded.
-                int step = Math.Max(1, mesh.Count / 6000);
+                int step = triangles != null ? 1 : Math.Max(1, mesh.Count / 6000);
+                if (triangles != null && vertices.Count + mesh.Count > maxVertices) continue;
+                int[]? now = triangles != null ? new int[mesh.Count] : null; if (now != null) Array.Fill(now, -1);      // where each vertex of this mesh has gone
                 for (int v = 0; v < mesh.Count && vertices.Count < maxVertices; v += step)
                 {
                     long At((byte Stream, byte Offset, byte Type, byte Usage) e) => vertexData + mesh.Offset[e.Stream] + (long)v * mesh.Stride[e.Stream] + e.Offset;
@@ -149,7 +155,15 @@ public static class ModelFile
                         shares.Add((bones[table[ix[i]]], w[i] / total));
                         if (w[i] > most) { most = w[i]; name = bones[table[ix[i]]]; }
                     }
-                    if (name.Length > 0 && TentaclePoseMath.IsFinite(p)) vertices.Add(new ModelVertex(p, name, shares.ToArray()));
+                    if (name.Length > 0 && TentaclePoseMath.IsFinite(p)) { if (now != null) now[v] = vertices.Count; vertices.Add(new ModelVertex(p, name, shares.ToArray())); }
+                }
+                if (now == null) continue;
+                s.Position = indexData + faces[m].Start * 2L;
+                for (uint k = 0; k + 2 < faces[m].Count; k += 3)
+                {
+                    int a = r.ReadUInt16(), b = r.ReadUInt16(), c = r.ReadUInt16();
+                    if (a >= now.Length || b >= now.Length || c >= now.Length || a == b || b == c || a == c || now[a] < 0 || now[b] < 0 || now[c] < 0) continue;
+                    triangles!.Add(now[a]); triangles.Add(now[b]); triangles.Add(now[c]);
                 }
             }
 

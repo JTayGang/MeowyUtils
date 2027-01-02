@@ -28,7 +28,7 @@ public sealed class HauledBody
     TailSim? _tail;
     Posture? _posture;
     int _choice;
-    float _up, _pace, _strain, _tailLoose;
+    float _up, _pace, _strain, _tailLoose, _effort;
     /// Off its feet it hangs on a line.
     bool _hung, _pinned;
     bool _dropped, _tempered;
@@ -67,7 +67,7 @@ public sealed class HauledBody
     public void Drop()
     {
         _statue.Reset(); _controller.Reset(); _ragdoll.Invalidate(); _bearing.Reset(); _facing.Reset(); _hands?.Reset(); _tail?.Reset();
-        _posture = null; _taken = _up = _pace = _strain = _tailLoose = _lain = 0f; _dropped = _tempered = _wrote = false;
+        _posture = null; _effort = _taken = _up = _pace = _strain = _tailLoose = _lain = 0f; _dropped = _tempered = _wrote = false;
     }
 
     public HauledBody()
@@ -180,6 +180,15 @@ public sealed class HauledBody
         _controller.Struggle = _solver.Struggle = _config.Style == HoldStyle.PinToGround && _up > 0f ? Lerp(0.50f, 0.20f, tired) : _strain * Lerp(1f, 0.72f, tired);
         _config.HipLed = _pinned; _config.Mired = _pinned && (_choice & Anatomy.Posture.Mired) != 0; _solver.Grounded = _pinned && _config.Style == HoldStyle.PinToGround; _solver.HeadStruggle = _pinned && _config.Style == HoldStyle.PinToGround ? 0.25f : 1f; _solver.TrunkStruggle = _solver.HeadStruggle < 1f ? 0.6f : 1f;
         if (_pinned && _config.Style == HoldStyle.PinToGround && _up > 0f) _controller.Struggle = Lerp(1f, 0.72f, tired);      // as hard as in the air; the muscles less, which would shake the head
+        // trying to get free it gives all it has, tired or not; held down the muscles get less of that, or the head would shake
+        _effort += (Saturate(hold.Effort) - _effort) * (1f - Exp(-dt * 5f));
+        if (_effort > 0.001f)
+        {
+            _controller.Struggle = Lerp(_controller.Struggle, 1f, _effort);
+            _solver.Struggle = Lerp(_solver.Struggle, _solver.Grounded ? Max(_solver.Struggle, 0.65f) : 1f, _effort);
+        }
+        _solver.Effort = _effort * (_solver.Grounded ? 0.6f : 1f);
+        _config.GroundStruggle = Lerp(0.55f, 1.25f, _effort); _config.GroundHaste = Lerp(1f, 1.9f, _effort);
         // dropped, it goes on struggling with nothing, in fits that die down
         _lain = _up > 0f && _controller.Phase == HoldPhase.Releasing ? _lain + dt : 0f;
         _solver.Twitch = _lain > 0f ? Smooth(Saturate((_lain - 0.35f) / 0.4f)) * Lerp(1f, 0.45f, Saturate(_lain / Lie)) * _controller.BlendWeight : 0f;

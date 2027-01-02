@@ -34,7 +34,7 @@ public sealed class SceneRenderer
         FrameProbe.Mark(FrameProbe.Phase.BelowVeil);
         DrawParticles(scene, _schedule.BelowVeil, in ctx);
         if (scene.Vignette.Over) DrawVignette(scene, globalAlpha);
-        if (fx != null) fx.Over = true;
+        if (fx != null) { fx.LaySlots(); fx.Over = true; }
 
         FrameProbe.Mark(FrameProbe.Phase.Strokes);
         for (int i = 0; i < scene.Strokes.Count; i++)

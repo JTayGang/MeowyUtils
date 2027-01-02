@@ -3,7 +3,7 @@ namespace RealDebuffs.Effects;
 /// Petrification: the character turns to granite where they stand. They fight it with whatever is still theirs, and what the stone reaches keeps the shape it was in (Anatomy.Statue).
 public sealed class PetrificationEffect : AfflictionEffect, IReceivesTimer
 {
-    public override string? HardcoreNote => "You can't move, jump or turn while you turn to stone. You struggle, and freeze as a statue. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "You can't move, jump or turn while you turn to stone. You struggle, and freeze as a statue. That lasts in combat too. While the game itself holds you, this adds nothing to it.";
     public override bool HardcoreNeedsWorld => true;
 
     public PetrificationEffect() : base(DebuffKind.Petrification, "Petrification", "Your own body turns to granite from the feet and hands upward, hair and tail with it, while you struggle; what it has reached freezes as it was, and the colour drains out of the world in splotches until none is left. You can't move, turn or jump. It breaks away plate by plate as it lifts.",

@@ -394,6 +394,9 @@ public sealed class EffectScene
     /// What has hold of the character's limbs this frame, for the host to pose the body by (nothing, unless an effect says so).
     public readonly Anatomy.BodyHold Hold = new();
 
+    /// The icons on the game's hotbars, for an effect that covers them (IUsesHotbar); empty unless one may.
+    public readonly List<HotbarSlot> Hotbar = new();
+
     /// The character is wet through this frame; the host may have the game show them so.
     public bool Soaked;
 
@@ -441,12 +444,22 @@ public sealed class EffectScene
     /// What the effect that emits now is to show, and whether it may do more than look: hold the player back, lift them, soak them. Set by Begin; whoever calls no Begin gets all of it.
     public Shown Shown { get; private set; }
     public bool Hardcore { get; private set; } = true;
+    /// Its status was taken off early (Esuna and the like), and did not run out: what is left of it may still grab at the player and slow them, but no longer has them fast.
+    public bool Cleansed { get; private set; }
+    /// Whether the effect that emits now may have the player fast: lift them, pin them, keep them where they are. Hardcore alone says whether it may slow them.
+    public bool Keeps => Hardcore && !Cleansed;
+    /// The player has fought free (EscapeTrial): whatever has them fast lets go this frame. Set by the host.
+    public bool Escaped;
+    /// The effects that have the player fast this frame, and let go only for Escaped.
+    public readonly HashSet<DebuffKind> Captors = new();
+    public void Captive() => Captors.Add(CurrentOwner);
     readonly Shown[] _shownOf = new Shown[256];
     WorldView? _world; VignetteRequest _vignette; int _strokes, _particles, _regions, _impacts;
 
     /// Before an effect emits. Without its world half it knows of no world, and lays out on the screen what it has for that.
-    public void Begin(DebuffKind owner, Shown shown, bool hardcore)
+    public void Begin(DebuffKind owner, Shown shown, bool hardcore, bool cleansed = false)
     {
+        Cleansed = cleansed;
         CurrentOwner = owner; Shown = _shownOf[(byte)owner] = shown; Hardcore = hardcore;
         _world = World; _vignette = Vignette; _strokes = Strokes.Count; _particles = Particles.Count; _regions = Regions.Count; _impacts = Impacts.Count;
         if (shown == Shown.Screen) World = null;
@@ -464,7 +477,7 @@ public sealed class EffectScene
             Sift(Regions, _regions, static r => r.State != null && !r.HasEdge);
             Sift(Impacts, _impacts, static _ => false);
         }
-        World = _world; Shown = Shown.Both; Hardcore = true;
+        World = _world; Shown = Shown.Both; Hardcore = true; Cleansed = false;
         if (Gpu.Fx is { } fx) fx.NoGlass = false;
     }
 
@@ -489,6 +502,8 @@ public sealed class EffectScene
         Gpu.Clear();
         Flashes.NextFrame();
         Hold.Clear();
+        Captors.Clear(); Escaped = false;
+        Hotbar.Clear();
         Soaked = false;
         Vignette = default;
         CurrentOwner = default;

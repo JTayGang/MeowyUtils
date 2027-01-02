@@ -1,14 +1,36 @@
 namespace RealDebuffs.Effects;
 
-/// Infirmity, as the game has it: "HP recovery via healing magic is reduced". It is what Twintania's Death Sentence, the claws of dragons and the slashes of voidsent leave in someone: a wound that eats healing.
-/// So there are three burning gashes across the character's chest, and every few seconds healing comes up round them as white lilies, full of light. The wound drinks that light, and the lilies blacken from
+/// Infirmity, as the game has it: "HP recovery via healing magic is reduced". So a curse is written on them that eats healing: a tattoo, on the breast and between the shoulders the flower of healing
+/// hung head down with thorns closing round it, and from it a vine of thorns down every limb. Every few seconds healing comes up round them as white lilies, full of light. The tattoo drinks that light, and the lilies blacken from
 /// the tips, hang their heads and crumble. One in every wave holds out longer than the rest: healing is reduced, not refused.
-public sealed class InfirmityEffect : AfflictionEffect
+public sealed class InfirmityEffect : AfflictionEffect, IUsesHotbar, IReactsToBlockedHealing
 {
-    public InfirmityEffect() : base(DebuffKind.Infirmity, "Infirmity", "A wound that eats healing: white lilies full of light spring up around you, and the burning gashes across your chest drink them until they blacken and crumble.",
+    public InfirmityEffect() : base(DebuffKind.Infirmity, "Infirmity", "A curse that eats healing: a tattoo of thorns burns itself into your skin from a hanging flower on your chest and back, and white lilies full of light spring up around you, only for the marks to drink them until they blacken and crumble.",
         PaintOrder.Infirmity, "Infirmity", ["infirm", "infirmity", "frail"], "region.withered-lilies", vignette: 0xFF240C1C, thickness: 0.20f, strength: 0.42f) { }
 
-    /// One lily. Born: when it breaks the ground; Fades: when the wound begins to drink it; Slow: how much longer it takes to die.
+    public override string? HardcoreNote => "You can't heal yourself or anyone else. Every action and item meant for healing is stopped, and thorns close over its icon on your hotbars. Attacks, shields and defences still work, even those that heal a little on the side, and so does healing from others. That lasts in combat too.";
+
+    readonly SlotSpell _slots = new(); bool _refused;
+
+    public void OnHealingBlocked() => _refused = true;
+
+    /// Thorns over whatever heals. Only what the host says is being stopped: no cover without a block behind it.
+    protected override void Emit(EffectScene scene, in CastFrame f)
+    {
+        base.Emit(scene, in f);
+        if (f.Fresh) _slots.Clear();
+        if (!scene.Hardcore || scene.Gpu.Fx is not { } fx) return;
+        float heat = State is Memory m ? Memory.RefusedAt(f.Age - m.Refused) : 0f;
+        foreach (var slot in scene.Hotbar)
+        {
+            int s = f.Seed + 61403 + slot.Key * 977; bool gone = slot.Heals && !f.Leaving && f.Age > 0.35f + 1.3f * Hash01(s);
+            // what does not heal is clear at once: another page of the hotbar may have been turned to
+            float k = _slots.Step(slot.Key, gone ? 1f : 0f, f.Dt, 1.1f, slot.Heals || f.Leaving || scene.Cleansed ? 1.6f : 1000f);
+            fx.Slot(FxSlot.Withered, slot, Min(1f, f.Alpha * 1.5f), k, heat * (0.7f + 0.3f * Hash01(s + 1)), s, f.Color);
+        }
+    }
+
+    /// One lily. Born: when it breaks the ground; Fades: when the flower begins to drink it; Slow: how much longer it takes to die.
     internal struct Bloom
     {
         public Vector3 At, Lean; public float Born, Fades, Tall, Long, Slow; public int Seed;
@@ -61,8 +83,11 @@ public sealed class InfirmityEffect : AfflictionEffect
 
     internal sealed class Memory : AfflictionState
     {
-        public readonly Bloom[] Blooms = new Bloom[PerWave * Held], Glass = new Bloom[Rows * MostInRow * 2]; public int Waves; public float Next, Began = -9f, Drink; public Vector3 Was, Pace, Along, Step_; public bool Set;
-        /// How hard the wound drinks t seconds into a wave.
+        public readonly Bloom[] Blooms = new Bloom[PerWave * Held], Glass = new Bloom[Rows * MostInRow * 2]; public int Waves; public float Next, Began = -9f, Drink, Inked = -1f; public Vector3 Was, Pace; public bool Set;
+        /// When they last tried to heal and the curse had it.
+        public float Refused = -9f;
+        public static float RefusedAt(float t) => t <= 0f ? 0f : Smooth(Saturate(t / 0.22f)) * (1f - Smooth(Saturate((t - 0.55f) / 0.95f)));
+        /// How hard the flower drinks t seconds into a wave.
         public static float DrinkAt(float t) => Smooth(Saturate((t - 2.1f) / 0.75f)) * (1f - Smooth(Saturate((t - 3.05f) / 1.2f)));
     }
 
@@ -71,13 +96,15 @@ public sealed class InfirmityEffect : AfflictionEffect
     private protected override void Step(AfflictionState s, in CastFrame f)
     {
         var m = (Memory)s;
-        if (f.Fresh) { m.Set = false; m.Waves = 0; m.Next = 0.25f; m.Began = -9f; m.Pace = m.Along = default; Array.Clear(m.Blooms); Array.Clear(m.Glass); }
+        if (f.Fresh) { m.Set = false; m.Waves = 0; m.Next = 0.25f; m.Began = -9f; m.Inked = -1f; m.Refused = -9f; _refused = false; m.Pace = default; Array.Clear(m.Blooms); Array.Clear(m.Glass); }
         var body = s.World is { HasCamera: true } w ? w.Body : null;
         if (body != null)
         {
             if (m.Set && f.Dt > 1e-4f) { Vector3 v = (body.Root - m.Was) / f.Dt; v.Y = 0f; if (v.Length() > 12f) v = default; m.Pace = Vector3.Lerp(m.Pace, v, 1f - Exp(-f.Dt * 5f)); }
             m.Was = body.Root; m.Set = true;
         }
+        // the first stroke waits until their skin is known to draw on, a moment at most the first time
+        if (body != null && m.Inked < 0f && (s.World!.Worn?.Invoke() != null || s.World.WornPending?.Invoke() != true || f.Age > 2f)) m.Inked = f.Age;
         if (f.Age >= m.Next && !f.Leaving)
         {
             int n = unchecked(f.Seed + m.Waves * 6151), half = m.Waves % Held; m.Waves++; m.Began = f.Age; m.Next = f.Age + HashRange(n + 1, 4.3f, 5.5f);
@@ -94,12 +121,16 @@ public sealed class InfirmityEffect : AfflictionEffect
                 b.Fades = f.Age + late + (hardy ? 3.3f : 2.0f + 0.35f * r / (1.75f * k) + HashRange(q + 5, 0f, 0.75f));
             }
         }
+        // what they meant to heal with is drunk at once, and some of the lilies with it
+        if (_refused && !f.Leaving && f.Age - m.Refused > 0.9f)
+        {
+            m.Refused = f.Age; int n = unchecked(f.Seed + (int)(f.Age * 60f) * 131);
+            for (int i = 0; i < m.Blooms.Length; i++) { ref var b = ref m.Blooms[i]; if (b.Long > 0f && b.Fades > f.Age) b.Fades = Min(b.Fades, Max(b.Born + 0.9f, f.Age + 0.45f * Hash01(n + i))); }
+            for (int i = 0; i < m.Glass.Length; i++) { ref var g = ref m.Glass[i]; if (g.Long > 0f && g.Fades > f.Age && f.Age - g.Born > 1f && Hash01(n + 100 + i) < 0.28f) g.Fades = f.Age + 0.45f * Hash01(n + 400 + i); }
+        }
+        _refused = false;
         Grow(m, f);
-        m.Drink = f.Leaving ? 0f : Memory.DrinkAt(f.Age - m.Began);
-        if (body == null) return;
-        // the gashes run slantwise over the chest, and go where it goes
-        Vector3 up = body[Joint.Neck] - body[Joint.Pelvis]; up = up.LengthSquared() > 1e-4f ? Vector3.Normalize(up) : Vector3.UnitY; float side = (f.Seed & 1) == 0 ? 1f : -1f;
-        m.Along = Vector3.Normalize(body.Left * (0.75f * side) + up * 0.66f); m.Step_ = Vector3.Normalize(up * 0.75f - body.Left * (0.66f * side));
+        m.Drink = f.Leaving ? 0f : Max(Memory.DrinkAt(f.Age - m.Began), Memory.RefusedAt(f.Age - m.Refused));
     }
 
     /// The field keeps itself: every place has two lilies, and the second comes up while the first is still dying, a little to one side.
@@ -129,17 +160,30 @@ public sealed class InfirmityEffect : AfflictionEffect
 
     internal static int InRow(int row, Vector2 size) => Math.Clamp((int)Round(Field[row].Many * size.X / size.Y / 1.7778f), 3, MostInRow);
 
-    internal static Vector3 Wound(BodyPose body) => Vector3.Lerp(body[Joint.Pelvis], body[Joint.Chest], 0.92f);
+    /// How far the marks go from the flower, yalms of someone 1.7 tall, and how long they take.
+    internal const float Farthest = 1.35f, Spreads = 2.2f;
 
-    protected override void Emit(EffectScene scene, in CastFrame f)
+    /// The parts of the body that are written on, two by two: upper arms, forearms, thighs, shins. The capsule of each (BodyPose.Rig), its ends, how far from the flower it begins, and how often its vine goes round it.
+    internal static readonly (int Part, Joint From, Joint To, float Begins, float Turns)[] Written = [(5, Joint.ShoulderL, Joint.ElbowL, 0.20f, 1f), (6, Joint.ElbowL, Joint.HandL, 0.48f, 1f), (8, Joint.Pelvis, Joint.KneeL, 0.38f, -0.5f), (9, Joint.KneeL, Joint.FootL, 0.80f, -1f)];
+
+    /// The turn that takes one direction to another the short way.
+    static Vector3 Carry(Vector3 v, Vector3 from, Vector3 to)
     {
-        base.Emit(scene, in f);
-        if (f.Leaving || scene.World?.Body is not { } body || State is not Memory { Drink: > 0.01f } m) return;
-        // a hand goes to it while it drinks
-        int arm = (m.Waves + f.Seed & 1) == 0 ? 0 : 1; if (scene.Hold.Limbs[arm].Held) return;
-        Vector3 to = Wound(body) + body.Forward * (0.12f * body.Scale) - body[arm == 0 ? Joint.HandL : Joint.HandR]; float far = to.Length(); if (far < 0.05f) return;
-        scene.Hold.Limbs[arm] = new() { Held = true, Pull = to / far * (Min(far, 0.26f * body.Scale) * m.Drink), Root = body.Root };
+        float c = Vector3.Dot(from, to); if (c < -0.9995f) return v; Vector3 x = Vector3.Cross(from, to);
+        return v * c + Vector3.Cross(x, v) + x * (Vector3.Dot(x, v) / (1f + c));
     }
+
+    /// Where the vine on a limb begins: carried along from how it hangs at rest, so that the ink stays on the skin however it is bent. On the legs it starts in front and goes round behind, where the camera mostly is. lower: the part beyond the elbow or the knee.
+    internal static Vector3 Facing(BodyPose body, int side, bool leg, bool lower)
+    {
+        Vector3 out_ = body.Left * (side == 0 ? 1f : -1f), f = body.Forward;
+        Vector3 Way(Joint a, Joint b) { Vector3 d = body[a + side] - body[b + side]; return d.LengthSquared() > 1e-6f ? Vector3.Normalize(-d) : -Vector3.UnitY; }
+        Vector3 rest = Vector3.Normalize(-Vector3.UnitY + f * 0.35f + (leg ? default : out_ * 0.35f)), first = out_ * 0.75f + f * (leg ? 0.66f : -0.66f); first = Vector3.Normalize(first - rest * Vector3.Dot(first, rest));
+        Vector3 hip = body[Joint.Pelvis] - body[Joint.KneeL + side], upper = leg ? (hip.LengthSquared() > 1e-6f ? Vector3.Normalize(-hip) : -Vector3.UnitY) : Way(Joint.ShoulderL, Joint.ElbowL); first = Carry(first, rest, upper);
+        return lower ? Carry(first, upper, leg ? Way(Joint.KneeL, Joint.FootL) : Way(Joint.ElbowL, Joint.HandL)) : first;
+    }
+
+    internal static Vector3 Wound(BodyPose body) => Vector3.Lerp(body[Joint.Pelvis], body[Joint.Chest], 0.92f);
 }
 
 internal sealed class RegionWitheredLilies : AfflictionLook
@@ -153,12 +197,26 @@ internal sealed class RegionWitheredLilies : AfflictionLook
     {
         if (s is not InfirmityEffect.Memory m) { OnGlass(fx, s, a); return; }
         float age = s.Age, k = body.Scale, since = age - m.Began, leave = Smooth(s.Leave); uint blight = Rgb(s, 168, 62, 255); Vector2 size = s.Size; Vector3 wound = InfirmityEffect.Wound(body);
-        // the light they come up with, and that the wound takes back
+        // the light they come up with, and that the flower takes back
         float light = Smooth(Saturate((since - 0.3f) / 1.2f)) * (1f - Smooth(Saturate((since - 2.2f) / 1.6f)));
         if (light > 0.01f && w.TrySphereRect(body.Root, 2.8f * k, size, out var llo, out var lhi))
             fx.World(FxWorld.Light, a * light, llo, lhi, 1.1f, color: Raw(196, 255, 150), d3: new(body.Root + new Vector3(0f, 0.35f * k, 0f), 0.55f * light), d4: default, d5: default);
-        if (!s.FirstPerson && w.TrySphereRect(wound, 0.55f * k, size, out var glo, out var ghi))
-            fx.Gash(wound, m.Along, m.Step_, 0.30f * k, a, Smooth(Saturate(age / 0.5f)) * (1f - leave), m.Drink, age, s.Seed, blight, glo, ghi);
+        if (!s.FirstPerson)
+        {
+            // written outward from the flower, and as it lifts they go the way they came. What is drunk runs in along them
+            float spread = m.Inked < 0f ? 0f : InfirmityEffect.Farthest * (1f - Pow(1f - Saturate((age - m.Inked - 0.1f) / InfirmityEffect.Spreads), 1.6f)) * (1f - leave), run = (InfirmityEffect.Farthest + 0.3f) * (1f - (since - 1.9f) / 1.9f); if (leave > 0f || since < 1.9f || run < 0f) run = -1f;
+            float tried = age - m.Refused; if (tried < 1.1f && leave <= 0f) run = (InfirmityEffect.Farthest + 0.3f) * (1f - tried / 1.1f);
+            if (tried < 1.7f && leave <= 0f) Refused(fx, body, wound, tried, k, a, blight, s.Seed + (int)(m.Refused * 60f));
+            // fixed to the skin itself when their models could be read; else by the body's rounded shapes, and then what hangs off it has to be left out
+            int rig = fx.OnSkin(w.Worn?.Invoke()); var hung = rig >= 0 ? default : fx.Hung(w.Loose?.Invoke()); BodyPose on = rig >= 0 ? fx.Worn!.Mesh.Stand : body; float ks = on.Scale;
+            fx.Marks(-1, on.Left, 0, wound - new Vector3(0f, 0.06f * k, 0f), 0.50f * k, a, spread, 0f, m.Drink, run, age, ks, s.Seed, blight, hung, rig);
+            for (int side = 0; side < 2; side++)
+                for (int i = 0; i < 4; i++)
+                {
+                    var p = InfirmityEffect.Written[i]; Vector3 from = body[p.From == Joint.Pelvis ? p.From : p.From + side], to = body[p.To + side];
+                    fx.Marks(p.Part + 6 * side, InfirmityEffect.Facing(on, side, i > 1, (i & 1) == 1), side == 0 ? p.Turns : -p.Turns, (from + to) * 0.5f, Vector3.Distance(from, to) * 0.5f + 0.16f * body.Girth, a, spread, p.Begins, m.Drink, run, age, ks, s.Seed + side * 7, blight, hung, rig);
+                }
+        }
 
         var all = m.Blooms; for (int i = 0; i < all.Length; i++) { Order[i] = i; Depth[i] = -Vector3.DistanceSquared(all[i].At, w.Eye); }
         Array.Sort(Depth, Order);
@@ -166,7 +224,7 @@ internal sealed class RegionWitheredLilies : AfflictionLook
         {
             ref var b = ref all[i]; float t = age - b.Born; if (b.Long <= 0f || t <= 0f) continue;
             var o = b.Stand(age, s.Leave); float gone = o.Gone, wilt = o.Wilt, droop = o.Droop, glow = o.Glow; if (gone >= 1f || Vector3.Distance(b.At, w.Eye) < 0.45f) continue;
-            // the stem gives with the air, strains toward the wound while it is drunk, and then the head goes down
+            // the stem gives with the air, strains toward the flower while it is drunk, and then the head goes down
             float air = InfirmityEffect.Breeze(b.At.X * 0.9f + b.At.Z * 0.5f, age, b.Seed), tall = b.Tall * o.Stem * (1f - 0.22f * gone); Vector3 out_ = new(b.Lean.X, 0f, b.Lean.Z); out_ = out_.LengthSquared() > 1e-4f ? Vector3.Normalize(out_) : Vector3.UnitX;
             Vector3 pull = wound - b.At; pull.Y = 0f; pull = pull.LengthSquared() > 1e-4f ? Vector3.Normalize(pull) : default; Vector3 axis = Vector3.Normalize(b.Lean + new Vector3(0.13f, 0f, 0.08f) * (air * (1f - 0.5f * droop)) + pull * (0.26f * o.Tug));
             Vector3 bend = b.At + axis * (tall * (0.66f + 0.10f * droop + 0.12f * o.Crook)), head = b.At + axis * (tall * (1f - 0.26f * droop - 0.08f * o.Crook)) + out_ * (tall * (0.12f + 0.34f * droop + 0.12f * o.Crook));
@@ -180,7 +238,7 @@ internal sealed class RegionWitheredLilies : AfflictionLook
             fx.Blade(b.At, bend, head, 0.0065f * k * (0.6f + 0.4f * Saturate(o.Stem)), false, a, 1f, Saturate(wilt * 1.2f - 0.15f), gone, b.Seed + 5, blight);
             fx.Lily(head, face, b.Long * o.Size, a * Saturate(t / 0.15f), Max(0f, o.Open), wilt, gone, glow, Hash01(b.Seed) * Tau, b.Seed, blight);
 
-            // its light, drawn off to the wound: it winds in, green and gold, and is violet by the time it gets there
+            // its light, drawn off to the flower: it winds in, green and gold, and is violet by the time it gets there
             float x0 = age - b.Fades; if (x0 < 3f * b.Slow && x0 > -0.15f && leave <= 0f)
                 for (int j = 0; j < 14; j++)
                 {
@@ -208,18 +266,37 @@ internal sealed class RegionWitheredLilies : AfflictionLook
                     fx.Spark(FxSpark.Ash, p, p, r, r, Raw(58, 46, 60, a * (1f - Smooth(Saturate((y - 0.8f) / 0.7f)))), 1f, q, minPx: 0.8f);
                 }
         }
-        // a breath of the dark comes out of the wound as it has its fill
+        // a breath of the dark comes out of the flower as it has its fill
         if (!s.FirstPerson && leave <= 0f)
             for (int i = 0; i < 9; i++)
             {
-                float u = Life(s, 30 + i, 1.6f + 0.7f * Hash01(i * 7), out int n), r = (0.03f + 0.10f * u) * k; Vector3 p = wound + m.Along * (HashRange(n, -0.22f, 0.22f) * k) + (body.Forward * 0.13f + new Vector3(0.05f * Sin(age + i), 0.42f * u, 0f)) * k;
+                float u = Life(s, 30 + i, 1.6f + 0.7f * Hash01(i * 7), out int n), r = (0.03f + 0.10f * u) * k; Vector3 p = wound + body.Left * (HashRange(n, -0.22f, 0.22f) * k) + (body.Forward * 0.13f + new Vector3(0.05f * Sin(age + i), 0.42f * u, 0f)) * k;
                 fx.Spark(FxSpark.Vapor, p, p, r, r, Raw(34, 18, 44, a * (0.16f + 0.30f * m.Drink) * Appear(u, 0.2f, 0.4f)), 1f, n, softness: 0.1f);
                 if (i < 6) { Vector3 e = p + Scatter(n) * (0.10f * k); fx.Spark(FxSpark.Mote, e, e, 0.004f * k, 0.004f * k, WithAlpha(blight, a * Appear(u) * (0.4f + 0.6f * m.Drink)), 1.4f, n, glow: 2.5f); }
             }
         OnGlass(fx, s, a);
     }
 
-    /// The glass: a field of them along its foot, three rows deep. The wound takes them one here and one there; what it takes goes up in threads of light and is lost.
+    /// A heal that came to nothing: its light gathers in both hands, and is drawn up the arms into the flower instead.
+    static void Refused(FxBatch fx, BodyPose body, Vector3 wound, float t, float k, float a, uint blight, int seed)
+    {
+        for (int side = 0; side < 2; side++)
+        {
+            Vector3 hand = body[Joint.HandL + side], elbow = body[Joint.ElbowL + side], shoulder = body[Joint.ShoulderL + side], out_ = body.Left * (side == 0 ? 1f : -1f);
+            float glow = Smooth(Saturate(t / 0.18f)) * (1f - Smooth(Saturate((t - 0.35f) / 0.5f))), r0 = 0.075f * k * (0.6f + 0.4f * glow);
+            fx.Spark(FxSpark.Mote, hand, hand, r0, r0, WithAlpha(LerpColor(Raw(214, 255, 150), blight, Smooth(Saturate((t - 0.35f) / 0.4f))), a * 0.8f * glow), 1f, seed + side, glow: 3f);
+            for (int j = 0; j < 26; j++)
+            {
+                int q = seed + 900 + side * 400 + j * 17; float u = (t - 0.42f * Hash01(q)) / HashRange(q + 1, 0.75f, 1.2f); if (u <= 0f || u >= 1f) continue;
+                Vector3 off = Scatter(q + 2) * (0.085f * k) + out_ * (0.03f * k);
+                Vector3 At(float y) { y = Saturate(y); y = y * y * (1.5f - 0.5f * y) * 3f; return (y < 1f ? Vector3.Lerp(hand, elbow, y) : y < 2f ? Vector3.Lerp(elbow, shoulder, y - 1f) : Vector3.Lerp(shoulder, wound, y - 2f)) + off * (y < 2f ? 1f : 3f - y); }
+                uint col = LerpColor(Raw(206, 255, 140), blight, Smooth(Saturate((u - 0.40f) / 0.4f))); float r = HashRange(q + 4, 0.005f, 0.010f) * k, seen = a * Appear(u, 0.12f, 0.85f); Vector3 p = At(u);
+                fx.Spark(FxSpark.Mote, p, p, r, r, WithAlpha(col, seen), 1.3f, q, glow: 4.5f); fx.Spark(FxSpark.Mote, At(u - 0.05f), p, r * 0.16f, r * 0.2f, WithAlpha(col, seen * 0.35f), 0.8f, q, glow: 1.5f);
+            }
+        }
+    }
+
+    /// The glass: a field of them along its foot, three rows deep. The curse takes them one here and one there; what it takes goes up in threads of light and is lost.
     private protected override void OnGlass(FxBatch fx, AfflictionState s, float a)
     {
         if (s is not InfirmityEffect.Memory m) return;

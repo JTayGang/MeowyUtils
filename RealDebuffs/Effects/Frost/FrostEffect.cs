@@ -2,7 +2,7 @@ namespace RealDebuffs.Effects;
 
 /// Frost. In the world, snow settles over everything and ice breaks out of the ground (Icescape), with only a rim of frost on the glass.
 /// Without a camera, the older frost: condensation, then creeping ice (ferns, glints, mist from one growth field) and wind-blown snow.
-public sealed class FrostEffect : SceneEffect, IUsesWorld
+public sealed class FrostEffect : SceneEffect, IUsesWorld, IUsesHotbar
 {
     public override IReadOnlyList<SwappableSlot> Slots { get; } =
     [
@@ -46,6 +46,24 @@ public sealed class FrostEffect : SceneEffect, IUsesWorld
     public override float FadeOutSeconds => 30f;
     const float GlassClears = 0.16f;   // of that, for what is on the glass
 
+    public override string? HardcoreNote => "Your hotbars ice over and stay frozen: the icons and their cooldowns are hard to make out until the frost is gone. The buttons still work. That lasts in combat too.";
+
+    const float HotbarClears = 0.05f;      // of the thaw: the hotbars are free well before the world is
+    readonly SlotSpell _iced = new();
+
+    /// The ice takes a few icons first and spreads to the rest.
+    void EmitFrozen(EffectScene scene, float strength)
+    {
+        if (_f.Fresh) _iced.Clear();
+        if (!scene.Hardcore || scene.Gpu.Fx is not { } fx) return;
+        foreach (var slot in scene.Hotbar)
+        {
+            int s = _f.Seed + 90001 + slot.Key * 1013;
+            float to = _f.Age < HashRange(s, 0.6f, 4.5f) ? 0f : 1f - Saturate(_f.Leave / HotbarClears);
+            fx.Slot(FxSlot.Frozen, slot, Min(1f, strength * 2f), _iced.Step(slot.Key, to, _f.Dt, 0.42f, 1.2f), 0f, s, _f.Color);
+        }
+    }
+
     public FrostEffect() : base(DebuffKind.Frost, "Frostbite / Deep Freeze",
         "Snow settles over the world and shards of ice break out of the ground around you, while frost rims the edge of your sight.",
         PaintOrder.Frost, new Dictionary<string, float> { ["Frostbite"] = 0.55f, ["Deep Freeze"] = 1.0f },
@@ -82,6 +100,8 @@ public sealed class FrostEffect : SceneEffect, IUsesWorld
             int flakes = Math.Clamp((int)(380f * Sqrt(f.Size.X * f.Size.Y / (1920f * 1080f))), 200, 560);
             _snow.Build(flakes, seed + 23, f.Size);
         }
+
+        EmitFrozen(scene, strength);
 
         float thaw = Min(1f, onGlass);  // the front retreats as the effect fades out
         float prog = FrostField.ProgressAt(f.Age) * Pow(thaw, 0.6f) * (_aura.On ? GlassReach : 1f);

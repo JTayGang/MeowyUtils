@@ -279,6 +279,8 @@ public sealed class HoldConfig
     public GroundShape GroundShape = GroundShape.Auto;
     /// Size of the hip and chest heaves on the ground, as a multiple; the Struggle setting switches and scales it too.
     public float GroundStruggle = 1f;
+    /// How much quicker than usual those come, as a multiple: trying to get free.
+    public float GroundHaste = 1f;
     /// A body on the ground heaves from the shoulders, as if to sit up, and leaves its hips where they are.
     public bool ChestLed;
     /// Held down, it fights in bouts from the hips, wrenched from side to side, with the arms and legs pulled in against what holds them; the chest and head stay about where they are.
@@ -620,7 +622,7 @@ public sealed class TentacleHoldController
                 _holds[i] = new SuspensionHold
                 {
                     Active = true, Joint = JointOf(i), Anchor = ToWorld(_anchorLocal[i]), Grip = grip[i],
-                    TiedToBack = tied, TieOffset = tied ? TieOffset(i, body, _pose) : default,
+                    TiedToBack = tied, TieOffset = tied ? TieOffset(i, body, _pose) : default, TieHangs = tied && cfg.Style == HoldStyle.Suspend,
                 };
             }
             UpdateSupports(dt, player, grip, ease);
@@ -1341,7 +1343,7 @@ public sealed class TentacleHoldController
             float size = TentaclePoseMath.SmoothStep(0.7f, 1f, _lift) * room * (1f - pose.Milder) * k;
             // the trunk turns about the head: the chest goes along with the hips by its share of the way there
             float share = hips is { } p && back is { } q ? Saturate(1f - Vector3.Distance(p, q) / (m.PelvisToShoulder + 0.20f * k)) : 0f;
-            _writhe.Step(_dt, cfg.MotionSeed, Saturate(Struggle), share * (1f - pose.ChestStays), cfg.Mired);
+            _writhe.Step(_dt * cfg.GroundHaste, cfg.MotionSeed, Saturate(Struggle), share * (1f - pose.ChestStays), cfg.Mired);
             Vector3 swung = _writhe.Hips * size, thrown = _writhe.Chest * size;
             float wrench = Math.Clamp(_writhe.Hips.X / 0.11f, -1f, 1f), effort = size * Max(_writhe.Effort, 0.6f * Abs(wrench));
             swung.Y = Max(0f, swung.Y); thrown.Y = Max(0f, thrown.Y); Heave = swung.Y; Twist = _writhe.Twist * size / k * (arms == ArmPose.Overhead ? 0.45f : 1f);

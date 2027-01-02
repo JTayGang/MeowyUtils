@@ -39,7 +39,7 @@ public sealed class HysteriaEffect : SceneEffect, IUsesWorld
     public override float FadeOutSeconds => Captivity.Lingering;
     protected override float MaxStep => 0.05f;
 
-    public override string? HardcoreNote => "Hands that have hold of you slow you to a walk, and drag you to the ground, where you can't move. Without this they only grab at you as you pass. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "Hands that have hold of you slow you to a walk, and drag you to the ground, where you can't move. When the popup comes up, click it or tap Jump quickly to break free; a cleanse frees you at once. Without this they only grab at you as you pass. That lasts in combat too. While the game itself moves you about, they leave your controls alone.";
     public override bool HardcoreNeedsWorld => true;
 
     public HysteriaEffect() : base(DebuffKind.Hysteria, "Hysteria",

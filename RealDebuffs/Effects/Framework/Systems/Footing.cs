@@ -1,12 +1,10 @@
 namespace RealDebuffs.Effects.Framework;
 
-/// How long whatever has caught someone keeps them: the same for tentacles, hands, slime and snares.
+/// How long whatever has caught someone keeps them: until they fight free (EscapeTrial), or the debuff is cleansed. The same for tentacles, hands, slime and snares.
 internal static class Captivity
 {
-    /// Seconds it all lingers once the debuff is over, and how far into that it lets go of whoever is still held: after some 27 seconds.
-    public const float Lingering = 30f, LastHold = 0.92f;
-    /// Seconds someone is held at a time while the debuff lasts.
-    public const float Least = 14f, Most = 20f;
+    /// Seconds it all lingers once the debuff has run out, and how far into that it lets go in any case. The host stops the going at Stays for as long as someone is held.
+    public const float Lingering = 30f, LastHold = 0.92f, Stays = 0.6f;
 }
 
 /// Remembers which squares of ground had nothing to stand on, so that they are not asked about again every frame.

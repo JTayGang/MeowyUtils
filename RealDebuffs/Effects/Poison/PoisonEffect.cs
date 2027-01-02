@@ -27,7 +27,7 @@ public sealed class PoisonEffect : SceneEffect, IUsesWorld
     public override float FadeOutSeconds => Captivity.Lingering;
     protected override float MaxStep => 0.05f;
 
-    public override string? HardcoreNote => "Slime that has hold of you slows you to a walk, and pins you down, where you can't move. Without this it only grabs at you as you pass. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "Slime that has hold of you slows you to a walk, and pins you down, where you can't move. When the popup comes up, click it or tap Jump quickly to break free; a cleanse frees you at once. Without this it only grabs at you as you pass. That lasts in combat too.";
     public override bool HardcoreNeedsWorld => true;
 
     public PoisonEffect() : base(DebuffKind.Poison, "Poison",

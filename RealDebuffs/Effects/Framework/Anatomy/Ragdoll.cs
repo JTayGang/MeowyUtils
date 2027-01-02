@@ -10,6 +10,8 @@ public sealed class TentacleSuspensionSettings
     public float Muscle = 1f;
     /// 0..1 how hard the body fights the hold.
     public float Struggle = 0.3f;
+    /// 0..1 it is trying to get free: no pauses between the bouts, and wider.
+    public float Effort;
     /// 0..1: a body nothing holds, thrown about by spasms, now in one limb and now in another.
     public float Twitch;
     /// 0..1: how far limp ankles are braced while the feet come down, so the feet do not slap.
@@ -50,6 +52,8 @@ public struct SuspensionHold
     public bool TiedToBack;
     /// For a tie: sideways offset (+ is the character's left) and height above the pelvis along the spine, in metres, and how far behind the spine the point sits.
     public Vector3 TieOffset;
+    /// Tied to the back as the body hangs, and not as its animation stands.
+    public bool TieHangs;
 }
 
 /// One animated frame as the solver sees it; segment i starts at joint (BodyJoint)i. Positions are relative to Origin (the feet): far from the map origin, float positions quantise to microns and become velocity noise at a 1/1000 s substep, so the solver never works in raw world space.
@@ -138,6 +142,7 @@ public sealed class TentacleRagdoll
     readonly Contact[] _contacts = new Contact[22];
     readonly Pair[] _pairs = new Pair[24];
     readonly Pin[] _pins = new Pin[TentacleHoldController.HoldCount + HeldBodyInputs.MaxPins];
+    readonly Vector3[] _tieBack = new Vector3[TentacleJoints.Count];   // the small of the back as it hangs, for each of them, eased
     readonly Vector3[] _tieCarrot = new Vector3[TentacleJoints.Count];   // where each tied wrist is being held on the lumbar segment, still on its way to the back
     readonly bool[] _tieHas = new bool[TentacleJoints.Count];
     readonly bool[] _tieRoundabout = new bool[TentacleJoints.Count];   // this wrist is coming from too high or too far forward to go straight
@@ -402,6 +407,13 @@ public sealed class TentacleRagdoll
                 // The tie starts at the wrist's own place on the lumbar segment and draws it to the back at a limited speed, so
                 // binding the wrists never snaps an arm; a tie that has just been set up has no sudden pull.
                 Vector3 target = BackPoint(a, hold.TieOffset);
+                if (hold.TieHangs)
+                {
+                    // off the ground it hangs otherwise than the animation stands: a chest turned from the hips would have both hands off to a side. Gently, for the arms turn the trunk in their turn.
+                    Vector3 hung = HungBackPoint(hold.TieOffset);
+                    _tieBack[j] = _tieHas[j] ? Vector3.Lerp(_tieBack[j], hung, 1f - Exp(-dt / 0.15f)) : hung;
+                    target = _tieBack[j];
+                }
                 if (!_tieHas[j])
                 {
                     Vector3 wrist = _b[seg].X + Vector3.Transform(pin.Local, _b[seg].Q);
@@ -575,6 +587,16 @@ public sealed class TentacleRagdoll
         return Vector3.Transform(point - AnimatedCentre(a, 1), Quaternion.Conjugate(a.Frame[1]));
     }
 
+    /// The same by how the body itself hangs just now: on the line from between the shoulders to the pelvis, square behind the shoulders.
+    Vector3 HungBackPoint(Vector3 offset)
+    {
+        Vector3 l = Point(6, _b[6].Head), r = Point(7, _b[7].Head), pelvis = Point(0, _b[0].Head);
+        Vector3 up = TentaclePoseMath.NormalizeOr((l + r) * 0.5f - pelvis, Vector3.UnitY), across = l - r;
+        across = TentaclePoseMath.NormalizeOr(across - up * Vector3.Dot(across, up), Vector3.UnitX);
+        Vector3 point = pelvis + up * offset.Y + across * offset.X - Vector3.Cross(across, up) * offset.Z;
+        return Vector3.Transform(point - _b[1].X, Quaternion.Conjugate(_b[1].Q));
+    }
+
     void PrepareContacts(RagdollAnimation a, float floorY)
     {
         int n = 0;
@@ -665,6 +687,7 @@ public sealed class TentacleRagdoll
         float t = _time;
         float burst = Max(0f, Sin(t * 1.45f + 1.3f * Sin(t * 0.53f)));
         float fight = Saturate(s.Struggle) * (0.3f + 0.7f * burst * burst * burst) * held;
+        fight += (Saturate(s.Struggle) * held * (1.15f + 0.45f * burst) - fight) * Saturate(s.Effort);
         float twitch = Saturate(s.Twitch);
 
         for (int c = 1; c < Segments; c++)

@@ -1,7 +1,7 @@
 namespace RealDebuffs.Effects.Framework;
 
 /// Which vertex/pixel pair of Fx.hlsl draws an instance. Order is the renderer's and the lab's table: append only.
-public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Drench, Downpour, Shackle, Shade, Gel, Ooze, Pitch, Shatter, Bolt, Gale, Lily, Curse, Count }
+public enum FxPipe { Strip, Sprite, Soft, Facet, Shard, Screen, Fire, Frost, Lens, World, Spark, Liquid, Stone, Tar, Rain, Dust, Script, Hex, Pyre, Relic, Candle, Snow, Ice, Flesh, Burrow, Flurry, Drench, Downpour, Shackle, Shade, Gel, Ooze, Pitch, Shatter, Bolt, Gale, Lily, Curse, Veil, Slot, Spirit, Count }
 
 /// Strip pixel styles.
 public enum FxStrip { Glow, Fracture, Wound, Shade }
@@ -110,15 +110,16 @@ public sealed partial class FxBatch
     public Vector2 Screen;
     public int Dropped;
 
-    public bool HasUnder => B[0].Count + B[1].Count + B[2].Count > 0;
+    public bool HasUnder => B[0].Count + B[1].Count + B[2].Count + _slots.Count > 0;
     public bool HasOver => B[3].Count + B[4].Count + B[5].Count > 0;
     public bool HasContent => HasUnder || HasOver;
 
     public void Clear()
     {
         foreach (var b in B) { b.Count = 0; b.Runs.Clear(); }
-        Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null; ViewDepth = 0f; NoGlass = false;
-        FleshUsed = 0; Arms.Clear(); HasWater = false; Streams.Clear(); Crowns = Droplets = default; _crowns.Clear(); _droplets.Clear(); Irons.Clear(); Cords.Clear(); Outlines = HasTar = false; Solid.Clear(); Fine.Clear();
+        _slots.Clear();
+        Over = false; NeedsScene = false; Frost = null; Dropped = 0; UsesWorld = false; Snapshot = -1; View = null; ViewDepth = 0f; NoGlass = false; Worn = null;
+        FleshUsed = 0; Arms.Clear(); HasWater = false; Streams.Clear(); Crowns = Droplets = default; _crowns.Clear(); _droplets.Clear(); Irons.Clear(); Cords.Clear(); Cloths.Clear(); Outlines = HasTar = false; Solid.Clear(); Fine.Clear();
     }
 
     bool _backdrop = true;
@@ -377,9 +378,32 @@ public sealed partial class FxBatch
         if (Lily(2, alpha, half, (leaf ? 1f : 0f) + Min(back, 0.9f), Vector2.Min(Vector2.Min(a, b), c) - r, Vector2.Max(Vector2.Max(a, b), c) + r, tint) is { IsEmpty: false } d) { d[3] = new(a.X, a.Y, b.X, b.Y); d[4] = new(c.X, c.Y, wc, wa); d[5] = new(grown, wilt, (seed & 255) * 0.137f, gone); }
     }
 
-    /// Three gashes on whatever of the character is within reach, that burn along their edges. along: the way they run; step: from one to the next; open 0..1; drink 0..1: how hard they burn.
-    public void Gash(Vector3 at, Vector3 along, Vector3 step, float reach, float alpha, float open, float drink, float age, int seed, uint tint, Vector2 lo, Vector2 hi)
-    { if (View != null && open > 0.01f && Lily(3, alpha, drink, age, lo, hi, tint) is { IsEmpty: false } d) { d[3] = new(at, open); d[4] = new(along, reach); d[5] = new(step, (seed & 255) * 0.137f); } }
+    /// The tattoo on the skin of one part of the character: blades of ink that burn. part: its capsule (BodyPose.Rig), or -1 for the trunk, which bears the flower; rig: from OnSkin, and then facing and scale are those of that pose; facing: where its vine begins (the trunk: the character's left); turns: how often that goes round the limb, below 0 the other way;
+    /// spread: how far they have come from the seal, and begins: how far from it this part is (yalms at scale 1); drink 0..1: how hard they burn; run: where a run of light is, as spread, below 0 none; loose: from Hung.
+    public void Marks(int part, Vector3 facing, float turns, Vector3 at, float reach, float alpha, float spread, float begins, float drink, float run, float age, float scale, int seed, uint tint, (int First, int Count) loose, int rig = -1)
+    {
+        if (View == null || spread <= begins || !View.TrySphereRect(at, reach, Screen, out var lo, out var hi) || Lily(3, alpha, drink, age, lo, hi, tint) is not { IsEmpty: false } d) return;
+        d[2].W = run; d[3] = new(part, spread, begins, scale); d[4] = new(facing, turns); d[5] = new((seed & 255) * 0.137f, loose.First, loose.Count, rig + 1);
+    }
+
+    /// The character's skin, which the renderer draws into WornAt this frame (Worn.hlsl).
+    public Anatomy.WornPose? Worn;
+    /// Has that done, and gives where the capsules of the pose it was made in are, for Marks; -1 when there is none to draw.
+    public int OnSkin(Anatomy.WornPose? worn)
+    {
+        if (worn == null || FleshUsed + BodyPose.Capsules * 2 > FleshTexels) return -1;
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        int first = FleshUsed; worn.Mesh.Rig.CopyTo(FleshData, first); FleshUsed += BodyPose.Capsules * 2; Outlines = true; NeedsScene = UsesWorld = true; Worn = worn; return first;
+    }
+
+    /// What hangs off the character (WorldView.Loose), for the passes that have to tell it from the body.
+    public (int First, int Count) Hung(IReadOnlyList<Vector4>? loose)
+    {
+        int n = Math.Min(loose?.Count ?? 0, FleshTexels - FleshUsed) & ~1, first = FleshUsed; if (n == 0) return (0, 0);
+        if (FleshData.Length == 0) FleshData = new Vector4[FleshTexels];
+        for (int i = 0; i < n; i++) FleshData[FleshUsed++] = loose![i];
+        Outlines = true; return (first, n / 2);
+    }
 
     // ---- Windburn's storm (Gale.hlsl) ----
 

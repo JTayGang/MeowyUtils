@@ -1,6 +1,6 @@
 namespace RealDebuffs.Effects;
 
-/// Amnesia: milky fog with a slow spiral wound through it.
+/// Amnesia: everything goes round. Thin milky fog wound into the arms of one great slow spiral, and memories that wheel away from the character.
 public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
 {
     // The fog is what a "made of X" phrase replaces.
@@ -22,13 +22,13 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
     const float FirstWhisper = 1.4f;
 
     // The spiral carved into the fog: how plain it is, how fast it turns (radians/s) and the cast's initial rush.
-    const float SpiralLevel = 0.65f, SpiralSpeed = 0.57f, SpiralRush = 2f;
+    const float SpiralLevel = 0.94f, SpiralSpeed = 0.57f, SpiralRush = 2f;
 
     /// How far the drifting specks wind round for each px they come nearer, radians.
     const float Pitch = 0.00085f;
 
     // What drifts down the tunnel, and how strongly the words show through the fog over them.
-    const int Billows = 14, Specks = 70;
+    const int Billows = 14, Specks = 90;
     const float WhisperOpacity = 0.65f;
 
     readonly WorldAura _aura = new();
@@ -46,14 +46,14 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
     float _arms, _wind, _hand, _spinDir, _spinRate, _spinPhase, _baseAngle, _cruise, _pullEvery, _pullPhase, _turn, _appear;
 
     public AmnesiaEffect() : base(DebuffKind.Amnesia, "Amnesia",
-        "Milky fog rolls in and murmurs what it forgets. A slow spiral winds through it, and it thins toward the middle so you can still see.",
+        "A slow spiral of milky fog winds round your sight and murmurs what it forgets. Memories wheel away from you. Between its arms, and in the middle, you can still see.",
         PaintOrder.Amnesia, "Amnesia",
         keywords: ["amnesia", "amnesiac", "forgot", "forgotten", "forgetful", "oblivion", "memory loss", "dazed"], envelope: true)
     {
     }
 
     // the fog as a volume (FogVolumeParams): marched in world space against the game's depth when available; otherwise the billows use the GPU fog atlas.
-    readonly FogVolumeParams _vol = new() { Style = 0, Near = 0.6f, Far = 26f, Steps = 22, Sigma = 0.55f, Cover = 0.68f, EnvIn = 0.40f, EnvOut = 1.45f, Wind = new(0.35f, 0f, 0f) };
+    readonly FogVolumeParams _vol = new() { Style = 0, Near = 0.6f, Far = 26f, Steps = 22, Sigma = 0.34f, Cover = 0.60f, EnvIn = 0.45f, EnvOut = 1.85f, Wind = new(0.35f, 0f, 0f) };
     Vector3 _fogTravel;
 
     protected override void Emit(EffectScene scene, in CastFrame f)
@@ -71,7 +71,8 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
         _vol.Travel = _fogTravel; _vol.Intensity = Min(1f, f.Alpha * _appear * (1f - 0.6f * f.Leave) * 1.1f); _vol.Seed = (f.Seed & 1023) * 0.0137f;
 
         // The spiral turns so its bands sink toward the middle.
-        _turn = (_turn - SpiralSpeed * Intro(f.Age, SpiralRush) * f.Dt) % Tau;
+        Mislead(scene);
+        _turn = (_turn - SpiralSpeed * (Intro(f.Age, SpiralRush) + 5.5f * _surge * (1f - _surge * 0.35f)) * f.Dt) % Tau;
         _vol.Spiral = SpiralLevel * Prog(f.Age, 0.6f, 2.4f); _vol.SpiralArms = _hand * _arms; _vol.SpiralWind = _wind; _vol.SpiralTurn = _turn;
 
         // The fall breathes in.
@@ -91,9 +92,31 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
     }
 
 
+    /// The hotbars go round with everything else.
+    public override bool CoversInterface => true;
+
+    public override string? HardcoreNote => "You forget which way is which: your movement keys take you in the wrong directions, and every so often, when the spiral lurches, they are mixed up anew. It doesn't touch flying, riding or swimming. That lasts in combat too.";
+
+    // How they are led astray: which way (Astray), when that changes next, and the lurch of the spiral as it does.
+    const float FirstLost = 1.6f;
+    int _way; float _changeAt, _surge;
+
+    /// The same wrong directions for a while, long enough to learn them, and then others.
+    void Mislead(EffectScene scene)
+    {
+        _surge *= Exp(-_f.Dt * 2.1f);
+        if (!scene.Hardcore || scene.Cleansed || _f.Leaving) { _way = 0; return; }
+        if (_f.Age >= _changeAt)
+        {
+            int s = unchecked(_f.Seed + 70001 + (int)(_changeAt * 100f) * 811);
+            _way = Framework.Anatomy.Astray.Next(_way, Hash01(s)); _changeAt = _f.Age + HashRange(s + 1, 7.5f, 13f); _surge = 1f;
+        }
+        scene.Hold.Lost = _way;
+    }
+
     void BeginCast(int seed)
     {
-        _seed = seed;
+        _seed = seed; _way = 0; _changeAt = FirstLost; _surge = 0f;
         _view.Begin(seed);
         _field.Begin(seed);
         _whispers.Begin(seed, FirstWhisper);
@@ -108,7 +131,7 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
         _pullPhase = Hash01(seed + 9) * Tau;
 
         _arms = Hash01(seed + 103) < 0.65f ? 2 : 3;
-        _wind = HashRange(seed + 104, 5.5f, 7.0f);
+        _wind = HashRange(seed + 104, 10.5f, 12.5f);
 
         // Where each thing starts along the tunnel.
         _turn = Hash01(seed + 16) * Tau;
@@ -144,7 +167,7 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
         float intro = Smooth(f.Age / IntroSecs);
 
         // The edges bleach rather than darken, the vignette breathes with the fall, and it sits over the spiral and fog.
-        scene.RequestVignette(AmnesiaColor.Vignette, 0.18f + 0.08f * intro, Min(1f, f.Alpha * 0.60f * intro * (0.90f + 0.15f * pull)), priority: 22, f.Color, over: true);
+        scene.RequestVignette(AmnesiaColor.Vignette, 0.14f + 0.06f * intro, Min(1f, f.Alpha * 0.20f * intro * (0.90f + 0.15f * pull)), priority: 22, f.Color, over: true);
     }
 
     // things that drift down the tunnel
@@ -190,7 +213,7 @@ public sealed class AmnesiaEffect : SceneEffect, IUsesWorld
             if (m.Left == 0f && _aura.Passed(m.Home, 5f)) m.Left = f.Age;
 
             int s = m.Seed;
-            float life = (f.Age - m.Born) / m.Life, angle = Hash01(s + 1) * Tau + _hand * (0.5f + 2.6f * Sqrt(life)), away = 0.25f + HashRange(s + 2, 2.2f, 4.6f) * Pow(life, 0.85f);
+            float life = (f.Age - m.Born) / m.Life, angle = (s / 2 % 3 + HashRange(s + 1, -0.16f, 0.16f)) * Tau / 3f + _baseAngle + _hand * (0.22f * f.Age + 5.2f * Sqrt(life)), away = 0.25f + HashRange(s + 2, 3.7f, 4.5f) * Pow(life, 0.85f);
             Vector3 at = m.Home + new Vector3(Sin(angle) * away, HashRange(s + 3, 0.15f, 1.75f) * _aura.View.Body!.Scale + HashRange(s + 4, 0.1f, 0.8f) * life, Cos(angle) * away);
             var p = new ParticlePrimitive
             {

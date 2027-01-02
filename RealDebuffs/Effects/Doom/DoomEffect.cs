@@ -2,7 +2,7 @@ namespace RealDebuffs.Effects;
 
 /// Doom: a summoning. In the world, a burning star on the ground round the character, horns and skulls heaving up before them (Hellscape), and
 /// on the glass a sigil of blood that runs out with the time left (DoomCountdown.cs). Without a camera, the older circle over the screen.
-public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer
+public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer, IUsesHotbar
 {
     // The blood ring is what a "made of X" phrase replaces; a particle in that phrase also replaces the hellfire.
     public override IReadOnlyList<SwappableSlot> Slots { get; } =
@@ -143,6 +143,7 @@ public sealed partial class DoomEffect : SceneEffect, IUsesWorld, IReceivesTimer
         _toll = UpdateToll(f.Age);
         _view.Update(in f, extraTilt: 0.11f * _toll.Power * _toll.Hit + 0.04f * _toll.Echo);  // the toll thumps the whole stack
 
+        EmitSeals(scene);
         if (_aura.On) { EmitInWorld(scene); EmitCurse(scene); return; }
 
         _f = new CastFrame(f.Size, f.Alpha * (1f - Smooth(Bite)), f.Gate, f.Leave, f.Leaving, f.Age, f.Time, f.Dt, f.Seed, f.Fresh, f.Resized, f.Color);       // the circle goes as the curse falls

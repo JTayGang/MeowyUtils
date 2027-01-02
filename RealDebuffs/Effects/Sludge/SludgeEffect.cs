@@ -25,7 +25,7 @@ public sealed class SludgeEffect : SceneEffect, IUsesWorld
     public override float FadeOutSeconds => 9f;
     protected override float MaxStep => 0.05f;
 
-    public override string? HardcoreNote => "The tar slows you to a walk, and you can't jump while you stand in it. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "The tar slows you to a walk, and you can't jump while you stand in it. That lasts in combat too.";
     public override bool HardcoreNeedsWorld => true;
 
     public SludgeEffect() : base(DebuffKind.Sludge, "Sludge",

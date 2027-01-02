@@ -1,6 +1,7 @@
 namespace RealDebuffs.Effects;
 
-/// Bind: rope. Over the screen a tangle of it is flung and hauled taut (Tangle); in the world the ground is set with snares, and whoever puts a foot in one is strung up by it (Snares).
+/// Bind: rope. Over the screen a tangle of it is flung and hauled taut (Tangle); in the world a snare opens right under the character and strings them up. Once they are out of it others lie about,
+/// and if the debuff runs out (and is not cleansed) those stay for another half a minute to a minute (Snares).
 public sealed class BindEffect : SceneEffect, IUsesWorld
 {
     public override IReadOnlyList<SwappableSlot> Slots { get; } =
@@ -19,38 +20,46 @@ public sealed class BindEffect : SceneEffect, IUsesWorld
     readonly Snares _snares = new();
     float _left = -1f;      // when the debuff ended
     float _from; int _again;      // when the ropes on the screen were flung, and how many times over
-    bool _clings;      // a snare has them, and will keep them past the end
+    float _lingers; bool _over;      // seconds the snares still lie there after the end; and now it all goes
 
-    /// Rope does not fade: it goes slack and drops, and the snares are drawn back into the ground; but the one that has them holds on.
-    public override float FadeOutSeconds => _clings ? Captivity.Lingering : 2.6f;
+    /// Rope does not fade: it goes slack and drops, and the snares are drawn back into the ground. Until it is time for that, alpha stands still: after the one frame by which the end is noticed.
+    public override float FadeOutSeconds => _left >= 0f && !_over ? 1e6f : Going;
+    const float Going = 2.6f;
+    /// Seconds the snares stay once the debuff has run out. They stand still while one of them has someone.
+    internal const float LingersLeast = 30f, LingersMost = 60f;
     /// Seconds after the end when the last of those on the screen has dropped out of it.
     const float Fallen = 1.43f;
 
-    public override string? HardcoreNote => "A snare hauls you off your feet and hangs you from its pole until it lets go. Without this the rope only snags your ankle and slips off. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "A snare opens right under you, hauls you off your feet and hangs you from its pole until you break free or the debuff is cleansed: when the popup comes up, click it or tap Jump quickly. Other snares lie about afterwards, for up to a minute after the debuff has run out, and each can catch you again. Without this the rope only snags your ankle and slips off. That lasts in combat too. While the game itself has you bound, it alone holds you.";
     public override bool HardcoreNeedsWorld => true;
 
     public BindEffect() : base(DebuffKind.Bind, "Bind",
-        "Ropes are flung across the screen and hauled into a taut tangle, while snares lie in wait on the ground: step in one and it strings you up.",
+        "Ropes are flung across the screen and hauled into a taut tangle, and a snare strings you up where you stand. Others lie in wait around you afterwards: watch your step.",
         PaintOrder.Bind, "Bind",
         keywords: ["rope", "ropes", "bound", "tied", "tether", "tethered", "snared", "snare", "entangled"], envelope: true) { }
 
     protected override void Emit(EffectScene scene, in CastFrame f)
     {
-        if (f.Fresh) { _from = f.Age; _again = 0; _clings = false; _left = -1f; }
+        if (f.Fresh) { _from = f.Age; _again = 0; _left = -1f; _over = false; }
         bool anew = !f.Leaving && _left >= 0f;      // applied again before it was all gone: those ropes are down, so others are flung
         if (anew) { _from = f.Age; _again++; }
-        if (f.Fresh || f.Resized || anew) _tangle.Begin(unchecked(f.Seed + _again * 7907), f.Size, f.Age - _from);
         _aura.Update(scene, in f);
+        if (f.Fresh || anew) _snares.Strike();
+        if (!f.Leaving) _over = false;
+        else if (_left < 0f) _lingers = HashRange(unchecked(f.Seed + _again * 7907 + 61), LingersLeast, LingersMost);
+        else if (!_snares.Up) _lingers -= f.Dt;
+        if (f.Leaving && (_lingers <= 0f || scene.Cleansed || !_aura.On && _left < 0f)) _over = true;
+        if (f.Fresh || f.Resized || anew) _tangle.Begin(unchecked(f.Seed + _again * 7907), f.Size, f.Age - _from);
         // Alpha falls evenly over the whole of the leaving, and rope does not turn to glass: that is taken back out
         float strength = f.Leave < 0.999f ? Saturate(f.Alpha / (1f - f.Leave)) : 0f;
         if (_aura.On)
         {
-            _snares.Update(scene, in f, _aura, strength);
+            _snares.Update(scene, in f, _aura, strength, _over);
             scene.AddRegion(new RegionPrimitive { Min = Vector2.Zero, Max = f.Size, Alpha = 1f, ColorOverride = f.Color, State = _snares });
         }
-        _clings = _aura.On && (f.Leaving ? _clings && _snares.Up : _snares.Caught) && scene.Hardcore;
+        if (_snares.Caught && _snares.Keeps) scene.Captive();
         _left = !f.Leaving ? -1f : _left < 0f ? f.Time : _left;
-        float gone = _left < 0f ? -1f : Max(f.Time - _left, f.Leave * FadeOutSeconds), age = f.Age - _from;
+        float gone = _left < 0f ? -1f : Max(f.Time - _left, f.Leave * Going), age = f.Age - _from;
 
         float haul = 0f;
         if (gone < Fallen)

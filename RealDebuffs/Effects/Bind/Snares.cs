@@ -2,10 +2,11 @@ using RealDebuffs.Effects.Framework.Anatomy;
 
 namespace RealDebuffs.Effects.Framework.Materials;
 
-/// Bind in the world. Here and there on the ground lies a noose, its rope running into a hole beside it; they are sown as Disease's holes are, a fifth as thickly. Whoever puts a
+/// Bind in the world. When it strikes a noose opens right under the character, and has them. Once they are out of it others lie here and there on the ground, each with its rope
+/// running into a hole beside it; they are sown as Disease's holes are, a fifth as thickly. Whoever puts a
 /// foot in one is caught: it snaps shut on the ankle, a bent pole springs up out of the hole with the rope over its end, and they are strung up by whatever the rope then has,
 /// a foot, a wrist, an arm and a leg or all four, until it slips. The others go back into the ground meanwhile, and others lie elsewhere afterwards.
-/// When the debuff ends the one that has them holds on, for close to half a minute.
+/// When the debuff runs out the one that has them holds on, and the others lie there for a while yet (BindEffect).
 /// It says what it has hold of in EffectScene.Hold, which the host may pose the character by. RegionSnares draws it.
 internal sealed class Snares : IRegionState
 {
@@ -43,9 +44,16 @@ internal sealed class Snares : IRegionState
     int _ankle, _mask, _catches;
     /// It may haul them up; else the noose only snags an ankle, tugs, and slips off.
     bool _keeps;
+    /// The debuff has only just struck: one is to open right under them, and until it has had them, or cannot, there are no others.
+    bool _strike;
+    Snare? _under; float _tryAt, _tried;
+    /// Seconds from when it opens until it snaps shut; and that no place for it is found before it is given up.
+    const float Opens = 0.55f, GiveUp = 3f;
+    /// Whoever still gets up from the last fall has no foot in it yet, and hauled up from there would swing into the pole. For those who sit or lie by choice it does not wait longer than this.
+    const float Patience = 5f;
     const float TugSeconds = 0.85f, Never = 1e9f;
     float _at, _lift, _ends, _let, _tall, _arrive;
-    bool _clings;
+    bool _escaped;
     Vector3 _stood, _tip, _bow, _loose, _looseWas;
     readonly Vector3[] _mid = new Vector3[4], _axis = new Vector3[4], _to = new Vector3[4];
     readonly float[] _girth = new float[4];
@@ -58,12 +66,14 @@ internal sealed class Snares : IRegionState
     readonly float[] _wide = new float[160];
     static readonly LimbSkinProfile Shin = LimbSkinProfile.Shin(), Forearm = LimbSkinProfile.Forearm();
 
-    /// For the viewer and the tests: a snare lies right where the debuff strikes, and catches these limbs (0: whichever).
+    /// For the viewer and the tests: the snares catch these limbs (0 or less: whichever).
     internal static int Set = -1;
     /// For the viewer: which way each limb's knot lies from the middle of the limb, and which way up each knot is (four limbs, the gathering, the empty noose); zero where there is none.
     internal readonly (Vector3 Axis, Vector3 Way, float Over)[] Probe = new (Vector3, Vector3, float)[4];      // the limb, the rope from its knot, and how far below the end of the pole that is
     internal Vector3 NodeWay = Vector3.UnitY;
     internal readonly Vector3[] TopWay = new Vector3[4], KnotUp = new Vector3[6];
+    /// It may keep whom it has caught, and does not only tug at them.
+    internal bool Keeps => _keeps;
     internal bool Caught => _stage is Stage.Snag or Stage.Hang;
     /// The pole is up, whether they still hang from it or not.
     internal bool Up => _stage != Stage.None;
@@ -72,29 +82,34 @@ internal sealed class Snares : IRegionState
 
     public Snares() { for (int i = 0; i < Most; i++) _snares[i] = new(); }
 
-    public void Update(EffectScene scene, in CastFrame f, WorldAura aura, float strength)
+    /// The debuff strikes, or strikes again. Whoever hangs already has nothing more to fear.
+    public void Strike() { _strike = true; _under = null; _tryAt = _tried = 0f; }
+
+    /// over: all that is left goes back into the ground now.
+    public void Update(EffectScene scene, in CastFrame f, WorldAura aura, float strength, bool over)
     {
         _f = f; _aura = aura; _strength = strength;
         if (f.Fresh || Vector3.Distance(aura.Root, _root) > 30f)
         {
-            _seed = f.Seed; _since = f.Age; _struck = aura.Root; _stage = Stage.None; _rested = 0f; _catches = 0; _clings = false;
-            foreach (var s in _snares) s.On = false; _barren.Clear();
+            _seed = f.Seed; _since = f.Age; _struck = aura.Root; _stage = Stage.None; _rested = 0f; _catches = 0;
+            foreach (var s in _snares) s.On = false; _barren.Clear(); _under = null;
             aura.View.MeasureLimbs?.Invoke();
         }
         _root = aura.Root;
         if (aura.View.Body is not { } b) return;
         _scale = b.Scale;
-        if (!f.Leaving && _stage == Stage.None) Sow();
+        var hold = scene.Hold; _keeps = scene.Keeps; _escaped = scene.Escaped;
+        if (Caught || f.Leaving) _strike = false;
+        if (!over && _stage == Stage.None) { if (_strike) Ambush(b, hold); else Sow(); }
         foreach (var s in _snares)
         {
             if (!s.On) continue;
-            if (s.Left == 0f && s != Held && (Flat(s.Foot, _root) > Far + 2.5f || f.Leaving && f.Leave > Lerp(0.05f, 0.45f, Hash01(s.Seed + 9)))) s.Left = f.Age;
+            if (s.Left == 0f && s != Held && (Flat(s.Foot, _root) > Far + 2.5f || over && f.Leave > Lerp(0.05f, 0.45f, Hash01(s.Seed + 9)))) s.Left = f.Age;
             if (s.Left > 0f && f.Age > s.Left + 0.9f) { s.On = false; continue; }
             // the ground is asked about at one place a frame, in turn
             int k = s.Asked++ % 5; if (s.Asked < 6 || s.Asked % 40 < 5) s.Ground[k] = aura.View.GroundBy(k == 4 ? s.Hole : s.Foot + Side(k) * Ring) ?? s.Ground[k];
         }
-        var hold = scene.Hold; _keeps = scene.Hardcore;
-        if (_stage == Stage.None && !f.Leaving && f.Age > _rested && !hold.Any) Watch(b);
+        if (_stage == Stage.None && !_strike && !over && f.Age > _rested && !hold.Any) Watch(b);
         if (_stage != Stage.None) Hang(b, hold);
     }
 
@@ -109,7 +124,6 @@ internal sealed class Snares : IRegionState
         Vector3 middle = Vector3.Lerp(_root, _aura.Ahead(1f) with { Y = _root.Y }, 0.6f);
         int cx = (int)Floor(middle.X / Cell), cz = (int)Floor(middle.Z / Cell), span = (int)Ceiling(Far / Cell);
         bool first = _f.Age < _since + 0.1f;
-        if (first && Set >= 0 && _catches == 0 && _f.Age == _since) Plant(int.MinValue, 0, _struck, _seed | 1, _f.Age + 0.1f);
         for (int x = cx - span; x <= cx + span; x++)
             for (int z = cz - span; z <= cz + span; z++)
             {
@@ -144,6 +158,35 @@ internal sealed class Snares : IRegionState
 
     // ---- being caught ----
 
+    /// The one that opens right under them. Who can be kept stands still for the moment it takes (bound by the game they do anyway); who has got away all the same, in a jump say, has it open under them again.
+    void Ambush(BodyPose b, BodyHold hold)
+    {
+        if (_escaped || hold.Any) return;      // not on their feet, or something else has them
+        if (_under is { On: true, Left: 0f } s)
+        {
+            if (_keeps) hold.Stops = true;
+            if (_f.Age < s.Born + Opens) return;
+            if (Flat(s.Foot, _root) < 0.8f && Abs(s.Foot.Y - _root.Y) < 0.5f)
+            {
+                int near = Flat(b[Joint.FootL], s.Foot) <= Flat(b[Joint.FootR], s.Foot) ? 2 : 3;
+                if (_f.Age < s.Born + Patience && !InIt(b[near == 2 ? Joint.FootL : Joint.FootR], s, 0.15f)) return;
+                Catch(s, near, b); _strike = false; return;
+            }
+            s.Left = _f.Age; _under = null;
+            if (!_keeps) { _strike = false; return; }
+        }
+        if ((_tried += _f.Dt) > GiveUp) { _strike = false; return; }
+        if (_f.Age < _tryAt) return;
+        _tryAt = _f.Age + 0.15f;
+        Vector3 at = _root;      // no nearer to either foot: the pole would come up against the tallest
+        if (_aura.View.Solid(at, Ring) is not { } floor || Abs(floor - _root.Y) > 0.35f) return;
+        int seed = unchecked(_seed + _catches * 7919 + (int)(_f.Age * 60f)) | 1;
+        if (!Plant(int.MinValue, 0, at, seed, _f.Age + 0.05f)) return;
+        foreach (var q in _snares) if (q.On && q.X == int.MinValue && q.Seed == seed && q.Left == 0f) _under = q;
+    }
+
+    bool InIt(Vector3 foot, Snare s, float beyond) => Flat(foot, s.Foot) <= Ring + beyond && foot.Y - s.Foot.Y <= 0.28f * _scale + 0.05f;
+
     /// A foot that comes down inside a noose.
     void Watch(BodyPose b)
     {
@@ -153,7 +196,7 @@ internal sealed class Snares : IRegionState
             for (int k = 0; k < 2; k++)
             {
                 Vector3 foot = b[k == 0 ? Joint.FootL : Joint.FootR];
-                if (Flat(foot, s.Foot) > Ring + 0.03f || foot.Y - s.Foot.Y > 0.28f * _scale + 0.05f) continue;
+                if (!InIt(foot, s, 0.03f)) continue;
                 Catch(s, 2 + k, b);
                 return;
             }
@@ -163,7 +206,7 @@ internal sealed class Snares : IRegionState
     void Catch(Snare s, int ankle, BodyPose b)
     {
         int h = unchecked(_seed + ++_catches * 7919 + s.Seed);
-        _by = s; s.Spent = true; _ankle = ankle; _stage = Stage.Snag; _at = _f.Age; _stood = _root; _let = 0f; _clings = false; Array.Clear(_side); Array.Clear(_frame);
+        _by = s; s.Spent = true; _ankle = ankle; _stage = Stage.Snag; _at = _f.Age; _stood = _root; _let = 0f; Array.Clear(_side); Array.Clear(_frame);
         // one is enough, and nobody is to learn from up there where the others are
         foreach (var q in _snares) if (q.On && q != s && q.Left == 0f) { if (_f.Age < q.Born) q.On = false; else q.Left = _f.Age + 0.4f * Hash01(q.Seed + 13); }
         float pick = Hash01(h + 1); int foot = 1 << ankle, arm = 1 << (ankle - 2), other = Hash01(h + 2) < 0.5f ? 1 : 2;
@@ -171,7 +214,7 @@ internal sealed class Snares : IRegionState
         if (Set > 0) _mask = Set;
         // a foot goes straight up; anything else the rope must be flung round first
         _arrive = _mask == foot ? 0f : 0.28f;
-        _lift = _at + 0.20f + _arrive; _ends = _lift + HashRange(h + 3, Captivity.Least, Captivity.Most);
+        _lift = _at + 0.20f + _arrive; _ends = float.MaxValue;     // it keeps them until they fight free
         if (!_keeps) { _mask = foot; _arrive = 0f; _lift = Never; _ends = _at + TugSeconds; }
         _tall = Max(0.6f, Max(b[Joint.Head].Y - b.Root.Y, Stature(b)));
         for (int i = 0; i < 4; i++) Limb(b, i);
@@ -212,9 +255,8 @@ internal sealed class Snares : IRegionState
             return;
         }
         if (_stage == Stage.Snag && now >= _lift) _stage = Stage.Hang;
-        if (_keeps && _lift < Never && _f.Leaving != _clings) { _clings = _f.Leaving; _ends = _clings ? float.MaxValue : now + HashRange(_by.Seed + 4, Captivity.Least, Captivity.Most); }
-        bool lost = Flat(_root, _stood) > 1.6f || Abs(_root.Y - _stood.Y) > 1.5f;       // carried off, or in combat, where the controls are left alone
-        if (now > _ends || lost || !_keeps && _stage == Stage.Hang || _f.Leaving && _f.Leave > LastHold)
+        bool lost = Flat(_root, _stood) > 1.6f || Abs(_root.Y - _stood.Y) > 1.5f;       // carried off: knocked back, or moved by the game
+        if (now > _ends || lost || _lift < Never && (_escaped || !_keeps) || _f.Leaving && _f.Leave > LastHold)
         {
             _stage = Stage.Let; _let = now; _rested = now + Rest; _loose = _looseWas = Gather(); _loose += new Vector3(Hash01(_by.Seed) - 0.5f, 0f, Hash01(_by.Seed + 1) - 0.5f) * 0.03f;
             return;

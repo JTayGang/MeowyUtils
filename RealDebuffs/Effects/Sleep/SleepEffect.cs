@@ -4,6 +4,7 @@ namespace RealDebuffs.Effects;
 public sealed class SleepEffect : AfflictionEffect
 {
     public override bool HasWorldHalf => false;     // the lids are all there is
+    public override bool CoversInterface => true;
 
     public override string? HardcoreNote => "You talk in your sleep: whatever you say in chat comes out as \"zzz...\" or \"*snores*\", and others see it that way. Other commands still work.";
 

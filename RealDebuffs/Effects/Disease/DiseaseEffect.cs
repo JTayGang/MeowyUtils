@@ -95,7 +95,7 @@ public sealed class DiseaseEffect : SceneEffect, IUsesWorld
     readonly int[] _active = new int[MaxTentacles];  // the archetype each rig is built from, this cast
     int _count;
 
-    public override string? HardcoreNote => "Tentacles that have hold of you slow you to a walk, and lift you into the air, where you can't move. Without this they only grab at you as you pass. Your controls are left alone in combat.";
+    public override string? HardcoreNote => "Tentacles that have hold of you slow you to a walk, and lift you into the air, where you can't move. When the popup comes up, click it or tap Jump quickly to break free; a cleanse frees you at once. Without this they only grab at you as you pass. That lasts in combat too. If the game slows you already, you aren't put to a walk as well.";
     public override bool HardcoreNeedsWorld => true;
 
     public DiseaseEffect() : base(DebuffKind.Disease, "Disease",

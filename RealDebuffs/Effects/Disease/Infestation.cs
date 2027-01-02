@@ -63,7 +63,7 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
     Vector3 _root, _struck;
     bool _safe;
     /// They may keep someone; else they only grab at them, and whoever walks on is free.
-    bool _keeps;
+    bool _keeps, _slows, _escaped;
     /// How they go over the ground, and how long since they were last off it in a jump.
     Vector3 _way;
     float _leapt = 9f;
@@ -74,7 +74,7 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
     // being lifted, or dragged down
     HoldTake _take;
     int _choice, _takes;
-    float _nextAfar, _nextStrike, _ripe, _takeEnds, _nextTake, _breather, _liftedAt;
+    float _nextAfar, _nextStrike, _ripe, _nextTake, _breather, _liftedAt;
     bool _wasLeaving;
     int _reliefs;
     float _lonely, _summoned;
@@ -85,7 +85,7 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
     /// strength 0..1 of the debuff, which is how hard they pull.
     public void Update(EffectScene scene, in CastFrame f, WorldAura aura, float strength)
     {
-        _f = f; _aura = aura; _keeps = scene.Hardcore;
+        _f = f; _aura = aura; _slows = scene.Hardcore; _keeps = scene.Keeps; _escaped = scene.Escaped;
         if (f.Fresh || Vector3.Distance(aura.Root, _root) > 30f)
         {
             _seed = f.Seed; _since = f.Age; _fast = 0f;
@@ -111,7 +111,8 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
         if (!f.Leaving) Sow();
         Rouse();
         Relieve();
-        bool clings = f.Leaving && _keeps; if (clings != _wasLeaving) { _wasLeaving = clings; if (!clings && _take != HoldTake.Haul) _takeEnds = f.Age + HashRange(_seed + _takes * 6151 + 2, Captivity.Least, Captivity.Most); foreach (var n in _nests) if (n.On) n.Arm.Cling(clings); }
+        // past the end only whoever is off their feet is kept; the rest are grabbed at as long as anything is left, and slowed by it
+        bool clings = f.Leaving && _take != HoldTake.Haul; if (clings != _wasLeaving) { _wasLeaving = clings; foreach (var n in _nests) if (n.On) n.Arm.Cling(clings); }
 
         foreach (Nest n in _nests)
         {
@@ -139,7 +140,8 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
         scene.Hold.Strength = strength;
         scene.Hold.Balance = 1f - 0.7f * aura.Hurry;    // a runner's arms are busy
         scene.Hold.Take = _take; scene.Hold.Choice = _choice;
-        scene.Hold.Slows |= _keeps && scene.Hold.Any;
+        scene.Hold.Slows |= _slows && scene.Hold.Any;
+        if (_keeps && _take != HoldTake.Haul) scene.Captive();
         scene.Hold.Stops |= _keeps && (_take != HoldTake.Haul || !f.Leaving && _ripe > 0.35f && f.Age > _nextTake);
     }
 
@@ -177,7 +179,7 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
         return from;
     }
 
-    /// Two limbs held for a while are enough to take someone off their feet. It lasts some ten seconds, or until they run; then all let go at once and rest.
+    /// Two limbs held for a while are enough to take someone off their feet. It lasts until they fight free, are cleansed, or run; then all let go at once and rest.
     void Take(float dt, float speed)
     {
         _prey.Drop = false;
@@ -194,10 +196,10 @@ internal sealed class Infestation(bool hands = false, bool slime = false) : IReg
                 int s = _seed + ++_takes * 6151;
                 if (_hands) { int pin = 1 << Posture.PinOf(next); _had |= pin; if (_had == Posture.Kin(next)) _had = pin; }
                 _take = Taken; _liftedAt = now;
-                _choice = _hands ? next : Lifting(s & 0xFFFF, mask); _takeEnds = now + HashRange(s + 1, Captivity.Least, Captivity.Most);
+                _choice = _hands ? next : Lifting(s & 0xFFFF, mask);
             }
         }
-        else if ((_f.Leaving ? _f.Leave > LastHold : now > _takeEnds) || held < 2 || (mask & Needs) == 0 || _fast > 0.3f || !_keeps)
+        else if (_escaped || _f.Leaving && _f.Leave > LastHold || held < 2 || (mask & Needs) == 0 || _fast > 0.3f || !_keeps)
         {
             _take = HoldTake.Haul; _ripe = 0f; _prey.Drop = true; _breather = now + 5.8f;      // it lies there, and gets up
             _nextTake = now + HashRange(_seed + _takes * 71, 8.5f, 12f);

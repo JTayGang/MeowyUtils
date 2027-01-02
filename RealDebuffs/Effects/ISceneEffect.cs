@@ -25,6 +25,9 @@ public interface ISceneEffect
     /// It has a half that stands in the world, apart from the one on the screen, so that either can be shown without the other.
     bool HasWorldHalf => this is IUsesWorld;
 
+    /// It takes hold of the player's own sight (shuts their eyes, or swirls all they see), so it covers the game's interface too, which everything else stays behind.
+    bool CoversInterface => false;
+
     /// What it does to the player beyond being seen, in a sentence for the settings; null: nothing. It may only while EffectScene.Hardcore says so.
     string? HardcoreNote => null;
     /// That is done by what stands in the world, so there is none of it without that half.
@@ -65,6 +68,7 @@ public abstract class SceneEffect : ISceneEffect
     public abstract IReadOnlyList<SwappableSlot> Slots { get; }
     public virtual float FadeOutSeconds => ISceneEffect.QuickFade;
     public virtual bool HasWorldHalf => this is IUsesWorld;
+    public virtual bool CoversInterface => false;
     public virtual string? HardcoreNote => null;
     public virtual bool HardcoreNeedsWorld => false;
 
@@ -88,6 +92,13 @@ public interface IReactsToBlockedChat
 {
     /// One or more messages were swallowed since the last frame. time is the same clock Emit gets.
     void OnChatBlocked(float time);
+}
+
+/// Optional: reacts when something that heals was not let through, so the player can see why nothing happened.
+public interface IReactsToBlockedHealing
+{
+    /// One or more were stopped since the last frame.
+    void OnHealingBlocked();
 }
 
 /// Optional: wants to know how long its status still has; called before each Emit while the effect is on.

@@ -66,6 +66,26 @@ public sealed partial class DoomEffect
         fx.Over = false;
     }
 
+    public override string? HardcoreNote => "Infernal seals burn themselves over your hotbar icons, one by one as your time runs out, until the last of them is shut. Cooldowns are hidden with them. The buttons still work. That lasts in combat too.";
+
+    const float SealedBy = 0.80f;      // of the time gone: the last icon is sealed
+    readonly SlotSpell _seals = new();
+
+    /// Which icon goes when is drawn by lot for each cast. Given more time, the last ones to go are let go again.
+    void EmitSeals(EffectScene scene)
+    {
+        if (_f.Fresh) _seals.Clear();
+        if (!scene.Hardcore || scene.Gpu.Fx is not { } fx) return;
+        float gone = Gone, late = Smooth(Saturate((gone - 0.6f) / 0.4f));
+        foreach (var slot in scene.Hotbar)
+        {
+            int s = _seed + 80021 + slot.Key * 977;
+            bool shut = !_f.Leaving && _f.Age > 0.6f && gone >= 0.02f + (SealedBy - 0.02f) * Hash01(s);
+            float k = _seals.Step(slot.Key, shut ? 1f : 0f, _f.Dt, 0.95f, 1.6f);
+            fx.Slot(FxSlot.Sealed, slot, Min(1f, _f.Alpha * 1.5f), k, Min(1f, 4f * k * (1f - k) + 0.55f * late + 0.5f * _toll.Hit), s, _f.Color);
+        }
+    }
+
     /// 0..1 of the time gone; a status that does not say holds at a low simmer.
     float Gone => _total > 0f ? Saturate(1f - _left / _total) : 0.25f;
 

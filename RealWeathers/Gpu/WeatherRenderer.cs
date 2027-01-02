@@ -64,7 +64,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             if (source.Depth(_device!, out uint dw, out uint dh) is not { } depth) { Status = "the scene's depth cannot be read"; return false; }
 
             Vector4[] d = sky.Data;
-            d[0] = new(w, h, 1f / w, 1f / h); d[1].Y = keepInterface ? 1f : 0f; d[11] = new(dw, dh, 1f, 0f);
+            d[0] = new(w, h, 1f / w, 1f / h); d[1].Y = keepInterface ? 1f : 0f; d[11] = new(dw, dh, 1f, d[11].W);
             fixed (Vector4* p = d) _imm!.UpdateSubresource(_frame!, 0u, null, (IntPtr)p, 0u, 0u);
             if (sky.Shelter.Changed)
             {
@@ -93,7 +93,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
         c.PSSetShaderResource(0, _sceneSrv!); c.PSSetShaderResource(1, depth); c.PSSetShaderResource(2, _noiseSrv!); c.PSSetShaderResource(3, _roofSrv!); c.VSSetShaderResource(3, _roofSrv!);
 
         int next = 1 - _toneNow;
-        c.OMSetBlendState(_opaque); c.OMSetRenderTargets(_toneRtv[next]!); c.RSSetViewport(0f, 0f, 1f, 1f);
+        c.OMSetBlendState(_opaque); c.OMSetRenderTargets(_toneRtv[next]!); c.RSSetViewport(0f, 0f, 2f, 1f);
         c.PSSetShaderResource(5, _toneSrv[_toneNow]!); c.VSSetShader(_vsFull); c.PSSetShader(_psTone); c.Draw(3, 0);
         _toneNow = next;
 
@@ -173,7 +173,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
             using var stream = typeof(WeatherRenderer).Assembly.GetManifestResourceStream("Weather.hlsl") ?? throw new InvalidOperationException("Weather.hlsl is not embedded.");
             string hlsl = new StreamReader(stream, Encoding.UTF8).ReadToEnd();
             Task<byte[]> Get(string entry, string target) => Task.Run(() => Shaders.Compile(hlsl, entry, target, cacheFolder));
-            var all = new[] { Get("VSFull", "vs_5_0"), Get("VSMote", "vs_5_0"), Get("PSTone", "ps_5_0"), Get("PSWorld", "ps_5_0"), Get("PSMote", "ps_5_0"), Get("PSFinal", "ps_5_0"), Task.Run(Noise.Bake) };
+            var all = new[] { Get("VSFull", "vs_5_0"), Get("VSMote", "vs_5_0"), Get("PSTone", "ps_5_0"), Get("PSWorld", "ps_5_0"), Get("PSMote", "ps_5_0"), Get("PSFinal", "ps_5_0"), Noise.Made.Value };
             Task.WaitAll(all);
             return new Compiled(all[0].Result, all[1].Result, all[2].Result, all[3].Result, all[4].Result, all[5].Result, all[6].Result);
         });
@@ -199,7 +199,7 @@ public sealed unsafe class WeatherRenderer(IFrameSource source, string? cacheFol
         _roofSrv = dev.CreateShaderResourceView(_roof);
         for (int i = 0; i < 2; i++)
         {
-            _tone[i] = dev.CreateTexture2D(new Texture2DDescription(Format.R16G16B16A16_Float, 1, 1, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource));
+            _tone[i] = dev.CreateTexture2D(new Texture2DDescription(Format.R16G16B16A16_Float, 2, 1, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource));
             _toneSrv[i] = dev.CreateShaderResourceView(_tone[i]!); _toneRtv[i] = dev.CreateRenderTargetView(_tone[i]!);
             _imm.ClearRenderTargetView(_toneRtv[i]!, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
         }

@@ -27,6 +27,8 @@ public sealed class Plugin : IDalamudPlugin
         ICondition condition,
         IGameGui gameGui,
         IGameConfig gameConfig,
+        IGameInteropProvider interop,
+        ISigScanner scanner,
         IPluginLog log)
     {
         _pi = pluginInterface;
@@ -34,7 +36,7 @@ public sealed class Plugin : IDalamudPlugin
         _log = log;
 
         _config = _pi.GetPluginConfig() as Configuration ?? new Configuration();
-        _director = new WeatherDirector(_pi, clientState, condition, gameGui, objectTable, dataManager, gameConfig, log, _config);
+        _director = new WeatherDirector(_pi, clientState, condition, gameGui, objectTable, dataManager, gameConfig, interop, scanner, log, _config);
         _configWindow = new ConfigWindow(_config, _director, SaveConfig);
         _windowSystem.AddWindow(_configWindow);
 

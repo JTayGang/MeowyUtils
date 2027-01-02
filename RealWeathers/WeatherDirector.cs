@@ -13,8 +13,8 @@ namespace RealWeathers;
 /// Watches the game's weather, asks Forecast what it turns into, and has it drawn. One Draw a frame.
 internal sealed class WeatherDirector : IDisposable
 {
-    /// Squares of the map of roofs and water asked about in a frame, at three collision rays each.
-    const int Rays = 48;
+    /// Squares of the map of roofs and water asked about in a frame, at four collision rays each.
+    const int Rays = 40;
 
     readonly IClientState _client;
     readonly ICondition _condition;
@@ -30,22 +30,34 @@ internal sealed class WeatherDirector : IDisposable
     readonly GameVolume _volume;
     readonly Synth _synth = new();
     readonly Speaker _speaker;
+    readonly GameWeather _theirs;
+    readonly GameSky _skies;
+    readonly GameHush _hush;
+    readonly GameStars _stars;
+    Borrowed? _borrowed;                // the real sky of what is shown, or of what is just going
+    float _fade;                        // how long one sky takes to melt into the next
     readonly Stopwatch _clock = Stopwatch.StartNew();
 
     float _last, _ease = 1f;
     uint _territory;
     bool _arrived = true, _captureNext, _errorLogged;
     string? _shown;                     // the variation the sky is turning into, null for the game's own weather
+    bool _real;                         // with a real sky
+    RealEffect? _effect;                // the game's own effect that goes with what is shown
     int _seed;                          // of this one visit of it: see Atmosphere.Once
     long _previewUntil;
     int _previewSeed;
 
-    public WeatherDirector(IDalamudPluginInterface pi, IClientState client, ICondition condition, IGameGui gui, IObjectTable objects, IDataManager data, IGameConfig gameConfig, IPluginLog log, Configuration config)
+    public WeatherDirector(IDalamudPluginInterface pi, IClientState client, ICondition condition, IGameGui gui, IObjectTable objects, IDataManager data, IGameConfig gameConfig, IGameInteropProvider interop, ISigScanner scanner, IPluginLog log, Configuration config)
     {
         _client = client; _condition = condition; _gui = gui; _log = log; _config = config;
         _catalog = new(data, log); _reader = new(objects); _frame = new(pi); _capture = new(pi, _frame); _volume = new(gameConfig);
         _renderer = new(_frame, Path.Combine(pi.GetPluginConfigDirectory(), "shaders"));
         _speaker = new(_synth);
+        _theirs = new(interop, scanner, log);
+        _skies = new(interop, scanner, data, log);
+        _stars = new(scanner, log);
+        _hush = new(interop, scanner, log);
     }
 
     // ---- for the settings window ----
@@ -58,13 +70,17 @@ internal sealed class WeatherDirector : IDisposable
     /// Why nothing is shown, or null.
     public string? Quiet { get; private set; }
     public string? Error => _renderer.Error;
+    /// Why the variation that is due is not shown although it should be, or null.
+    public string? Fault { get; private set; }
+    /// What is wrong with keeping the game's own rain unheard, or null.
+    public string? SoundFault => _config.HideGameWeather ? _hush.Fault : null;
 
     /// Shows one variation whatever the weather, for a minute and a half; null ends it.
     public void Show(Variant? v) { Preview = v; _previewSeed = Random.Shared.Next(1, int.MaxValue); _previewUntil = Environment.TickCount64 + 90_000; }
     public void Capture() => _captureNext = true;
 
     public string Status => $"{_catalog.NameOf(WorldReader.WeatherId())} -> {Current?.Name ?? "unchanged"}{(Preview != null ? " (preview)" : "")}; climate {Biome}; {(Quiet == null ? "showing" : Quiet)}; "
-        + $"renderer {_renderer.Error ?? _renderer.Status}, GPU {_renderer.GpuMs:0.00} ms; roofs {(_sky.Shelter.Complete ? "mapped" : "being mapped")}; sound {(_config.Sound ? _speaker.Status : "off")}, the game's volume {_volume.Now * 100f:0}%";
+        + $"renderer {_renderer.Error ?? _renderer.Status}, GPU {_renderer.GpuMs:0.00} ms; roofs {(_sky.Shelter.Complete ? "mapped" : "being mapped")}; sound {(_config.Sound ? _speaker.Status : "off")}, the game's volume {_volume.Now * 100f:0}%; the game's own rain and snow {_theirs.Status}; {_reader.Body}; shooting stars {_stars.Status}; real skies {(_config.RealSkies ? _skies.Status : "off")}{(Fault == null ? "" : $"; FAULT: {Fault}")}";
 
     // ---- the frame ----
 
@@ -78,9 +94,12 @@ internal sealed class WeatherDirector : IDisposable
         var zone = _catalog.ZoneOf(_territory);
         Quiet = WhyQuiet(zone);
         if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51]) _arrived = true;
+        if (Quiet != null || !_config.HideGameWeather) _theirs.LeaveAll();
+        if (Quiet != null) _skies.Rest();
         if (Quiet != null && !_captureNext) return;
 
-        var world = _reader.Sample();
+        // snow and puddles are what other players have to be kept out of
+        var world = _reader.Sample(_sky.Now.Cover > 0.01f || _sky.Now.Wet > 0.01f);
         if (world == null) return;
         if (_captureNext)
         {
@@ -92,10 +111,23 @@ internal sealed class WeatherDirector : IDisposable
 
         Decide(zone);
         _ease += ((_config.EaseInCombat && _condition[ConditionFlag.InCombat] ? 0.5f : 1f) - _ease) * Math.Min(1f, dt * 0.8f);
+        _sky.DimsSun = _config.RealSkies && _skies.Fault == null;
+        _sky.RealLights = _config.RealEffects;
         _sky.Step(world, dt, _config.Strength * _ease, _config.LensDrops);
+        float real = _sky.Now.Real;
+        _skies.Show(real > 0f ? _borrowed : null, real * _config.Strength, _real, _config.RealSkies ? _sky.Sunlight : 1f, _fade);
+        if (_config.RealEffects && _shown != null) _skies.Play(_effect, _sky.Lights, _sky.Now, _fade); else _skies.Play(null, 0f, null, _fade);
+        _stars.Step(_sky.Stars, dt);
+        if (_config.HideGameWeather)
+        {
+            // by the player's strength, but not by combat: rain should not come back into a dry storm for a fight
+            var air = _sky.Now; float Left(float v) => 1f + (v - 1f) * _config.Strength;
+            _theirs.Leave(Left(air.GameRain), Left(air.GameSplash), Left(air.GameSnow), Left(air.GameDust));
+            _hush.Quiet(_catalog.Wet, _shown != null && air.GameSplash < 0.15f ? air.Cloud > 0.5f || _real ? zone.Dull : zone.Fair : -1);
+        }
         Listen();
         if (!_sky.Visible) return;
-        _sky.Shelter.Update(world.Eye, WorldReader.Under, Rays);
+        _sky.Shelter.Update(world.Eye, WorldReader.Under, Rays, WorldReader.Over);
 
         var size = ImGui.GetIO().DisplaySize;
         if (_renderer.Render((int)size.X, (int)size.Y, _sky, _config.KeepInterface))
@@ -124,10 +156,25 @@ internal sealed class WeatherDirector : IDisposable
         var want = Preview ?? (Kind == WeatherKind.None ? null : Forecast.Roll(Kind, zone.Biome, period, _config.Salt, _config.ChanceOf));
         // another stretch, another zone: the same weather comes a little different
         int seed = Preview != null ? _previewSeed : (int)((period * 2654435761L + _territory * 40503L) & 0x7FFFFFFF);
-        if (want?.Id == _shown && seed == _seed && !_arrived) return;
-        _shown = want?.Id; _seed = seed;
+        var borrow = _config.RealSkies && want != null ? Borrowed.For(want.Id) : null;
+        bool broke = Fault != null; Fault = null;
+        // cloud that is painted before the sun has to dim it, or the sea glitters under a grey sky
+        if (borrow == null && _config.RealSkies && want is { Air.Cloud: > 0.05f } && !_skies.Ready(null)) { Fault = $"{want.Name} is not shown, because the sun cannot be dimmed for it: {_skies.Fault}"; want = null; }
+        if (borrow != null && !_skies.Ready(borrow)) { Fault = $"{want!.Name} is not shown, because its real sky is broken: {_skies.Fault}"; want = null; borrow = null; }
+        var effect = _config.RealEffects && want != null ? RealEffect.For(want.Id) : null;
+        if (effect != null && !_skies.CanPlay(effect)) { Fault = $"{want!.Name} is not shown, because its real effect is broken: {_skies.Fault}"; want = null; borrow = null; effect = null; }
+        else if (_config.RealEffects && want != null) _skies.Ready(null);
+        if (want is { Air.Meteors: > 0f } && !_stars.Ready() && want.Air.Meteors >= 0.5f) { Fault = $"{want.Name} is not shown, because the game's shooting stars cannot be reached: {_stars.Fault}"; want = null; }
+        _effect = want == null ? null : effect;
+        if (want?.Id == _shown && seed == _seed && !_arrived && (want == null || borrow != null == _real)) return;
+        _shown = want?.Id; _seed = seed; _real = borrow != null;
+        bool skies = borrow != null || _sky.Now.Real > 0f;
+        if (borrow != null) _borrowed = borrow;
         // at once after a loading screen; quickly for someone trying one out
-        _sky.Turn(want == null ? Atmosphere.Calm : Atmosphere.Once(want.Air, seed), seed, _arrived ? 0f : Preview != null ? 3f : Conductor.TurnSeconds);
+        var air = want == null ? Atmosphere.Calm : Atmosphere.Once(want.Air, seed);
+        float seconds = _arrived ? 0f : Fault != null && !broke ? 1f : Preview == null ? Conductor.TurnSeconds : skies ? 5f : 3f;
+        _fade = seconds;
+        _sky.Turn(borrow?.Under(air) ?? air, seed, seconds);
         _arrived = false;
     }
 
@@ -145,5 +192,5 @@ internal sealed class WeatherDirector : IDisposable
         return null;
     }
 
-    public void Dispose() { _speaker.Dispose(); _renderer.Dispose(); _frame.Dispose(); }
+    public void Dispose() { _hush.Dispose(); _skies.Dispose(); _theirs.Dispose(); _speaker.Dispose(); _renderer.Dispose(); _frame.Dispose(); }
 }

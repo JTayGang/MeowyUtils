@@ -17,8 +17,8 @@ public static class Skies
             { Wind = 3.2f, Gust = 0.7f, Spells = 0.4f, Leaves = 0.42f, Shade = 0.35f }) { Only = [Biome.Temperate] },
         new("clear.petals", WeatherKind.Clear, "Petals on the breeze", "Blossom let go by the trees, turning as it comes down.", 12f, new()
             { Wind = 1.6f, Gust = 0.7f, Spells = 0.5f, Petals = 0.75f, Warm = 0.18f, Pollen = 0.2f, Shade = 0.2f }) { Hours = Hours.Day, Only = [Biome.Temperate] },
-        new("clear.meteors", WeatherKind.Clear, "Shooting stars", "A night to lie on your back: every little while one falls.", 12f, new()
-            { Wind = 0.4f, Gust = 0.2f, Meteors = 0.8f, Warm = -0.08f }) { Hours = Hours.Night },
+        new("clear.meteors", WeatherKind.Clear, "Meteor shower", "A night to lie on your back: star after star falls, in ones and twos.", 12f, new()
+            { Wind = 0.4f, Gust = 0.2f, Meteors = 0.85f, Warm = -0.08f }) { Hours = Hours.Night },
         new("clear.aurora", WeatherKind.Clear, "Northern lights", "Curtains of green and violet light over the cold.", 24f, new()
             { Wind = 0.5f, Gust = 0.2f, Aurora = 0.9f, Meteors = 0.15f, Warm = -0.12f, Snow = 0.06f, SnowSize = 0.45f, SnowFall = 0.35f }) { Hours = Hours.Night, Only = [Biome.Cold] },
     ];

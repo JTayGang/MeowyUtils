@@ -12,7 +12,14 @@ internal sealed class WeatherCatalog
     // rooms whose ceilings a ray may not find: inns, houses, barracks, company workshops
     static readonly HashSet<uint> Rooms = [2, 14, 30];
 
-    public readonly record struct Zone(Biome Biome, bool Outdoor, bool Room);
+    public readonly record struct Zone(Biome Biome, bool Outdoor, bool Room)
+    {
+        /// Dry weathers the zone has, 0 for none: one that sounds of a fair day, one that sounds dull.
+        public byte Fair { get; init; }
+        public byte Dull { get; init; }
+    }
+    /// The weathers that sound of rain.
+    public HashSet<byte> Wet { get; } = new();
 
     readonly IDataManager _data;
     readonly Dictionary<uint, string> _names = new();
@@ -22,6 +29,7 @@ internal sealed class WeatherCatalog
     {
         _data = data;
         foreach (var row in data.GetExcelSheet<Weather>(ClientLanguage.English)) _names[row.RowId] = row.Name.ToString();
+        foreach (var (id, _) in _names) if (id < 256 && KindOf(id) is WeatherKind.Rain or WeatherKind.Showers or WeatherKind.Thunderstorms) Wet.Add((byte)id);
         var missing = WeatherNames.Known.Except(_names.Values, StringComparer.OrdinalIgnoreCase).ToArray();
         if (missing.Length > 0) log.Warning($"RealWeathers: the game has no weather named {string.Join(", ", missing)}.");
     }
@@ -35,12 +43,14 @@ internal sealed class WeatherCatalog
         Zone zone = default;
         if (_data.GetExcelSheet<TerritoryType>().GetRowOrDefault(territory) is { } t)
         {
-            var names = new List<string>();
+            var names = new List<string>(); var ids = new HashSet<uint>();
             if (_data.GetExcelSheet<WeatherRate>().GetRowOrDefault(t.WeatherRate.RowId) is { } rate)
-                for (int i = 0; i < rate.Weather.Count; i++) if (rate.Rate[i] > 0) names.Add(NameOf(rate.Weather[i].RowId));
+                for (int i = 0; i < rate.Weather.Count; i++) if (rate.Rate[i] > 0) { names.Add(NameOf(rate.Weather[i].RowId)); ids.Add(rate.Weather[i].RowId); }
             uint use = t.TerritoryIntendedUse.RowId;
-            zone = new(WeatherNames.BiomeOf(names), Outdoors.Contains(use), Rooms.Contains(use));
+            zone = new(WeatherNames.BiomeOf(names), Outdoors.Contains(use), Rooms.Contains(use)) { Fair = First(ids, 3, 2, 1, 4), Dull = First(ids, 4, 3, 2, 1) };
         }
         return _zones[territory] = zone;
+        // fog, clouds, fair and clear skies: every sound file of a zone where it rains has one of them
+        static byte First(HashSet<uint> ids, params byte[] wanted) => wanted.FirstOrDefault(w => ids.Contains(w));
     }
 }

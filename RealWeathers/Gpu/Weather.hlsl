@@ -7,11 +7,11 @@
 cbuffer Frame : register(b0)
 {
     float4 Screen;       // width, height, 1/width, 1/height
-    float4 Misc;         // seconds, ui mask wanted, seconds since the last frame, -
+    float4 Misc;         // seconds, ui mask wanted, seconds since the last frame, how high the character's knees are
     float4 VPm[4];       // view-projection rows (row vectors)
     float4 IVPm[4];      // its inverse
     float4 Eye;
-    float4 DepthInfo;    // depth image width, height, 1 if it can be read
+    float4 DepthInfo;    // depth image width, height, 1 if it can be read, how many Others
     float4 Body;         // character root, height (0: none)
     float4 CamR;         // camera right, |projection y|
     float4 CamU;
@@ -30,16 +30,18 @@ cbuffer Frame : register(b0)
     float4 GroundP;      // wet, open sky over the camera, lens drops, rainbow
     float4 AirP;         // shimmer, shafts, pollen, fireflies
     float4 PlaceP;       // height of the ground mist lies on, side of the shelter map, height haze thins out from
-    float4 NightP;       // northern lights, shooting stars, ring of ice light, shadows of cloud
+    float4 NightP;       // northern lights, a clock for drips, ring of ice light, shadows of cloud
     float4 WhirlP;       // whirl of dust: where it stands xz, how much of it, how wide
-    float4 MoreP;        // petals, a number of this weather's own
-    float4 Spare[3];
+    float4 MoreP;        // petals, a number of this weather's own, how much of the sun the cloud hides, light of the hour 0..1
+    float4 Tail[6];      // the character's tail from root to tip, w its thickness; all 0 without one
+    float4 Lane[2];      // two ways for what runs along the ground: the way xz, how far it has run, how much of it shows
+    float4 Others[12];   // where other players stand, w how high their knees are
 };
 cbuffer Draw : register(b1) { float4 MoteP; }   // kind, motes to a box
 
 Texture2D<float4> SceneTex : register(t0);   // the game's picture with mips; its alpha is how much interface covers a pixel
 Texture2D<float>  DepthTex : register(t1);
-Texture2D<float4> ToneTex  : register(t5);   // one pixel: see PSTone
+Texture2D<float4> ToneTex  : register(t5);   // two pixels: see PSTone
 Texture2D<float4> NoiseTex : register(t2);   // tiles: fBm, fBm, cells, grain
 Texture2D<float2> RoofTex  : register(t3);   // ShelterMap.Height: solid, water
 Texture2D<float4> LayerTex : register(t4);   // PSWorld and the motes, for PSFinal
@@ -148,25 +150,43 @@ float Dry(float3 p)
 bool Mapped(float2 xz) { return all(abs(xz - Eye.xz) < PlaceP.y * 0.5 - 2.0); }
 // 1 under the open sky, 0 under a roof
 float Open1(float3 p) { return !Mapped(p.xz) || p.y > RoofAt(int2(floor(p.xz))) - 0.6 ? 1.0 : 0.0; }
+// the same without the squares of the map: between the four round a point, steep where the point is under the roof by a hand or two
+float OpenTap(float3 p)
+{
+    float2 q = p.xz - 0.5, f = frac(q);
+    float4 o = saturate((p.y - RoofTex.GatherRed(Wrap, (floor(q) + 1.0) / PlaceP.y) + 0.9) * 2.5);      // (0,1) (1,1) (1,0) (0,0)
+    return lerp(lerp(o.w, o.z, f.x), lerp(o.x, o.y, f.x), f.y);
+}
+// how freely the air of the open gets to a point, over some yalms about it. Well under a roof 0; the mist thins out before its edge, rather than run in.
+// It looks to one side only, another at every step of a ray (turn, 0..1): the ray as a whole has looked all round. warp: noise, by which the edge wanders
+float Aired(float3 p, float turn, float2 warp)
+{
+    if (!Mapped(p.xz)) return 1.0;
+    float2 way;
+    sincos(turn * 6.2832, way.x, way.y);
+    p.xz += (warp - 0.5) * 3.0 + way * (0.4 + 1.5 * frac(turn * 2.618));
+    return OpenTap(p);
+}
 float OpenAt(float3 p)
 {
     if (!Mapped(p.xz)) return 1.0;
-    float2 q = p.xz - 0.5 + (Noise4(p.xz * 0.21).rg - 0.5) * 0.7, f = frac(q);     // the edge of the dry wanders a little, as it does under eaves
-    int2 i = int2(floor(q));
-    float4 h = float4(RoofAt(i), RoofAt(i + int2(1, 0)), RoofAt(i + int2(0, 1)), RoofAt(i + int2(1, 1)));
-    float4 o = saturate((p.y - h + 0.9) * 2.5);
-    return smoothstep(0.15, 0.85, lerp(lerp(o.x, o.y, f.x), lerp(o.z, o.w, f.x), f.y));
+    // the edge of the dry wanders, and frays: some is blown in, as it is under eaves
+    float3 c = p + float3(Noise4(p.xz * 0.21).rg - 0.5, 0.0).xzy * 0.7;
+    float2 r = float2(0.50, 0.22);
+    float o = 0.25 * (OpenTap(c + float3(r.x, 0, r.y)) + OpenTap(c + float3(-r.y, 0, r.x)) + OpenTap(c - float3(r.x, 0, r.y)) + OpenTap(c + float3(r.y, 0, -r.x)));
+    float fray = (Noise3(float3(p.xz * 2.3, 33.0)) - 0.5) * 0.5 + (Noise3(float3(p.xz * 7.1, 37.0)) - 0.5) * 0.3;
+    return smoothstep(0.32, 0.95, o + fray * 4.0 * o * (1.0 - o));
 }
 
 // ---- the light there is ----
 // What a sky of this hour gives, the measure for ToneTex: so a remembered sky still grows dark with the evening
-float HourLight() { return lerp(0.012, 0.42, smoothstep(0.0, 0.45, Sun.w)); }
+float HourLight() { return lerp(0.012, 0.42, MoreP.w); }
 // the colour of the sky's light, so that weather is never brighter than the place it is in. It comes from the sky alone (PSTone): no lamp or wall near the camera has a say
 float3 SkyTone()
 {
     float hour = HourLight();
     // by day weather is darker than the clear sky it covers
-    float3 s = ToneTex.Load(int3(0, 0, 0)).rgb * hour * lerp(1.0, 0.55, smoothstep(0.0, 0.3, Sun.w));
+    float3 s = ToneTex.Load(int3(0, 0, 0)).rgb * hour * lerp(1.0, 0.55, smoothstep(0.0, 0.7, MoreP.w));
     float l = max(Luma(s), 1e-4);
     float3 hue = lerp(float3(1, 1, 1), s / l, 0.38);
     return hue * min(lerp(l, hour, 0.45), 0.62);
@@ -257,28 +277,6 @@ float3 Aurora(float3 rd, float2 px)
     float swell = 0.55 + 0.75 * Noise4(float2(t * 0.0045, MoreP.y)).r, part = smoothstep(0.34, 0.60, Noise4(rd.xz * 0.30 + float2(t * 0.0009, MoreP.y)).g);
     return sum / 18.0 * swell * (0.25 + 0.75 * part) * smoothstep(0.03, 0.22, rd.y) * 1.15;
 }
-// now and then one falls: a spark that draws its tail after it
-float3 Meteors(float3 rd, float much)
-{
-    float3 sum = 0.0;
-    [loop] for (int k = 0; k < 2; k++)
-    {
-        float every = k == 0 ? 5.3 : 8.7, turn = Misc.x / every + k * 0.5 + MoreP.y, n = floor(turn), age = frac(turn) * every;
-        float3 h = Lot(uint3(uint(n), uint(k), 91u)), g = Lot(uint3(uint(n), uint(k), 92u));
-        float lasts = 0.45 + 0.75 * h.z * h.z;
-        if (h.x > much * 0.75 || age > lasts + 0.5) continue;
-        // mostly where the camera looks, or nobody would see it
-        float a = atan2(CamF.z, CamF.x) + (g.x - 0.5) * 2.2, up = 0.25 + 0.6 * g.y;
-        float3 from = float3(cos(a) * cos(up), sin(up), sin(a) * cos(up)), across = normalize(cross(from, float3(0, 1, 0)));
-        float3 way = normalize(across * (g.z < 0.5 ? -1.0 : 1.0) * (0.5 + h.y) - cross(across, from) * 0.7);
-        float gone = min(age, lasts) * 0.55, tail = 0.10 + 0.14 * h.z, x = dot(rd, way) - dot(from, way), y = dot(rd, normalize(cross(from, way)));
-        if (dot(rd, from) < 0.5) continue;
-        float along = (gone - x) / tail, px = 1.4 / (CamR.w * Screen.y * 0.5);
-        float lit = saturate(1.5 - abs(y) / px) * step(0.0, along) * step(0.0, x) * exp(-along * 3.0) + 0.5 * exp(-(pow(x - gone, 2.0) + y * y) / (px * px * 9.0)) * step(age, lasts);
-        sum += lit * (0.35 + 0.65 * h.z) * smoothstep(0.0, 0.12, age) * smoothstep(lasts + 0.5, lasts - 0.1, age) * lerp(float3(0.75, 0.9, 1.0), float3(1.0, 0.85, 0.6), g.y);
-    }
-    return sum * smoothstep(0.02, 0.12, rd.y);
-}
 // light bent by ice high in the air: 22 degrees from sun or moon, red within, and a bright spot at either side when the light stands low
 float3 IceRing(float3 rd)
 {
@@ -336,12 +334,28 @@ float3 Cloud(float3 col, float3 rd, float3 tone)
         float t = Noise4(r + (Noise4(r * 1.9).gr - 0.5) * 0.13).r * 0.66 + Noise4(r * 3.7 + 0.2).g * 0.34;
         c *= 1.0 - 0.42 * rag * smoothstep(0.52, 0.74, t) * smoothstep(0.02, 0.14, rd.y);
     }
+    // no sky is darker than the haze at its foot, which has its light from that sky
+    float3 far = ToneTex.Load(int3(1, 0, 0)).rgb;
+    c = lerp(c, far, smoothstep(0.30, 0.01, rd.y) * smoothstep(1.05, 0.80, Luma(c) / max(Luma(far), 1e-4)));
     // the sun behind thin cloud
     float glare = pow(saturate(dot(rd, Sun.xyz)), 24.0) * Sun.w * (1.0 - dark) * (1.0 - 0.7 * deep);
     c += float3(1.0, 0.93, 0.80) * glare * 0.35;
     // seen edge on, near the horizon, the gaps close; what lies below it without a depth (far sea) is under the same cloud
     float a = lerp(body, saturate(cover * 1.15), smoothstep(0.22, 0.0, rd.y)) * smoothstep(0.0, 0.25, cover);
     return lerp(col, c, a);
+}
+
+// Under cloud the sea must not glitter as if the sun were out, and sea and sky run together in the mist far off, as neither sun nor edge is sharp there
+float3 Overcast(float3 col, float3 rd, float dist, float3 tone)
+{
+    float hidden = MoreP.z;
+    [branch] if (hidden > 0.01 && rd.y < 0.0 && dist > 30.0)
+    {
+        float l = Luma(col), most = Luma(tone) * 0.80, under = smoothstep(0.55, 0.93, dot(normalize(rd.xz + 1e-5), normalize(Sun.xz + 1e-5)));
+        if (l > most) col *= lerp(1.0, (most + (l - most) * 0.15) / l, saturate(hidden * 1.5) * under * smoothstep(30.0, 90.0, dist) * smoothstep(0.0, 0.25, Sun.w));
+    }
+    float mist = 0.60 * smoothstep(0.15, 0.60, CloudP.x) * exp(-abs(rd.y) * 26.0) * smoothstep(250.0, 900.0, dist);
+    return lerp(col, ToneTex.Load(int3(1, 0, 0)).rgb, mist);
 }
 
 // ---------------------------------------------------------------- the ground
@@ -369,12 +383,33 @@ float3 RippleNormal(float2 xz, float rate, float thick, out float ring)
 }
 
 float SnowHeight(float2 q) { return Noise3(float3(q * 0.42, 1.7)) * 0.62 + Noise3(float3(q * 1.35, 5.1)) * 0.27 + Noise3(float3(q * 4.3, 9.4)) * 0.11; }
-// 1 on the character, whom snow and puddles leave alone
+// 1 on the character from the knees up, whom snow and puddles leave alone, and on their tail, however low it hangs. Below the knee they take snow as the ground does, which may rise beside them
+// other players, by where they stand alone
+float OnOthers(float3 p)
+{
+    float on = 0.0; int many = (int)DepthInfo.w;
+    [loop] for (int i = 0; i < many; i++)
+    {
+        float3 d = p - Others[i].xyz; float r2 = dot(d.xz, d.xz);
+        on = max(on, smoothstep(0.50, 0.25, r2) * smoothstep(Others[i].w - 0.08, Others[i].w + 0.05, d.y) * step(d.y, 2.4));
+    }
+    return on;
+}
 float OnBody(float3 p)
 {
-    if (Body.w <= 0.0) return 0.0;
-    float2 q = p.xz - Body.xz;
-    return smoothstep(0.75, 0.50, length(q)) * smoothstep(0.04, 0.12, p.y - Body.y) * step(p.y, Body.y + Body.w * 1.35);
+    float others = DepthInfo.w > 0.5 ? OnOthers(p) : 0.0;
+    if (Body.w <= 0.0) return others;
+    float r = length(p.xz - Body.xz), y = p.y - Body.y;
+    if (r > 2.5) return others;
+    float on = smoothstep(0.75, 0.50, r) * smoothstep(Misc.w - 0.08, Misc.w + 0.05, y) * step(y, Body.w * 1.35);
+    [branch] if (Tail[0].w > 0.0) [loop] for (int i = 0; i < 5; i++)
+    {
+        float4 a = Tail[i], ab = Tail[i + 1] - a;
+        float4 c = a + ab * saturate(dot(p - a.xyz, ab.xyz) / max(dot(ab.xyz, ab.xyz), 1e-6));
+        // not the ground it hangs over: its own underside faces down and takes no snow anyway
+        on = max(on, smoothstep(1.5, 1.0, length(p - c.xyz) / c.w) * smoothstep(-0.8, -0.5, (p.y - c.y) / c.w));
+    }
+    return max(on, others);
 }
 
 float3 Wetten(float3 col, float2 px, float3 p, float3 n, float3 rd, float dist, float open, float3 tone, inout float mirror, inout float3 seen)
@@ -463,14 +498,20 @@ float3 LieSnow(float3 col, float2 px, float3 p, float3 n, float dist, float open
 }
 
 // sand or snow running along the ground in the wind
-float Snakes(float3 p, float dist)
+float Snake(float3 p, float4 lane)
 {
-    float2 w = WindP.xy / max(WindP.w, 0.1);
-    float a = dot(p.xz, w), b = dot(p.xz, float2(-w.y, w.x)), run = dot(Carry.xy, w);
+    float2 w = lane.xy;
+    float a = dot(p.xz, w), b = dot(p.xz, float2(-w.y, w.x)), run = lane.z;
     b += sin(a * 1.3 - run * 0.3) * 0.09 + (Noise3(float3(a * 0.7, b * 0.7, 2.0)) - 0.5) * 0.45;
     float s1 = Noise3(float3((a - run * 0.62) * 0.75, b * 7.5, 3.0)), s2 = Noise3(float3((a - run * 0.85) * 1.7, b * 19.0, 9.0));
     float patchy = smoothstep(0.30, 0.62, Noise3(float3((a - run * 0.35) * 0.22, b * 0.5, 13.0)));
-    return smoothstep(0.54, 0.80, s1) * (0.45 + 0.85 * smoothstep(0.35, 0.75, s2)) * patchy * smoothstep(42.0, 16.0, dist);
+    return smoothstep(0.54, 0.80, s1) * (0.45 + 0.85 * smoothstep(0.35, 0.75, s2)) * patchy;
+}
+float Snakes(float3 p, float dist)
+{
+    float near = smoothstep(42.0, 16.0, dist), sum = 0.0;
+    [branch] if (near > 0.0) { sum = Snake(p, Lane[0]) * Lane[0].w + Snake(p, Lane[1]) * Lane[1].w; }
+    return sum * near;
 }
 
 // ---------------------------------------------------------------- the air
@@ -488,13 +529,14 @@ float HazeDepth(float3 rd, float dist, float2 px)
         float3 p = Eye.xyz + rd * t;
         float over = max(p.y - PlaceP.x, 0.0);
         float2 at = p.xz - Carry.xy * 0.55;
-        float n = Noise4(at / 71.0 + p.y * 0.011).r * 0.65 + Noise4(at / 23.0 + 0.4 - p.y * 0.03).g * 0.35;
+        float2 broad = Noise4(at / 71.0 + p.y * 0.011).rg;
+        float n = broad.r * 0.65 + Noise4(at / 23.0 + 0.4 - p.y * 0.03).g * 0.35;
         // what lies low has no level top: it heaps and sinks, the more so further off, or its edge would be a line ruled across whatever stands there
         float top = 1.0 + saturate((t - 8.0) / 45.0) * (0.2 + 2.0 * smoothstep(0.30, 0.72, n));
         over /= top;
         float d = exp(-max(p.y - PlaceP.z, 0.0) / 26.0) * lerp(1.0, 1.7 * exp(-over * over * 0.42), low);
         d *= lerp(1.0, smoothstep(0.30, 0.70, n) * 2.0, patchy);
-        if (t < 60.0) d *= Open1(p);
+        if (t < 60.0) d *= Aired(p, frac(j + i * 0.618), broad);
         sum += d * (next - was);
         was = next;
     }
@@ -587,9 +629,35 @@ float Shafts(float2 px)
 struct VF { float4 pos : SV_Position; };
 VF VSFull(uint id : SV_VertexID) { VF o; float2 uv = float2((id << 1) & 2, id & 2); o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0); return o; }
 
-// One pixel, kept from frame to frame: the sky's light against HourLight, and 1 once there is any
+// What is far off fades into this: the colour of the farthest things in the picture, else of the sky at its foot
+float4 FarTone(float4 was)
+{
+    bool masked = Misc.y > 0.5 && SceneTex.SampleLevel(Clamp_, float2(0.5, 0.5), 20.0).a < 0.90;
+    float4 land = 0.0, sky = 0.0;
+    float wide = length(CamF.xz) > 0.05 ? 1.0 : 0.0;
+    float3 ahead = normalize(float3(CamF.x, 0.0, CamF.z) + float3(0, 1e-4, 0)), side = float3(CamR.x, 0.0, CamR.z);
+    [loop] for (int x = 0; x < 32; x++) [loop] for (int y = 0; y < 12; y++)
+    {
+        float3 d = ahead + side * ((x + 0.5) / 16.0 - 1.0) * 1.6 + float3(0, lerp(-0.09, 0.06, (y + 0.5) / 12.0), 0), p;
+        float4 clip = ClipOf(Eye.xyz + d * 1000.0);
+        if (clip.w <= 0.05) continue;
+        float2 px = PxOf(clip);
+        if (any(px < 4.0) || any(px > Screen.xy - 4.0)) continue;
+        if (masked && SceneTex.SampleLevel(Clamp_, px * Screen.zw, 2.0).a > 0.05) continue;
+        float3 c = log(max(Scene(px, 1.0), 1e-4));
+        if (SurfaceAt(px, p)) { float w = smoothstep(150.0, 900.0, length(p - Eye.xyz)); land += float4(c, 1.0) * w * w; }
+        else sky += float4(c, 1.0);
+    }
+    float4 sum = (land.w > 1.0 ? land : sky) * wide;
+    if (sum.w < 1.0) return was.a > 0.5 ? was : float4(SkyTone(), 0.0);
+    float3 now = exp(sum.rgb / sum.w);
+    return float4(was.a < 0.5 ? now : lerp(was.rgb, now, 1.0 - exp(-Misc.z / 0.35)), 1.0);
+}
+
+// Two pixels, kept from frame to frame. The second is FarTone; the first the sky's light against HourLight, and 1 once there is any
 float4 PSTone(VF i) : SV_Target
 {
+    if (i.pos.x > 1.0) return FarTone(ToneTex.Load(int3(1, 0, 0)));
     float4 was = ToneTex.Load(int3(0, 0, 0));
     bool masked = Misc.y > 0.5 && SceneTex.SampleLevel(Clamp_, float2(0.5, 0.5), 20.0).a < 0.90;
     float3 sum = 0.0;
@@ -621,7 +689,6 @@ float4 PSWorld(VF i) : SV_Target
     if (!hit)
     {
         [branch] if (NightP.x > 0.004) col += Aurora(rd, px) * NightP.x * 1.5;
-        [branch] if (NightP.y > 0.004) col += Meteors(rd, NightP.y) * 0.55;
         col = Cloud(col, rd, tone);
         [branch] if (NightP.z > 0.004) col += IceRing(rd) * NightP.z * (tone * 0.60 + 0.002) * (1.0 - 0.7 * CloudP.x * CloudP.y);
     }
@@ -647,7 +714,8 @@ float4 PSWorld(VF i) : SV_Target
         float2 at = p.xz + Sun.xz * ((260.0 - (p.y - PlaceP.x)) / max(Sun.y, 0.25));
         float2 q = (at - Carry.xy * 1.15) / 520.0 + MoreP.y;
         float s = Noise4(q + (Noise4(q * 2.3).rg - 0.5) * 0.10).r * 0.72 + Noise4(q * 3.1 + 0.4).g * 0.28;
-        col *= 1.0 - NightP.w * 0.52 * smoothstep(0.43, 0.60, s) * float3(1.0, 0.95, 0.86);
+        // far off they are lost in the air, or sea and land would end in a dark line against the sky
+        col *= 1.0 - NightP.w * 0.52 * smoothstep(900.0, 200.0, dist) * smoothstep(0.43, 0.60, s) * float3(1.0, 0.95, 0.86);
     }
 
     // the light of the hour under this sky; less of a change for whoever looks out from under a roof
@@ -674,6 +742,7 @@ float4 PSWorld(VF i) : SV_Target
         [branch] if (k > 0.01) { float2 up = PxOf(ClipOf(Eye.xyz + float3(rd.x, abs(rd.y) * 1.6 + 0.02, rd.z) * 200.0)); col = lerp(col, Scene(clamp(up, 4.0, Screen.xy - 4.0), 2.0), k * 0.8); }
     }
 
+    col = Overcast(col, rd, dist, tone);
     // haze takes the colour of the sky, brighter toward the sun, and glows round lamps
     float depth = HazeDepth(rd, dist, px);
     if (RainP.w * RainP.x > 0.01)
@@ -681,10 +750,10 @@ float4 PSWorld(VF i) : SV_Target
         // rain further off than single drops can be told apart: curtains of it, crossing with the wind
         float a = atan2(rd.z, rd.x), lean = dot(WindP.xy, float2(-rd.z, rd.x)) * 0.03;
         float fine = Noise4(float2(a * 5.0 + rd.y * lean * 5.0, rd.y * 0.55 + Misc.x * 0.62)).r * 0.6 + Noise4(float2(a * 11.0 + rd.y * lean * 11.0, rd.y * 0.8 + Misc.x * 0.95)).g * 0.4;
-        float broad = smoothstep(0.32, 0.72, Noise4(float2(a * 0.32 + dot(Carry.xy, float2(-rd.z, rd.x)) * 0.0011, 0.3 + Misc.x * 0.003)).r);
+        float broad = smoothstep(0.32, 0.72, Noise4((normalize(rd.xz + 1e-5) * 290.0 - Carry.xy) * 0.0011 + float2(0.0, Misc.x * 0.003)).r);
         depth += RainP.w * RainP.x * smoothstep(18.0, 80.0, dist) * (0.30 + 0.9 * broad) * (0.45 + 0.9 * fine) * (hit ? 0.75 : 0.55 * smoothstep(0.5, 0.0, rd.y));
     }
-    float night = smoothstep(0.35, 0.05, Sun.w);
+    float night = smoothstep(0.60, 0.15, MoreP.w);
     // what shines by itself carries further through haze than what is only lit
     float thick = 1.0 - exp(-depth * (hit && night > 0.0 && depth > 0.01 ? 1.0 - 0.45 * night * Shining(Scene(px, 2.0), tone) : 1.0));
     if (!hit) thick *= 1.0 - 0.38 * CloudP.x * smoothstep(0.08, 0.45, rd.y);       // overhead the haze is thin enough to see the cloud's shape
@@ -738,7 +807,7 @@ VM Eaves(uint n, uint each, float2 q, float thick, float3 h, float3 g)
     int2 side = h.x < 0.25 ? int2(1, 0) : h.x < 0.5 ? int2(-1, 0) : h.x < 0.75 ? int2(0, 1) : int2(0, -1);
     float top = RoofAt(cell), low = RoofAt(cell + side), drop = top - low;
     if (top < -9000.0 || low < -9000.0 || drop < 2.0 || drop > 14.0) return o;
-    float turn = Misc.x * (0.5 + 0.5 * g.x) * (0.45 + 0.75 * RainP.x) + g.y, k = floor(turn), age = frac(turn) * 1.1;
+    float turn = NightP.y * (0.5 + 0.5 * g.x) + g.y, k = floor(turn), age = frac(turn) * 1.1;
     float3 l = Lot(uint3(of.x ^ uint(k), of.y, of.z + 9u));
     if (l.x > thick) return o;
     float y = 4.9 * age * age, v = 9.8 * age;

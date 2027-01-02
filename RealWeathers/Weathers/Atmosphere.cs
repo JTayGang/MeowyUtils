@@ -35,12 +35,18 @@ public struct Atmosphere
     public float Shimmer, Shafts, Rainbow;
     /// Petals on the air; shadows of cloud crossing the ground; cloud that hangs in pouches; a whirl of dust wandering about.
     public float Petals, Shade, Billow, Whirl;
-    /// What a clear sky may show: northern lights, shooting stars, a ring of ice light round the sun or moon.
+    /// What a clear sky may show: northern lights, a ring of ice light round the sun or moon; and how many of the game's own shooting stars fall, 1 for a shower.
     public float Aurora, Meteors, Ring;
     /// How much of the lightning runs through the cloud and never comes down 0..1.
     public float Crawl;
     /// Drops on the lens, before the player's setting for them.
     public float Glass;
+    /// A sky, light and fog of the game's, from another zone, in place of painted ones 0..1 (Borrowed).
+    public float Real;
+    /// 1 under a real sky that is grey all over: the game leaves the sun nearly as bright there as on a fair day.
+    public float Grey;
+    /// How much of the game's own falling rain, splashes, snow, and dust or leaves is left 0..1. Worked out by Once from the rest.
+    public float GameRain = 1f, GameSplash = 1f, GameSnow = 1f, GameDust = 1f;
 
     public static readonly Atmosphere Calm = new();
 
@@ -78,11 +84,24 @@ public struct Atmosphere
         a.Strikes *= Of(19, 0.6f, 1.5f); a.Near = Part(a.Near, Of(20, 0.7f, 1.25f)); a.Crawl = Part(a.Crawl, Of(21, 0.7f, 1.3f));
         a.Dust = Part(a.Dust, Of(22, 0.8f, 1.15f)); a.Leaves = Part(a.Leaves, Of(23, 0.6f, 1.25f)); a.Petals = Part(a.Petals, Of(24, 0.65f, 1.25f)); a.Pollen = Part(a.Pollen, Of(25, 0.7f, 1.2f)); a.Fireflies = Part(a.Fireflies, Of(26, 0.6f, 1.3f));
         a.Shafts = Part(a.Shafts, Of(27, 0.75f, 1.15f)); a.Shade = Part(a.Shade, Of(28, 0.75f, 1.2f)); a.Aurora = Part(a.Aurora, Of(29, 0.55f, 1.3f)); a.Meteors = Part(a.Meteors, Of(30, 0.5f, 1.5f)); a.Ring = Part(a.Ring, Of(31, 0.7f, 1.2f));
+        return Fit(a);
+    }
+
+    /// Leaves of the game's own weather what fits this one. It falls gently and nearly straight: never where nothing falls, little where it only drizzles, and not in a strong wind.
+    static Atmosphere Fit(Atmosphere a)
+    {
+        static float Rise(float from, float to, float x) { x = Math.Clamp((x - from) / (to - from), 0f, 1f); return x * x * (3f - 2f * x); }
+        float still = 1f - Rise(2f, 6f, a.Wind), rain = a.Rain * Min(a.RainSize, 1f);
+        a.GameRain = Rise(0.1f, 0.7f, rain) * still;
+        a.GameSplash = Rise(0.1f, 0.7f, rain);      // drops land the same whichever way they came
+        a.GameSnow = Rise(0.05f, 0.5f, a.Snow) * still;
+        // dust and leaves do not fly in the wet, unless this weather has its own
+        a.GameDust = Max(1f - Rise(0.05f, 0.3f, Max(a.Rain, a.Snow)), Rise(0f, 0.1f, Max(a.Dust, Max(a.Leaves, a.Petals))));
         return a;
     }
 
     /// Whether any of it would show.
     public readonly bool Visible => Max(Max(Max(Rain, Hail), Max(Snow, Haze * 40f)), Max(Max(Max(Cloud, Dim), Max(Drain, Abs(Warm))), Max(Max(Max(Wet, Cover), Max(Dust, Leaves)),
         Max(Max(Pollen, Fireflies), Max(Max(Shimmer, Shafts), Rainbow))))) > 0.002f
-        || Max(Max(Max(Petals, Shade), Max(Aurora, Meteors)), Max(Ring, Whirl)) > 0.002f;
+        || Max(Max(Max(Petals, Shade), Aurora), Max(Max(Ring, Whirl), Real)) > 0.002f;
 }

@@ -11,6 +11,8 @@ public class Configuration : IPluginConfiguration
 
     public bool Enabled { get; set; } = true;
     public bool HideDuringCutscenes { get; set; } = true;
+    /// Hotbars, chat and names lie over the effects.
+    public bool KeepInterface { get; set; } = true;
 
     /// Multiplies every effect's alpha/intensity, between MinIntensity and MaxIntensity.
     public float GlobalIntensity { get; set; } = MaxIntensity;
@@ -56,7 +58,7 @@ public class Configuration : IPluginConfiguration
     {
         if (Version >= 3) return false;
         foreach (var e in effects)
-            if (e.HardcoreNote != null) SetHardcore(e.Kind, e.Kind switch { DebuffKind.Silence => SilenceBlocksChat, DebuffKind.Sleep => false, DebuffKind.Dropsy or DebuffKind.Misery => SoakCharacter, _ => PoseCharacter && HoldMovement });
+            if (e.HardcoreNote != null) SetHardcore(e.Kind, e.Kind switch { DebuffKind.Silence => SilenceBlocksChat, DebuffKind.Sleep or DebuffKind.Infirmity => false, DebuffKind.Dropsy or DebuffKind.Misery => SoakCharacter, _ => PoseCharacter && HoldMovement });
         Version = 3;
         return true;
     }

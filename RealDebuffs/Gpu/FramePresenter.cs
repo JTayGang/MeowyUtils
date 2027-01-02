@@ -16,6 +16,9 @@ internal sealed class FramePresenter : IFrameSurface
     private Vector2 _size;
     private bool _fxReady;
 
+    /// 0..1: how far the pictures stay behind the game's own interface.
+    public float KeepClear { set => _fx.KeepClear = value; }
+
     public FramePresenter(GpuRenderer gpu, FxRenderer fx)
     {
         _gpu = gpu;
@@ -59,7 +62,10 @@ internal sealed class FramePresenter : IFrameSurface
             Span<nint> beneath = stackalloc nint[2];
             beneath[0] = drew && gpu.HasUnder ? _gpu.UnderView : 0;
             beneath[1] = drew && gpu.HasMain ? _gpu.MainView : 0;
-            _fx.Render(time, StudioLighting.Key, drew ? beneath : default);
+            Span<nint> fog = stackalloc nint[GpuBatch.MaxFogSlabs];
+            int slabs = drew && volume ? gpu.FogSlabCount : 0;
+            for (int i = 0; i < slabs; i++) fog[i] = _gpu.FogSlabView(i);
+            _fx.Render(time, StudioLighting.Key, drew ? beneath : default, fog[..slabs]);
         }
     }
 

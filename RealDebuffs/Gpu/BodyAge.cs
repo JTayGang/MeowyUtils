@@ -84,7 +84,7 @@ internal sealed class BodyAge
 /// The character as each of the last steps left them, by the numbers ImageCamera gives the steps; the one that is being made, and not noted yet, is Latest + 1.
 internal sealed class BodyTrail
 {
-    public sealed class Entry { public long Step; public nint Who; public readonly BodyPose Body = new(); public readonly List<Vector4> Loose = new(); public bool HasLoose; }
+    public sealed class Entry { public long Step; public nint Who; public readonly BodyPose Body = new(); public readonly List<Vector4> Loose = new(); public bool HasLoose; public Effects.Framework.Anatomy.WornPose? Worn; public bool HasWorn; }
     const int Kept = 32;
     readonly Entry?[] _entries = new Entry?[Kept];
     readonly BodyPose?[] _lately = new BodyPose?[BodyAge.Ages];
@@ -92,7 +92,7 @@ internal sealed class BodyTrail
     public Entry Put(long step, nint who, BodyPose body)
     {
         var e = _entries[step % Kept] ??= new();
-        e.Step = step; e.Who = who; e.Body.CopyFrom(body); e.Loose.Clear(); e.HasLoose = false; return e;
+        e.Step = step; e.Who = who; e.Body.CopyFrom(body); e.Loose.Clear(); e.HasLoose = e.HasWorn = false; return e;
     }
 
     public Entry? At(long step, nint who) => step > 0 && _entries[step % Kept] is { } e && e.Step == step && e.Who == who ? e : null;

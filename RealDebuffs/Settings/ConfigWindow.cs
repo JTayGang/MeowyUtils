@@ -15,7 +15,6 @@ public sealed class ConfigWindow : Window
     private readonly TooltipKeywordPanel _tooltipKeywords;
     private readonly EffectStylePanel _effectStyles;
     private readonly PoseSavePanel _poses;
-    private readonly IReadOnlyList<ISceneEffect> _effects;
     private readonly ISceneEffect[] _sortedEffects;
 
     internal ConfigWindow(Configuration config, Action save, CustomStatusWatcher customStatuses, IReadOnlyList<ISceneEffect> effects, Posing.PoseSaver poses, Posing.PosePreview preview)
@@ -23,16 +22,15 @@ public sealed class ConfigWindow : Window
     {
         _config = config;
         _save = save;
-        _effects = effects;
         var roster = new EffectRoster(effects);
         _sortedEffects = roster.Sorted;
         _customStatuses = new CustomStatusPanel(config, customStatuses, roster);
         _tooltipKeywords = new TooltipKeywordPanel(config, roster, effects);
         _effectStyles = new EffectStylePanel(config);
         _poses = new PoseSavePanel(poses, preview);
-        Size = new Vector2(470, 660);
+        Size = new Vector2(500, 660);
         SizeCondition = ImGuiCond.FirstUseEver;
-        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(450, 300), MaximumSize = new Vector2(float.MaxValue) };
+        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(480, 300), MaximumSize = new Vector2(float.MaxValue) };
     }
 
     public override void Draw()
@@ -71,6 +69,11 @@ public sealed class ConfigWindow : Window
         if (ImGui.Checkbox("Hide during cutscenes", ref hideCutscenes)) { _config.HideDuringCutscenes = hideCutscenes; changed = true; }
 
         ImGui.SameLine(0f, ImGui.GetFrameHeight());
+        bool keepInterface = _config.KeepInterface;
+        if (ImGui.Checkbox("Keep the interface clear", ref keepInterface)) { _config.KeepInterface = keepInterface; changed = true; }
+        Tip("Effects stay behind the game's hotbars, chat and nameplates. What takes your sight itself (Blind, Sleep and the swirl of Amnesia) still covers everything, and so do hardcore effects that are meant for your hotbar icons.");
+
+        ImGui.SameLine(0f, ImGui.GetFrameHeight());
         bool share = _config.SharePose;
         if (ImGui.Checkbox("Simple Heels Liveposing", ref share)) { _config.SharePose = share; changed = true; }
         Tip("Lets the people you sync with see it when an effect lifts you or holds you down: a still of the pose goes out through SimpleHeels' LivePose data, at most every 5 seconds. Your own LivePose data is put back afterwards. Needs SimpleHeels.");
@@ -86,9 +89,15 @@ public sealed class ConfigWindow : Window
 
         ImGui.Separator();
         ImGui.TextDisabled("Per-debuff effects");
-        const string hardcore = "Hardcore effects";
-        ImGui.SameLine(RightEdge() - ImGui.CalcTextSize(hardcore).X);
-        ImGui.TextDisabled(hardcore);
+        ImGui.SameLine();
+        ImGui.BeginDisabled(!EffectPreview.AnyRunning);
+        if (ImGui.SmallButton("Stop tests")) EffectPreview.StopAll();
+        ImGui.EndDisabled();
+        ImGui.SameLine(TestColumn());
+        ImGui.TextDisabled(TestTitle);
+        Tip($"Dev only: runs an effect for {EffectPreview.Seconds:0} s without the debuff. Its hardcore effects come along if they are ticked, except those on your chat.");
+        ImGui.SameLine(RightEdge() - ImGui.CalcTextSize(HardcoreTitle).X);
+        ImGui.TextDisabled(HardcoreTitle);
         Tip("What an effect does to you beyond being seen: holding you back, lifting you, soaking you, blocking your chat. Off, whatever grabs at you lets you walk or run past.");
         ImGui.Spacing();
 
@@ -98,7 +107,7 @@ public sealed class ConfigWindow : Window
         foreach (var effect in _sortedEffects)
             changed |= EffectRow(effect, names);
 
-        EffectPreviewPanel.Draw(kind => _config.Enabled && _config.IsEnabled(kind), _effects);
+        ImGui.Separator();
         _poses.Draw();
 
         return changed;
@@ -115,13 +124,13 @@ public sealed class ConfigWindow : Window
         return changed;
     }
 
-    /// One effect: on or off, which half of it is shown, and whether it may do more than look.
+    /// One effect: on or off, which half of it is shown, a test run, and whether it may do more than look.
     private bool EffectRow(ISceneEffect effect, float names)
     {
         bool changed = false;
         var kind = effect.Kind;
         var style = ImGui.GetStyle();
-        float right = RightEdge(), box = ImGui.GetFrameHeight();
+        float right = RightEdge(), test = TestColumn(), box = ImGui.GetFrameHeight();
         ImGui.PushID((int)kind);
 
         bool on = _config.IsEnabled(kind);
@@ -134,11 +143,14 @@ public sealed class ConfigWindow : Window
         int at = (int)shown + 1;
         float from = ImGui.GetCursorStartPos().X + box + style.ItemInnerSpacing.X + names + style.ItemSpacing.X * 3f + ImGui.CalcTextSize("(?)").X;
         ImGui.SameLine(from);
-        ImGui.SetNextItemWidth(Math.Clamp(right - box - style.ItemSpacing.X * 4f - from, box * 4f, box * 7f));
+        ImGui.SetNextItemWidth(Math.Clamp(test - style.ItemSpacing.X * 2f - from, box * 4f, box * 7f));
         ImGui.BeginDisabled(!on || !effect.HasWorldHalf);
         if (ImGui.SliderInt("##shown", ref at, 0, 2, ShownNames[at], ImGuiSliderFlags.NoInput | ImGuiSliderFlags.AlwaysClamp)) { _config.SetShown(kind, (Shown)(at - 1)); changed = true; }
         ImGui.EndDisabled();
         Tip(effect.HasWorldHalf ? "Left: only what is on your screen. Middle: both. Right: only what stands in the world." : "This one is only on your screen.");
+
+        ImGui.SameLine(test);
+        TestCell(effect, _config.Enabled && on, right - box - style.ItemSpacing.X);
 
         bool can = effect.HardcoreNote != null, reaches = !effect.HardcoreNeedsWorld || shown != Shown.Screen, hard = can && _config.IsHardcore(kind);
         ImGui.SameLine(right - box);
@@ -150,6 +162,34 @@ public sealed class ConfigWindow : Window
         ImGui.PopID();
         return changed;
     }
+
+    /// Runs the effect without its debuff: a box, and while it runs the seconds left and, for one that stacks, how many, up to end.
+    private static void TestCell(ISceneEffect effect, bool showing, float end)
+    {
+        var kind = effect.Kind;
+        bool running = EffectPreview.IsForced(kind);
+        ImGui.BeginDisabled(!showing && !running);
+        if (ImGui.Checkbox("##test", ref running)) EffectPreview.Force(kind, running);
+        ImGui.EndDisabled();
+        Tip(showing ? $"Test {effect.DisplayName} for {EffectPreview.Seconds:0} s." : "Switched off, so a test would not show.");
+        if (!running) return;
+
+        ImGui.SameLine();
+        float after = ImGui.GetCursorPosX() + ImGui.CalcTextSize("100s").X + ImGui.GetStyle().ItemSpacing.X;
+        ImGui.TextDisabled($"{Math.Max(0, EffectPreview.EndsAtMs(kind) - Environment.TickCount64 + 999) / 1000}s");
+        if (effect is not IReceivesStacks) return;
+
+        int stacks = EffectPreview.GetForcedStacks(kind);
+        ImGui.SameLine(after);
+        ImGui.SetNextItemWidth(end - after);
+        if (ImGui.SliderInt("##stacks", ref stacks, 1, 16, "x%d")) EffectPreview.SetForcedStacks(kind, stacks);
+        Tip("How many stacks to test with.");
+    }
+
+    private const string TestTitle = "Test", HardcoreTitle = "Hardcore effects";
+
+    /// Where the test boxes start: left of the title of the hardcore ones, so that the two titles have room.
+    private static float TestColumn() => RightEdge() - ImGui.CalcTextSize(HardcoreTitle).X - ImGui.CalcTextSize(TestTitle).X - ImGui.GetStyle().ItemSpacing.X * 2f;
 
     private static readonly string[] ShownNames = ["Screen only", "Both", "World only"];
 

@@ -16,6 +16,8 @@ public sealed class SceneShot
     public BodyPose? Body;
     /// Hair, tail and clothes beyond the body (WorldView.Loose). At the end of the file; older captures have none.
     public Vector4[] Loose = [];
+    /// The skin and clothes, and how their bones stood (WorldView.Worn). After Loose; older captures have none.
+    public Effects.Framework.Anatomy.WornPose? Worn;
 
     public void Save(string path)
     {
@@ -34,6 +36,11 @@ public sealed class SceneShot
         w.Write(Pixels);
         w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<float>(Depth));
         w.Write(Loose.Length); foreach (var v in Loose) { w.Write(v.X); w.Write(v.Y); w.Write(v.Z); w.Write(v.W); }
+        if (Worn is not { } worn) { w.Write(0); return; }
+        var m = worn.Mesh; w.Write(m.Bones.Length); foreach (var n in m.Bones) w.Write(n);
+        w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<Matrix4x4>(m.Unpose)); w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<Matrix4x4>(worn.Bones));
+        w.Write(m.Vertices.Length); w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<Vector4>(m.Vertices)); w.Write(m.Triangles.Length); w.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes<int>(m.Triangles));
+        w.Write(m.Stand.Height); foreach (var j in m.Stand.J) { w.Write(j.X); w.Write(j.Y); w.Write(j.Z); }
     }
 
     public static SceneShot Load(string path)
@@ -52,7 +59,17 @@ public sealed class SceneShot
         s.Depth = new float[s.DepthWidth * s.DepthHeight];
         r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(s.Depth.AsSpan()));
         try { s.Loose = new Vector4[Math.Clamp(r.ReadInt32(), 0, 4096)]; for (int i = 0; i < s.Loose.Length; i++) s.Loose[i] = new(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle()); }
-        catch (EndOfStreamException) { s.Loose = []; }
+        catch (EndOfStreamException) { s.Loose = []; return s; }
+        try
+        {
+            int bones = r.ReadInt32(); if (bones is <= 0 or > 4096) return s;
+            T[] Many<T>(int n) where T : unmanaged { var a = new T[Math.Clamp(n, 0, 4_000_000)]; r.BaseStream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(a.AsSpan())); return a; }
+            var names = new string[bones]; for (int i = 0; i < bones; i++) names[i] = r.ReadString();
+            var unpose = Many<Matrix4x4>(bones); var now = Many<Matrix4x4>(bones); var vertices = Many<Vector4>(r.ReadInt32()); var triangles = Many<int>(r.ReadInt32());
+            var stand = new BodyPose { Height = r.ReadSingle(), FromBones = true }; for (int i = 0; i < stand.J.Length; i++) stand.J[i] = new(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            s.Worn = new(new(names, unpose, vertices, triangles, stand)); now.CopyTo(s.Worn.Bones, 0);
+        }
+        catch (EndOfStreamException) { s.Worn = null; }
         return s;
     }
 }

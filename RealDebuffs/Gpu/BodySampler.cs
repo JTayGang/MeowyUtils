@@ -49,7 +49,7 @@ internal sealed unsafe class BodySampler
             {
                 // the live one is kept too, as the step that is being made: that is the picture's own camera's as often as not
                 var live = SampleBody((GameObjectStruct*)character); long now = ImageCamera.Latest + 1; if (!own) step = now;
-                if (_read) { var e = _trail.Put(now, character, live); if (_sinceLoose <= Idle) { e.Loose.AddRange(ReadLoose(character, live)); e.HasLoose = true; } }
+                if (_read) { var e = _trail.Put(now, character, live); if (_sinceLoose <= Idle) { e.Loose.AddRange(ReadLoose(character, live)); e.HasLoose = true; } if (_sinceWorn <= Idle) e.HasWorn = ReadWorn(character, ref e.Worn); }
                 _pictured = _trail.Shown(own ? camera : control->ViewProjectionMatrix, _view.Eye, step, character, Age);
                 if (_pictured is { } k) { _view.Body = k.Body; _back = k.Body.Root - live.Root; _view.Limbs = _limbs.Found; return _view; }
                 _view.Body = live;
@@ -70,7 +70,7 @@ internal sealed unsafe class BodySampler
     readonly BodyTrail _trail = new();
     BodyTrail.Entry? _pictured;                         // whom the view shows, when that is one that was kept
     bool _read;                                         // whether the last look at the skeleton gave one
-    int _sinceSampled = Idle + 1, _sinceLoose = Idle + 1;
+    int _sinceSampled = Idle + 1, _sinceLoose = Idle + 1, _sinceWorn = Idle + 1;
 
     /// How many steps before the camera's the body in the picture is.
     public BodyAge Age { get; } = new();
@@ -80,7 +80,7 @@ internal sealed unsafe class BodySampler
     public void Keep(long step, nint character)
     {
         if (character == 0 || _sinceSampled > Idle) return;
-        _sinceSampled++; _sinceLoose++;
+        _sinceSampled++; _sinceLoose++; _sinceWorn++;
         try
         {
             var obj = (GameObjectStruct*)character;
@@ -88,6 +88,7 @@ internal sealed unsafe class BodySampler
             Status = "Skeleton read."; _good.CopyFrom(_pose); _haveGood = true;
             var k = _trail.Put(step, character, _pose);
             if (_sinceLoose <= Idle) { k.Loose.AddRange(ReadLoose(character, _pose)); k.HasLoose = true; }
+            if (_sinceWorn <= Idle) k.HasWorn = ReadWorn(character, ref k.Worn);
         }
         catch (Exception ex) { Status = "The body could not be kept: " + ex.Message; }
     }
@@ -102,9 +103,68 @@ internal sealed unsafe class BodySampler
         return _loose;
     }
 
-    public BodySampler(LimbReader limbs) { _limbs = limbs; _view.Ground = GroundUnder; _view.MeasureLimbs = () => _measure = true; _view.Loose = Loose; }
+    /// The worn models' bones, of the same step as the body that is shown.
+    WornPose? Worn()
+    {
+        _sinceWorn = 0;
+        if (_pictured is { HasWorn: true } k) return k.Worn;
+        if (_view.Body is not { FromBones: true } || !ReadWorn(_character, ref _worn)) return null;
+        if (_back != Vector3.Zero) for (int i = 0; i < _worn!.Bones.Length; i++) _worn.Bones[i].Translation += _back;
+        return _worn;
+    }
+    WornPose? _worn;
+    readonly Dictionary<(nint, int), int[]> _carry = new(); WornMesh? _carryFor;      // for each bone of a skeleton, the mesh's
+
+    bool ReadWorn(nint character, ref WornPose? into)
+    {
+        try
+        {
+            if (character == 0) return false;
+            DrawObject* draw = ((GameObjectStruct*)character)->DrawObject;
+            if (draw == null || draw->GetObjectType() != ObjectType.CharacterBase) return false;
+            CharacterBase* body = (CharacterBase*)draw; Skeleton* skeleton = body->Skeleton;
+            if (skeleton == null || skeleton->PartialSkeletons == null) return false;
+            LookRound(body, skeleton);
+            if (_limbs.Mesh is not { } mesh) return false;
+            if (_carryFor != mesh || _carry.Count > 64) { _carryFor = mesh; _carry.Clear(); }
+            if (into?.Mesh != mesh) into = new(mesh);
+            float factor = *(float*)((byte*)body + ScaleFactor1Offset) * *(float*)((byte*)body + ScaleFactor2Offset);
+            Matrix4x4 world = Matrix4x4.CreateScale((Vector3)draw->Scale * factor) * Matrix4x4.CreateFromQuaternion(draw->Rotation) * Matrix4x4.CreateTranslation(draw->Position);
+            Span<bool> set = stackalloc bool[mesh.Bones.Length]; set.Clear(); int first = -1;
+            for (int p = 0; p < Math.Min((int)skeleton->PartialSkeletonCount, 32); p++)
+            {
+                HavokPose* pose = Live(skeleton, p); if (pose == null) { if (p == 0) return false; continue; }
+                int count = pose->Skeleton->Bones.Length;
+                if (!_carry.TryGetValue(((nint)pose->Skeleton, p), out var here) || here.Length != count)
+                {
+                    here = new int[count]; for (int i = 0; i < count; i++) here[i] = pose->Skeleton->Bones[i].Name.String is { Length: > 0 } name ? Array.IndexOf(mesh.Bones, name) : -1;
+                    _carry[((nint)pose->Skeleton, p)] = here;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int b = here[i]; if (b < 0 || set[b]) continue;      // one that two skeletons share is the body's
+                    var t = pose->ModelPose.Data[i]; var m = mesh.Unpose[b] * Matrix4x4.CreateScale(t.Scale.X, t.Scale.Y, t.Scale.Z) * Matrix4x4.CreateFromQuaternion(Posing.BodyPoser.Turn(t)) * Matrix4x4.CreateTranslation(Posing.BodyPoser.At(t)) * world;
+                    if (!float.IsFinite(m.M11 + m.M22 + m.M33 + m.M41 + m.M42 + m.M43)) continue;
+                    into.Bones[b] = m; set[b] = true; if (first < 0) first = b;
+                }
+            }
+            if (first < 0) return false;
+            for (int b = 0; b < set.Length; b++) if (!set[b]) into.Bones[b] = into.Bones[first];
+            return true;
+        }
+        catch (Exception ex) { Status = "The worn models' bones could not be read: " + ex.Message; return false; }
+    }
+
+    /// Has what is worn looked at anew whenever something begins to ask, and now and then after that.
+    void LookRound(CharacterBase* body, Skeleton* skeleton)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_looseAt == 0 || System.Diagnostics.Stopwatch.GetElapsedTime(_looseAt, now).TotalSeconds > 2.0) { _looseAt = now; _limbs.LookRound(body, () => Modelled(skeleton)); }
+    }
+
+    public BodySampler(LimbReader limbs) { _limbs = limbs; _view.Worn = Worn; _view.WornPending = () => _limbs.Reading; _view.Ground = GroundUnder; _view.MeasureLimbs = () => _measure = true; _view.Loose = Loose; }
     Vector3 _back;      // from where the character is by now to where the picture has them
-    public string LimbStatus => _limbs.Status + "; outline: " + _limbs.OutlineStatus + $"; body: {(_pictured != null ? "kept" : "live")}, {Age.Status}";
+    public string LimbStatus => _limbs.Status + "; outline: " + _limbs.OutlineStatus + "; skin mesh: " + _limbs.MeshStatus + $"; body: {(_pictured != null ? "kept" : "live")}, {Age.Status}";
 
     /// The collision floor under a point: from a little above a character's head down to a drop of a few yalms.
     static float? GroundUnder(Vector3 p)
@@ -274,7 +334,7 @@ internal sealed unsafe class BodySampler
                    + Vector3.Distance(b[Joint.Pelvis], b[Joint.KneeL]) + Vector3.Distance(b[Joint.KneeL], b[Joint.FootL]);
         b.Height = Math.Clamp(tall * 1.16f, 0.4f, 4f); b.J[(int)Joint.Head].Y += 0.045f + 0.015f * b.Height / 1.7f;
         var body = new Vector4[BodyPose.Capsules * 2]; b.Rig(body);
-        return new(bones, body, 0.028f * b.Scale, b.Scale);
+        return new(bones, b, body, 0.028f * b.Scale, b.Scale);
     }
 
     IReadOnlyList<Vector4> ReadLoose(nint character, BodyPose b)
@@ -290,9 +350,7 @@ internal sealed unsafe class BodySampler
             float factor = *(float*)((byte*)body + ScaleFactor1Offset) * *(float*)((byte*)body + ScaleFactor2Offset);
             Vector3 at = draw->Position, scale = (Vector3)draw->Scale * factor; Quaternion turn = draw->Rotation;
             if (_kinds.Count > 64) { _kinds.Clear(); _placed.Clear(); }
-            // looked at anew whenever something begins to ask, and now and then after that
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (_looseAt == 0 || System.Diagnostics.Stopwatch.GetElapsedTime(_looseAt, now).TotalSeconds > 2.0) { _looseAt = now; _limbs.LookRound(body, () => Modelled(skeleton)); }
+            LookRound(body, skeleton);
             if (_limbs.Outline is { } outline)
             {
                 if (_placedFor != outline) { _placedFor = outline; _placed.Clear(); }

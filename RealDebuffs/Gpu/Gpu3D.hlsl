@@ -2384,8 +2384,8 @@ float4 PSFogVol(float4 sp : SV_Position) : SV_Target
     float spiral = FvShadow.w, spin = 0.0, eye_ = 0.0;
     if (spiral > 0.001)
     {
-        spin = FvMid.w * atan2(ndc.y, ndc.x * aspect) + FvLit.w * log(rs + 0.10) - FvPeak.w + (fine + rag) * 0.9;
-        eye_ = smoothstep(0.03, 0.30, rs);
+        spin = FvMid.w * atan2(ndc.y, ndc.x * aspect) + FvLit.w * log(rs + 0.10) - FvPeak.w + (fine + rag) * 0.60;
+        eye_ = smoothstep(0.03, 0.24, rs);
     }
     if (env < 0.003 && spiral * eye_ < 0.003 && closing < 0.003) return float4(0, 0, 0, 0);
 
@@ -2413,8 +2413,9 @@ float4 PSFogVol(float4 sp : SV_Position) : SV_Target
         float body = FvDensity(p, adv, cover, seed, style, 0.0), dens = body * slabW * lerp(env, 1.0, closing * smoothstep(5.0, 21.0, vz));
         if (spiral > 0.001)
         {
-            float arm = smoothstep(0.15, 0.95, 0.5 + 0.5 * cos(spin + vz * 0.07));
-            dens = dens * lerp(1.0, 0.45 + 0.75 * arm, spiral) + spiral * eye_ * arm * slabW * (0.16 + 0.30 * body);
+            // the arms have soft, torn edges, and between them it is all but clear
+            float arm = smoothstep(0.30, 0.92, 0.5 + 0.5 * cos(spin + vz * 0.045) + (body - 0.35) * 0.22);
+            dens = dens * lerp(1.0, 0.10 + 1.0 * arm, spiral) + spiral * eye_ * arm * slabW * (0.14 + 0.26 * body);
         }
         dens *= folds;
         if (dens > 0.004)

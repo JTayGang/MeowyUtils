@@ -19,6 +19,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly Configuration _config;
     private readonly ChatBlocker _chatBlocker;
+    private readonly HealBlocker _healBlocker;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly GpuRenderer _gpu;
     private readonly FxRenderer _fx;
@@ -30,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IFramework _framework;
     private readonly IObjectTable _objects;
     private readonly EffectManager _effects;
+    private readonly EscapePopup _popup;
     private readonly WindowSystem _windowSystem = new("RealDebuffs");
     private readonly ConfigWindow _configWindow;
     private bool _configWasOpen;
@@ -47,6 +49,7 @@ public sealed class Plugin : IDalamudPlugin
         IGameGui gameGui,
         IGameInteropProvider hooks,
         ISigScanner scanner,
+        ITextureProvider textures,
         IPluginLog log)
     {
         _pi = pluginInterface;
@@ -71,6 +74,7 @@ public sealed class Plugin : IDalamudPlugin
 
         var catalog = new StatusCatalog(dataManager, effects, log);
         _chatBlocker = new ChatBlocker(hooks, dataManager, log);
+        _healBlocker = new HealBlocker(hooks, dataManager, log);
         _customStatuses = new CustomStatusWatcher(_pi, framework, objectTable, log, _config);
         _gpu = new GpuRenderer(_pi);
         _fx = new FxRenderer(_pi);
@@ -80,8 +84,9 @@ public sealed class Plugin : IDalamudPlugin
         _wetness = new BodyWetness(objectTable, framework, log);
         _shadows = new ShadowCaster(_pi, hooks, _fx, log);
         _framework = framework; _objects = objectTable;
-        _framework.Update += OnStep;
-        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, _wetness, _shadows, dataManager);
+        _effects = new EffectManager(effects, clientState, objectTable, condition, gameGui, catalog, _config, _chatBlocker, _healBlocker, _customStatuses, log, _gpu, _fx, _poser, _share, _grip, _wetness, _shadows, dataManager, _popup = new EscapePopup(textures, dataManager, pluginInterface.UiBuilder, log));
+
+        _framework.Update += OnStep;      // it needs _effects
 
         _configWindow = new ConfigWindow(_config, OnConfigEdited, _customStatuses, effects, new PoseSaver(_pi, objectTable, log), new PosePreview(_poser));
         _windowSystem.AddWindow(_configWindow);
@@ -123,6 +128,7 @@ public sealed class Plugin : IDalamudPlugin
         _cmd.RemoveHandler(CommandName);
         _customStatuses.Dispose();
         _chatBlocker.Dispose();
+        _healBlocker.Dispose();
         _share.Clear();
         _grip.Dispose();
         _wetness.Dispose();
@@ -130,6 +136,7 @@ public sealed class Plugin : IDalamudPlugin
         _shadows.Dispose();      // before what it draws with
         _gpu.Dispose();
         _fx.Dispose();
+        _popup.Dispose();
     }
 
     private void OnCommand(string command, string args)

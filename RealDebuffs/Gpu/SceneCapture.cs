@@ -25,14 +25,14 @@ internal sealed unsafe class SceneCapture(IDalamudPluginInterface pi)
         if (world is { HasCamera: true })
         {
             shot.ViewProj = world.ViewProj;
-            if (world.Body is { } body) { (shot.Body = new BodyPose()).CopyFrom(body); shot.Loose = world.Loose?.Invoke()?.ToArray() ?? []; }
+            if (world.Body is { } body) { (shot.Body = new BodyPose()).CopyFrom(body); shot.Loose = world.Loose?.Invoke()?.ToArray() ?? []; shot.Worn = world.Worn?.Invoke(); }
         }
         else throw new InvalidOperationException("The game's camera could not be read.");
 
         string path = Path.Combine(Folder(), $"scene {DateTime.Now:yyyy-MM-dd HHmmss}.rdshot");
         Task.Run(() =>
         {
-            try { Directory.CreateDirectory(Path.GetDirectoryName(path)!); shot.Save(path); done($"captured {shot.Width}x{shot.Height}, depth {shot.DepthWidth}x{shot.DepthHeight}, {(shot.Body == null ? "no character" : "with character")}: {path}"); }
+            try { Directory.CreateDirectory(Path.GetDirectoryName(path)!); shot.Save(path); done($"captured {shot.Width}x{shot.Height}, depth {shot.DepthWidth}x{shot.DepthHeight}, {(shot.Body == null ? "no character" : shot.Worn == null ? "with character, but without their skin: the models were still being read, so capture once more" : "with character")}: {path}"); }
             catch (Exception ex) { done("capture could not be written: " + ex.Message); }
         });
         return path;
@@ -73,7 +73,7 @@ internal sealed unsafe class SceneCapture(IDalamudPluginInterface pi)
                 {
                     uint c = row[x]; int at = (y * shot.Width + x) * 4;
                     byte a0 = ten ? (byte)((c & 1023) >> 2) : (byte)c, a1 = ten ? (byte)((c >> 10 & 1023) >> 2) : (byte)(c >> 8), a2 = ten ? (byte)((c >> 20 & 1023) >> 2) : (byte)(c >> 16);
-                    shot.Pixels[at] = bgr ? a2 : a0; shot.Pixels[at + 1] = a1; shot.Pixels[at + 2] = bgr ? a0 : a2; shot.Pixels[at + 3] = 255;
+                    shot.Pixels[at] = bgr ? a2 : a0; shot.Pixels[at + 1] = a1; shot.Pixels[at + 2] = bgr ? a0 : a2; shot.Pixels[at + 3] = ten ? (byte)((c >> 30) * 85) : (byte)(c >> 24);      // how much interface covers it
                 }
             }
         }

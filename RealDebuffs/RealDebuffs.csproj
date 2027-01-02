@@ -26,9 +26,13 @@
     <EmbeddedResource Include="Gpu\Shatter.hlsl" LogicalName="Shatter.hlsl" />
     <EmbeddedResource Include="Gpu\Volt.hlsl" LogicalName="Volt.hlsl" />
     <EmbeddedResource Include="Gpu\Gale.hlsl" LogicalName="Gale.hlsl" />
+    <EmbeddedResource Include="Gpu\Worn.hlsl" LogicalName="Worn.hlsl" />
     <EmbeddedResource Include="Gpu\Lily.hlsl" LogicalName="Lily.hlsl" />
     <EmbeddedResource Include="Gpu\Curse.hlsl" LogicalName="Curse.hlsl" />
     <EmbeddedResource Include="Gpu\Slime.hlsl" LogicalName="Slime.hlsl" />
+    <EmbeddedResource Include="Gpu\Cloth.hlsl" LogicalName="Cloth.hlsl" />
+    <EmbeddedResource Include="Gpu\Hotbar.hlsl" LogicalName="Hotbar.hlsl" />
+    <EmbeddedResource Include="Gpu\Spirit.hlsl" LogicalName="Spirit.hlsl" />
     <EmbeddedResource Include="Gpu\Cast.hlsl" LogicalName="Cast.hlsl" />
   </ItemGroup>
 

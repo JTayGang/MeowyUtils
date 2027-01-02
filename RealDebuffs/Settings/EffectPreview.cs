@@ -1,5 +1,4 @@
 using System.Numerics;
-using Dalamud.Bindings.ImGui;
 using RealDebuffs.Effects;
 using RealDebuffs.Effects.Framework;
 
@@ -64,6 +63,16 @@ internal static class EffectPreview
     public static bool IsForced(DebuffKind kind) =>
         EndsAt.TryGetValue(kind, out long end) && end > Environment.TickCount64;
 
+    public static bool AnyRunning
+    {
+        get
+        {
+            foreach (var kind in EndsAt.Keys)
+                if (IsForced(kind)) return true;
+            return false;
+        }
+    }
+
     public static Vector4? GetForcedColor(DebuffKind kind) =>
         IsForced(kind) && ForcedColor.TryGetValue(kind, out var c) ? c : null;
 
@@ -98,58 +107,5 @@ internal static class EffectPreview
         ForcedColor.Clear();
         ForcedLooks.Clear();
         Version++;
-    }
-}
-
-/// "Test effects" section: switches a preview on per effect, with a stack slider for those that stack.
-internal static class EffectPreviewPanel
-{
-    public static void Draw(Func<DebuffKind, bool> isShowing, IReadOnlyList<ISceneEffect> effects)
-    {
-        ImGui.Separator();
-        if (!ImGui.CollapsingHeader("Test effects (dev only)")) return;
-
-        // Own ID scope: labels repeat the settings checkboxes and ImGui would otherwise sync them.
-        ImGui.PushID("TestTools");
-        try
-        {
-            ImGui.TextWrapped($"Previews each effect for {EffectPreview.Seconds:0}s. Visual only; effects disabled above stay hidden.");
-
-            long now = Environment.TickCount64;
-            foreach (var effect in effects)
-            {
-                var kind = effect.Kind;
-                bool on = EffectPreview.IsForced(kind);
-                if (ImGui.Checkbox(effect.DisplayName, ref on))
-                    EffectPreview.Force(kind, on);
-
-                if (EffectPreview.EndsAtMs(kind) is var end && end > now)
-                {
-                    ImGui.SameLine();
-                    ImGui.TextDisabled($"{(end - now + 999) / 1000}s");
-
-                    if (effect is IReceivesStacks)
-                    {
-                        int stacks = EffectPreview.GetForcedStacks(kind);
-                        ImGui.SameLine();
-                        ImGui.SetNextItemWidth(120f);
-                        if (ImGui.SliderInt($"stacks##{kind}", ref stacks, 1, 16)) EffectPreview.SetForcedStacks(kind, stacks);
-                    }
-                }
-
-                if (!isShowing(kind))
-                {
-                    ImGui.SameLine();
-                    ImGui.TextDisabled("(off in settings)");
-                }
-            }
-
-            if (ImGui.Button("All off"))
-                EffectPreview.StopAll();
-        }
-        finally
-        {
-            ImGui.PopID();
-        }
     }
 }

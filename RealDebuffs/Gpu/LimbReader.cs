@@ -57,18 +57,24 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
     }
 
     /// A model that is worn, whether it swings by itself (hair, tail, ears), and the bones of all the character's skeletons in the pose they were modelled in.
-    public sealed record Figure(Dictionary<string, (Vector3 At, Quaternion Turn)> Bones, Vector4[] Body, float Margin, float K);
+    public sealed record Figure(Dictionary<string, (Vector3 At, Quaternion Turn)> Bones, BodyPose Stand, Vector4[] Body, float Margin, float K);
 
     volatile List<OutlinePart>? _outline; volatile bool _outlining; string _outlined = "";
     /// Where the models reach beyond the body's capsules, once that is measured.
     public IReadOnlyList<OutlinePart>? Outline => _outline;
     public string OutlineStatus { get; private set; } = "not measured yet";
+    volatile WornMesh? _mesh;
+    /// What is worn on the body, hands, legs and feet, as triangles. The last one is kept while the next is read.
+    public WornMesh? Mesh => _mesh;
+    public string MeshStatus { get; private set; } = "not read yet";
+    /// Whether the models are still being read, or have yet to be.
+    public bool Reading => _outlining || _outlined.Length == 0;
 
     /// Has the outline measured on a worker if they wear something else than when it last was. figure is only asked for then.
     public void LookRound(CharacterBase* character, Func<Figure?> figure)
     {
         if (_outlining || character == null || character->Models == null) return;
-        var paths = new List<(string Path, bool Loose)>();
+        var paths = new List<(string Path, bool Loose, bool Skin)>();
         // head, body, hands, legs, feet; rings and the like are too small to miss; then hair, face, tail or ears and what is worn on the face
         for (int slot = 0; slot < character->SlotCount; slot++)
         {
@@ -77,7 +83,7 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
             if (model == null || model->ModelResourceHandle == null) continue;
             string name = model->ModelResourceHandle->ResourceHandle.FileName.ToString();
             if (name.StartsWith('|') && name.LastIndexOf('|') is var bar and > 0) name = name[(bar + 1)..];
-            if (name.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)) paths.Add((name, slot is 10 or 12));
+            if (name.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)) paths.Add((name, slot is 10 or 12, slot is >= 1 and <= 4));
         }
         ushort race = character->GetModelType() == CharacterBase.ModelType.Human ? ((Human*)character)->RaceSexId : (ushort)0;
         string key = race + "\n" + string.Join('\n', paths.Select(p => p.Path));
@@ -90,7 +96,7 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 _deformer ??= Read("chara/xls/boneDeformer/human.pbd") is { } pbd ? RaceDeformer.TryRead(pbd) : null;
                 var models = new List<(IReadOnlyList<ModelVertex>, bool)>();
-                foreach (var (path, loose) in paths)
+                foreach (var (path, loose, _) in paths)
                 {
                     if (Read(path) is not { } file || !ModelFile.TryRead(file, MaxVertices, out var skin, out _)) continue;
                     var match = RaceInName.Match(Path.GetFileName(path));
@@ -102,8 +108,43 @@ internal sealed unsafe class LimbReader(IDataManager data, IPluginLog log)
                 OutlineStatus = $"{parts.Count} parts on {parts.Select(p => p.Bone).Distinct().Count()} bones from {models.Count} of {paths.Count} models, {clock.ElapsedMilliseconds} ms";
             }
             catch (Exception ex) { OutlineStatus = "failed, using a guess: " + ex.GetBaseException().Message; log.Warning(ex, "RealDebuffs: the character's hair, tail and clothes could not be measured; a guess is used."); }
+            try { ReadMesh(paths.Where(p => p.Skin).Select(p => p.Path).ToList(), race, f); }
+            catch (Exception ex) { _mesh = null; MeshStatus = "failed, using rounded shapes: " + ex.GetBaseException().Message; log.Warning(ex, "RealDebuffs: the character's models could not be read; what is drawn on the skin goes by rounded shapes."); }
             finally { _outlining = false; }
         });
+    }
+
+    void ReadMesh(List<string> paths, ushort race, Figure f)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); var parts = new List<(ushort Made, List<ModelVertex> Skin, List<int> Triangles)>();
+        foreach (string path in paths)
+        {
+            var triangles = new List<int>(); if (Read(path) is not { } file || !ModelFile.TryRead(file, MaxVertices, out var skin, out _, triangles)) continue;
+            var match = RaceInName.Match(Path.GetFileName(path)); parts.Add((match.Success && ushort.TryParse(match.Groups[1].Value, out ushort made) ? made : (ushort)0, skin, triangles));
+        }
+        // a mod's file need not say which race it was made for: whichever has the limbs bend where the bones do
+        ushort own = (ushort)(race % 200 / 100 == 1 ? 101 : 201); List<ModelVertex>? best = null; List<int>? faces = null; float least = float.MaxValue;
+        foreach (ushort unnamed in parts.Any(p => p.Made == 0) && race != own ? new[] { race, own } : [race])
+        {
+            var all = new List<ModelVertex>(); var corners = new List<int>();
+            foreach (var (made, skin, triangles) in parts)
+            {
+                var copy = new List<ModelVertex>(skin); ushort from = made == 0 ? unnamed : made;
+                if (race != 0 && from != race && _deformer?.TryReshape(copy, from, race) != true) continue;
+                int first = all.Count; all.AddRange(copy); foreach (int t in triangles) corners.Add(first + t);
+            }
+            float off = 0f; int told = 0;
+            for (int i = 0; i < LimbGauge.Limbs; i++)
+            {
+                string side = (i & 1) == 0 ? "l" : "r", upper = (i < 2 ? "j_ude_b_" : "j_asi_c_") + side, lower = (i < 2 ? "j_te_" : "j_asi_d_") + side;
+                if (!LimbGauge.Joints(all, i, out var a, out var b) || !f.Bones.TryGetValue(upper, out var u) || !f.Bones.TryGetValue(lower, out var l)) continue;
+                off += Vector3.Distance(a, u.At) + Vector3.Distance(b, l.At); told++;
+            }
+            off = told == 0 ? 1e3f : off / told; if (corners.Count > 0 && off < least) { least = off; best = all; faces = corners; }
+        }
+        var mesh = best == null ? null : WornMesh.Make(best, faces!, n => f.Bones.TryGetValue(n, out var b) ? b : null, f.Stand);
+        _mesh = mesh; MeshStatus = mesh == null ? $"nothing usable in {parts.Count} of {paths.Count} models, using rounded shapes"
+            : $"{mesh.Triangles.Length / 3} triangles on {mesh.Bones.Length} bones from {parts.Count} of {paths.Count} models, joints {(least < 1e3f ? $"{least * 500f:0} mm off" : "unknown")}, {clock.ElapsedMilliseconds} ms";
     }
 
     byte[]? Read(string path) => Path.IsPathRooted(path) ? File.Exists(path) ? File.ReadAllBytes(path) : null : data.GetFile(path)?.Data;

@@ -12,7 +12,7 @@ namespace RealDebuffs.Posing;
 
 /// Makes a hold felt in the controls, on this PC only: one that weighs on the character lets them only walk, not run or jump, one that has them
 /// fast lets them neither move nor turn. It works on the player's own input, after the game has read it. Position, speed and collision are never written, and knockbacks,
-/// duty mechanics and other scripted movement go through. Facing is only ever written to put back what a right-mouse turn has just changed.
+/// duty mechanics and other scripted movement go through. While a status of the game's own holds or moves them, the host asks for nothing (GameHold). Facing is only ever written to put back what a right-mouse turn has just changed.
 ///
 /// Made fast to a place, they go where they like within its reach: at the end of it only the part of a step that leads farther out is taken away,
 /// so they slide round the circle and can always come back in.
@@ -25,6 +25,7 @@ namespace RealDebuffs.Posing;
 ///
 /// Turning: the right button is hidden from the walk and flight input functions for the length of their call, the game's own SetRotation is ignored for
 /// the local player while the button is held, and whatever still gets through is put back on the next tick. The camera is left alone and still orbits.
+/// Two things may turn them all the same, for this holds in a fight too: an action, which faces its target, and the game while it has taken ordinary input away.
 /// From FPSBooster's TentacleMovementInputLock.
 internal sealed unsafe class MovementGrip : IDisposable
 {
@@ -123,7 +124,11 @@ internal sealed unsafe class MovementGrip : IDisposable
     Vector3 _tether, _at;           // the place, and where the character is
     float _reach, _turned;          // 0: not tethered; which way the character faces
     bool _tethered, _legacy;
-    bool _slow, _stop, _walking, _walkedBefore;
+    int _lost, _astray;             // how their directions are mixed up (Astray): wanted, and in force
+    bool _slow, _stop, _walks, _walking, _walkedBefore;
+    bool _acting, _casting;         // an action is being used this moment; a cast is under way
+    bool _listening; int _taps;     // taps on Jump are wanted, and have come in
+    bool _scripted;                 // the game has taken ordinary input away
     long _heardAt;
 
     bool IsLocked => Volatile.Read(ref _lockActive) != 0;
@@ -137,11 +142,29 @@ internal sealed unsafe class MovementGrip : IDisposable
         _framework.Update += Tick;
     }
 
-    /// Once a frame. slow: they can only walk, and not jump. stop: they are held where they are. reach: how far from tether they get, or 0.
-    public void Set(bool slow, bool stop, Vector3 tether = default, float reach = 0f)
+    /// Once a frame. slow: they can only walk, and not jump; without walks, only not jump. stop: they are held where they are. reach: how far from tether they get, or 0. lost: how their directions are mixed up (Astray), or 0.
+    public void Set(bool slow, bool stop, Vector3 tether = default, float reach = 0f, bool walks = true, int lost = 0)
     {
-        _slow = slow; _stop = stop; _tether = tether; _reach = reach;
+        _lost = lost;
+        _walks = walks; _slow = slow; _stop = stop; _tether = tether; _reach = reach;
         _heardAt = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    /// Whether presses of the Jump input are to be counted, which while they are held do nothing else; and how many there have been since this was last asked.
+    public int Listen(bool on)
+    {
+        int taps = on ? _taps : 0;
+        _taps = 0; _listening = on;
+        return taps;
+    }
+
+    /// The game is only asked what was pressed. Not while something is being typed, nor for the button that breaks off a cast.
+    bool Tapped()
+    {
+        var input = (InputData*)UIInputData.Instance();
+        var atk = RaptureAtkModule.Instance();
+        if (input == null || _pressedHook == null || atk == null || atk->AtkModule.IsTextInputActive()) return false;
+        return _pressedHook.Original(input, InputId.JUMP) || !_casting && _pressedHook.Original(input, InputId.PAD_JUMPANDCANCELCAST);
     }
 
     void Tick(IFramework framework)
@@ -153,22 +176,25 @@ internal sealed unsafe class MovementGrip : IDisposable
             bool stopped = heard && _stop, grounded = heard && (_slow || _stop);
             // a jump carries on at the speed it began with, whatever has hold: someone who may only walk may not jump either
             if (grounded) EnsureExtraHooks();
+            _casting = player is { IsCasting: true };
             Volatile.Write(ref _grounded, grounded ? 1 : 0);
+            if (_listening && stopped && Tapped()) _taps++;
             if (stopped || IsLocked) stopped = SetLocked(stopped) && stopped;
             if (stopped) KeepFacing(player!.Address);
             bool tethered = heard && _reach > 0f && !stopped && EnsureHooks();
-            if (tethered)
+            int astray = heard && _lost > 0 && !stopped && EnsureHooks() ? _lost : 0;
+            if (tethered) { _at = player!.Position; _turned = player.Rotation; }
+            if (tethered || astray > 0)
             {
-                _at = player!.Position; _turned = player.Rotation;
-                if (!_tethered) _legacy = _gameConfig.UiControl.TryGetUInt("MoveMode", out uint mode) && mode == 1;
+                if (!_tethered && _astray == 0) _legacy = _gameConfig.UiControl.TryGetUInt("MoveMode", out uint mode) && mode == 1;
             }
-            _tethered = tethered;
+            _tethered = tethered; _astray = astray;
             // held fast there is nothing to slow, and what they were doing before is theirs again
-            Walk(heard && _slow && !stopped);
+            Walk(heard && _slow && _walks && !stopped);
         }
         catch (Exception ex)
         {
-            Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0); _tethered = false;
+            Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0); _tethered = false; _astray = 0;
             try { Walk(false); } catch { }
             _log.Warning(ex, "RealDebuffs: holding the character's movement failed; it is let go.");
         }
@@ -200,7 +226,7 @@ internal sealed unsafe class MovementGrip : IDisposable
         if (!locked)
         {
             Volatile.Write(ref _lockActive, 0);
-            _facingKnown = false;
+            _facingKnown = _scripted = false;
             return true;
         }
 
@@ -223,7 +249,7 @@ internal sealed unsafe class MovementGrip : IDisposable
             return;
         }
 
-        if (!_facingKnown || !RightButtonHeld())
+        if (!_facingKnown || _scripted || !RightButtonHeld())
         {
             _facing = player->Rotation;
             _facingKnown = true;
@@ -286,7 +312,8 @@ internal sealed unsafe class MovementGrip : IDisposable
         }
     }
 
-    bool HidesJump(InputId id) => id is InputId.JUMP or InputId.PAD_JUMPANDCANCELCAST && Volatile.Read(ref _grounded) != 0;
+    /// On a gamepad the same button breaks off a cast, and that stays theirs.
+    bool HidesJump(InputId id) => (id == InputId.JUMP || id == InputId.PAD_JUMPANDCANCELCAST && !_casting) && Volatile.Read(ref _grounded) != 0;
 
     bool PressedDetour(InputData* self, InputId id)
     {
@@ -301,14 +328,20 @@ internal sealed unsafe class MovementGrip : IDisposable
     void SetRotationDetour(GameObject* self, float value)
     {
         // Called for every object in the game: only the local player, only while the button is actually down.
-        if ((nint)self == _localPlayer && Volatile.Read(ref _lockActive) != 0 && RightButtonHeld()) return;
+        if ((nint)self == _localPlayer && Volatile.Read(ref _lockActive) != 0 && RightButtonHeld())
+        {
+            if (!_acting && !_scripted) return;
+            _facing = value;      // this turn is not the mouse's: KeepFacing keeps to it from here
+        }
         _setRotationHook!.Original(self, value);
     }
 
     bool UseActionDetour(ActionManager* self, ActionType actionType, uint actionId, ulong targetId, uint extraParam, ActionManager.UseActionMode mode, uint comboRouteId, bool* outOptAreaTargeted)
     {
         if (actionType == ActionType.GeneralAction && actionId == JumpGeneralActionId && Volatile.Read(ref _grounded) != 0) return false;
-        return _useActionHook!.Original(self, actionType, actionId, targetId, extraParam, mode, comboRouteId, outOptAreaTargeted);
+        bool outer = _acting; _acting = true;
+        try { return _useActionHook!.Original(self, actionType, actionId, targetId, extraParam, mode, comboRouteId, outOptAreaTargeted); }
+        finally { _acting = outer; }
     }
 
     bool EnsureHooks()
@@ -378,7 +411,8 @@ internal sealed unsafe class MovementGrip : IDisposable
         if (additiveInput != 0 || sumLeft == null || sumForward == null || sumTurnLeft == null)
             return;
         bool locked = Volatile.Read(ref _lockActive) != 0;
-        if (!locked && !_tethered)
+        int astray = _astray;
+        if (!locked && !_tethered && astray == 0)
             return;
 
         try
@@ -388,11 +422,16 @@ internal sealed unsafe class MovementGrip : IDisposable
             // the values alone rather than fighting that higher-priority movement path.
             if (_walkInputEnabled1 == null || _walkInputEnabled2 == null
                 || !_walkInputEnabled1(self) || !_walkInputEnabled2(self))
+            {
+                _scripted = true;
                 return;
+            }
+            _scripted = false;
 
             if (!locked)
             {
-                Tethered(ref *sumLeft, ref *sumForward);
+                if (astray > 0) Mislead(astray, ref *sumLeft, ref *sumForward, ref *sumTurnLeft, haveBackwardOrStrafe);
+                if (_tethered) Tethered(ref *sumLeft, ref *sumForward);
                 return;
             }
 
@@ -407,6 +446,16 @@ internal sealed unsafe class MovementGrip : IDisposable
             // Fail open: never suppress input if a game-side predicate unexpectedly faults.
             _log.Warning(ex, "RealDebuffs: movement grip's ground-input check failed; passing input through.");
         }
+    }
+
+    /// Gives the game another direction than the keys did, as if other keys had been pressed: it goes at the speed the game allows for that one, so what comes of it is ordinary movement.
+    void Mislead(int way, ref float left, ref float forward, ref float turn, byte* backwardOrStrafe)
+    {
+        turn = Effects.Framework.Anatomy.Astray.Turn(way, turn);
+        if (left == 0f && forward == 0f) return;
+        (left, forward) = Effects.Framework.Anatomy.Astray.Lead(way, left, forward);
+        // without legacy movement they go backward more slowly, and the game must know that they do
+        if (!_legacy && backwardOrStrafe != null) *backwardOrStrafe = (byte)(forward < 0f || left != 0f ? 1 : 0);
     }
 
     /// Takes the way out of a step at the end of the tether. The input is relative to the way the character faces, or with legacy movement to the way the camera looks.
@@ -444,7 +493,7 @@ internal sealed unsafe class MovementGrip : IDisposable
         if (_disposed) return;
         _disposed = true;
         _framework.Update -= Tick;
-        _tethered = false;
+        _tethered = false; _astray = 0;
         Volatile.Write(ref _lockActive, 0); Volatile.Write(ref _grounded, 0);
         try { Walk(false); } catch { }
         try { _rmiWalkHook?.Disable(); } catch { }

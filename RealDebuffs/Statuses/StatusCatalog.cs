@@ -9,6 +9,8 @@ public sealed class StatusCatalog
 {
     // Kind and strength together: looked up per status per frame, so one hash lookup instead of two.
     private readonly Dictionary<uint, (DebuffKind Kind, float Strength, int MaxStacks)> _idToInfo = new();
+    /// The statuses with which the game itself holds, moves or slows the character, whether or not an effect goes with them.
+    private readonly Dictionary<uint, GameHold> _holds = new();
     private readonly IDataManager _dataManager;
 
     public StatusCatalog(IDataManager dataManager, IReadOnlyList<ISceneEffect> effects, IPluginLog log)
@@ -37,6 +39,9 @@ public sealed class StatusCatalog
         var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // the roster names that some Status row carries
         foreach (var row in dataManager.GetExcelSheet<Lumina.Excel.Sheets.Status>(ClientLanguage.English))
         {
+            var hold = GameHolds.Of(row.LockMovement, row.LockControl, row.StatusCategory, row.Description.ToString());
+            if (hold != GameHold.None) _holds[row.RowId] = hold;     // some that lock have no name
+
             var name = row.Name.ToString();
             if (string.IsNullOrEmpty(name)) continue;
             if (nameMap.TryGetValue(name, out var kind))
@@ -68,6 +73,9 @@ public sealed class StatusCatalog
                          "name may have changed in a recent patch. Never triggers: " +
                          string.Join("; ", neverTriggers) + ".");
     }
+
+    /// What the game itself does to the movement of whoever has this status.
+    public GameHold HoldOf(uint statusId) => _holds.GetValueOrDefault(statusId);
 
     public bool TryGetEffect(uint statusId, out DebuffKind kind, out float strength, out int maxStacks)
     {

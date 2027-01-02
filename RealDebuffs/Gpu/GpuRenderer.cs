@@ -52,6 +52,8 @@ internal sealed unsafe class GpuRenderer : IDisposable
     public string FogVolStatus => _fogVolFailed ? "stopped: " + FogVolError : _fogNoiseSrv == null ? "baking noise" : _gameDepth.Status;
     /// True if slabs can be marched now (shader and noise are up).
     public bool FogVolAvailable => !_fogVolFailed && _psFogVol != null && _fogNoiseSrv != null && _fogVolCb != null && _fogSamp != null;
+    public nint FogSlabView(int slot) => _fogSlabSrv[slot]?.NativePointer ?? 0;
+
     public ImTextureID FogSlabTexture(int slot)
     {
         nint p = _fogSlabSrv[slot]?.NativePointer ?? 0; return Unsafe.As<nint, ImTextureID>(ref p);

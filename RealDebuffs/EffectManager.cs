@@ -29,6 +29,20 @@ public sealed class EffectManager
     private readonly Dictionary<DebuffKind, float> _shownStrength = new();
     private readonly Dictionary<DebuffKind, int> _stacks = new();
     private readonly Dictionary<DebuffKind, float> _timeLeft = new();
+    /// The same, but of several the last to run out; without end if any of them is.
+    private readonly Dictionary<DebuffKind, float> _longest = new();
+    /// The most any of the character's statuses does to their movement in the game itself.
+    private GameHold _gameHold;
+    /// When each effect's status would run out by itself (_clock's seconds): gone well before that, it was taken off. One that does not say when never runs out.
+    private readonly Dictionary<DebuffKind, float> _runsOut = new();
+    private readonly HashSet<DebuffKind> _cleansed = new();
+    /// Seconds early that still count as running out: the last of a status's time is the server's to say.
+    private const float Early = 1f;
+    /// The effects that had the player fast in the last frame, and the way out of that.
+    private readonly HashSet<DebuffKind> _captors = new();
+    private readonly EscapeTrial _trial = new();
+    private readonly EscapePopup _popup;
+    private int _clicks;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private float _lastTime;
 
@@ -56,17 +70,20 @@ public sealed class EffectManager
     private readonly StatusCatalog _catalog;
     private readonly Configuration _config;
     private readonly ChatBlocker _chatBlocker;
+    private readonly HealBlocker _healBlocker;
     private readonly BodyPoser _poser;
     private readonly PoseShare _share;
     private readonly MovementGrip _grip;
     private readonly BodyWetness _wetness;
     private readonly ShadowCaster _shadows;
     private readonly FxRenderer _fx;
-    private int _seenBlocked;
+    private int _seenBlocked, _seenRefused;
     private readonly CustomStatusWatcher _customStatuses;
     private readonly IPluginLog _log;
     private readonly FramePresenter _presenter;
     private readonly BodySampler _body;
+    private readonly HotbarReader _hotbars;
+    private bool _hotbarsRead, _healingRefused;
     private Func<WorldView?, string>? _captureNext;
 
     /// Runs on the next frame with the camera and character, whatever is or is not showing.
@@ -75,9 +92,10 @@ public sealed class EffectManager
     internal EffectManager(
         IReadOnlyList<ISceneEffect> effects,
         IClientState clientState, IObjectTable objectTable, ICondition condition, IGameGui gameGui,
-        StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker,
-        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, BodyWetness wetness, ShadowCaster shadows, IDataManager data)
+        StatusCatalog catalog, Configuration config, ChatBlocker chatBlocker, HealBlocker healBlocker,
+        CustomStatusWatcher customStatuses, IPluginLog log, GpuRenderer gpu, FxRenderer fx, BodyPoser poser, PoseShare share, MovementGrip grip, BodyWetness wetness, ShadowCaster shadows, IDataManager data, EscapePopup popup)
     {
+        _popup = popup;
         _presenter = new FramePresenter(gpu, fx);
         _order = effects.ToArray();
         _clientState = clientState;
@@ -87,12 +105,14 @@ public sealed class EffectManager
         _catalog = catalog;
         _config = config;
         _chatBlocker = chatBlocker;
+        _healBlocker = healBlocker;
         _poser = poser;
         _share = share;
         _grip = grip;
         _shadows = shadows; _fx = fx;
         _wetness = wetness;
         var limbs = new LimbReader(data, log);
+        _hotbars = new HotbarReader(gameGui, healBlocker.Stops);
         _body = new BodySampler(limbs); _poser.Worn = limbs.TakeWorn; _fx.Age = _body.Age;
         _customStatuses = customStatuses;
         _log = log;
@@ -122,6 +142,7 @@ public sealed class EffectManager
             catch (Exception ex) { _log.Error(ex, "RealDebuffs: capture failed."); }
         }
         GatherWanted(live ? player : null);
+        NoteCleansed(time);
 
         bool Gags(DebuffKind kind) => _config.IsHardcore(kind) && _config.IsEnabled(kind) && _wanted.Contains(kind);
         _chatBlocker.SetSilenced(Gags(DebuffKind.Silence));
@@ -132,6 +153,11 @@ public sealed class EffectManager
         bool chatBlocked = blockedNow != _seenBlocked;
         _seenBlocked = blockedNow;
 
+        // A test stops healing too, or there would be no trying it out. Only ever before the game asks the server.
+        _healBlocker.Set(live && (Gags(DebuffKind.Infirmity) || _config.IsHardcore(DebuffKind.Infirmity) && _config.IsEnabled(DebuffKind.Infirmity) && EffectPreview.IsForced(DebuffKind.Infirmity)), player);
+        _healingRefused = _healBlocker.BlockedCount != _seenRefused;
+        _seenRefused = _healBlocker.BlockedCount;
+
         var screenSize = ImGui.GetIO().DisplaySize;
         if (screenSize.X < 64f || screenSize.Y < 64f) return;
 
@@ -140,7 +166,10 @@ public sealed class EffectManager
         _scene.Overrides = live ? _materialOverrides : NoOverrides;
         _scene.ModifierColors = live ? _modifierColors : NoModifierColors;
         _scene.World = null;
+        _scene.Escaped = _trial.Freed || !CanBeHauled();
         _worldSampled = false;
+        _hotbarsRead = false;
+        float shut = 0f;      // how far the player's own eyes are covered
 
         foreach (var effect in _order)
         {
@@ -148,6 +177,7 @@ public sealed class EffectManager
 
             float alpha = Fade(effect, suppressed, dt);
             if (alpha <= 0.001f) continue;
+            if (effect.CoversInterface) shut = MathF.Max(shut, alpha);
 
             try { Emit(effect, alpha, screenSize, time, dt, live, chatBlocked, player?.Address ?? 0); }
             catch (Exception ex)
@@ -157,16 +187,24 @@ public sealed class EffectManager
             }
         }
 
+        _captors.Clear();
+        _captors.UnionWith(_scene.Captors);
+
         bool held = live && CanBeHauled();
+        int taps = _grip.Listen(_trial.Open);
+        _trial.Update(dt, held && _captors.Count > 0, _gameHold != GameHold.Takes, Math.Min(taps + _clicks, 3));
+        _clicks = live ? _popup.Draw(_trial, screenSize, dt, taps > 0) : 0;
+        _scene.Hold.Effort = _trial.Effort;
         _poser.Set(held ? _scene.Hold : null);
-        // a drawing that hangs in the air must not slide about; but never at the price of a fight
-        bool grips = held && !_condition[ConditionFlag.InCombat];
-        _grip.Set(grips && _scene.Hold.Slows, grips && (_scene.Hold.Stops || _poser.Aloft), _scene.Hold.Tether, grips ? _scene.Hold.Reach : 0f);
+        // In a fight as out of it. What the game holds or moves by itself is left to it, and whom it slows already is not put to a walk as well.
+        bool grips = held && _gameHold != GameHold.Takes;
+        _grip.Set(grips && _scene.Hold.Slows, grips && _scene.Hold.Stops, _scene.Hold.Tether, grips ? _scene.Hold.Reach : 0f, walks: _gameHold == GameHold.None, lost: grips ? _scene.Hold.Lost : 0);
         _poser.Share = _config.SharePose;
         _share.Update(_poser.Shared);
         _wetness.Set(player?.Address ?? 0, live && _scene.Soaked);
 
         _shed.Update(_scene, time, dt);
+        _presenter.KeepClear = _config.KeepInterface ? 1f - shut : 0f;
         _presenter.Present(_scene, time, _config.GlobalIntensity);
     }
 
@@ -212,11 +250,14 @@ public sealed class EffectManager
         _targetStrength.Clear();
         _stacks.Clear();
         _timeLeft.Clear();
+        _longest.Clear();
+        _gameHold = GameHold.None;
         if (player == null) return;
 
         foreach (var status in player.StatusList)
         {
             if (status.StatusId == 0) continue;
+            if (_catalog.HoldOf(status.StatusId) is var hold && hold > _gameHold) _gameHold = hold;
             if (!_catalog.TryGetEffect(status.StatusId, out var kind, out var strength, out var maxStacks)) continue;
 
             _wanted.Add(kind);
@@ -227,6 +268,8 @@ public sealed class EffectManager
             float left = MathF.Abs(status.RemainingTime);
             if (left > 0f) _timeLeft[kind] = _timeLeft.TryGetValue(kind, out float other) ? MathF.Min(other, left) : left;
 
+            _longest[kind] = MathF.Max(_longest.GetValueOrDefault(kind), left > 0f ? left : float.PositiveInfinity);
+
             // Every status that maps to a kind adds its stacks: two vulnerabilities are worse than one.
             _stacks[kind] = _stacks.GetValueOrDefault(kind) + StatusCatalog.StacksOf(status.Param, maxStacks);
         }
@@ -236,10 +279,32 @@ public sealed class EffectManager
         {
             _wanted.Add(kind);
             _targetStrength[kind] = 1f;
+            _longest[kind] = float.PositiveInfinity;
         }
 
         foreach (var kind in _snapshot.TooltipKinds)
+        {
             _wanted.Add(kind);
+            _longest[kind] = float.PositiveInfinity;
+        }
+    }
+
+    /// Tells a status that was taken off early from one that ran out. Custom statuses do not say how long they last, so they too count as taken off: nobody is held on to past those.
+    private void NoteCleansed(float time)
+    {
+        foreach (var effect in _order)
+        {
+            var kind = effect.Kind;
+            if (EffectPreview.IsForced(kind))
+                _runsOut[kind] = time + (EffectPreview.EndsAtMs(kind) - Environment.TickCount64) / 1000f;
+            else if (!_wanted.Contains(kind))
+            {
+                if (_runsOut.Remove(kind, out float due) && time < due - Early) _cleansed.Add(kind);
+                continue;
+            }
+            else _runsOut[kind] = _longest.TryGetValue(kind, out float left) ? time + left : float.PositiveInfinity;
+            _cleansed.Remove(kind);
+        }
     }
 
     /// Moves an effect's alpha toward on or off and returns it.
@@ -251,7 +316,10 @@ public sealed class EffectManager
         bool active = !suppressed && _config.IsEnabled(kind) && (_wanted.Contains(kind) || EffectPreview.IsForced(kind));
         if (active) _shownStrength[kind] = _targetStrength.GetValueOrDefault(kind, 1f);
         float rate = active ? FadeInPerSecond : 1f / (hidden ? ISceneEffect.QuickFade : effect.FadeOutSeconds);
-        return _currentAlpha[kind] = MoveTowards(_currentAlpha[kind], active ? 1f : 0f, rate * dt);
+        float alpha = _currentAlpha[kind], next = MoveTowards(alpha, active ? 1f : 0f, rate * dt);
+        // while it still has hold of the player it goes only so far
+        if (!active && !hidden && _captors.Contains(kind)) next = MathF.Max(next, MathF.Min(alpha, 1f - Captivity.Stays));
+        return _currentAlpha[kind] = next;
     }
 
     /// Hands an effect whatever it opted into, then lets it emit.
@@ -261,6 +329,9 @@ public sealed class EffectManager
 
         if (chatBlocked && effect is IReactsToBlockedChat reactsToChat)
             reactsToChat.OnChatBlocked(time);
+
+        if (_healingRefused && effect is IReactsToBlockedHealing reactsToHealing)
+            reactsToHealing.OnHealingBlocked();
 
         if (effect is IReceivesStacks stacked)
             stacked.SetStacks(EffectPreview.IsForced(kind) ? EffectPreview.GetForcedStacks(kind) : Math.Max(1, _stacks.GetValueOrDefault(kind)));
@@ -275,8 +346,15 @@ public sealed class EffectManager
             _scene.World = _body.Sample(character);
         }
 
+        // So are the hotbars, which only a hardcore effect covers.
+        if (effect is IUsesHotbar && !_hotbarsRead && _config.IsHardcore(kind))
+        {
+            _hotbarsRead = true;
+            _hotbars.Read(_scene.Hotbar);
+        }
+
         long probe = FrameProbe.Start();
-        _scene.Begin(kind, effect.HasWorldHalf ? _config.ShownOf(kind) : Shown.Both, _config.IsHardcore(kind));
+        _scene.Begin(kind, effect.HasWorldHalf ? _config.ShownOf(kind) : Shown.Both, _config.IsHardcore(kind), _cleansed.Contains(kind));
         try { effect.Emit(_scene, screenSize, alpha * _shownStrength.GetValueOrDefault(kind, 1f), time, dt, ResolveColorOverride(kind, live)); }
         finally { _scene.End(); }
         FrameProbe.Emit(kind, probe);
@@ -286,7 +364,7 @@ public sealed class EffectManager
     public void KeepBody(long step, nint character) => _body.Keep(step, character);
 
     /// One line for '/realdebuffs gpu': whether the GPU renderers are running, why not, and their last GPU times.
-    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; skin: {_poser.SkinStatus}; pose sync: {_share.Status}; movement: {_grip.Status}; shadows: {_shadows.Status}; wetness: {_wetness.Status}";
+    public string GpuStatus => _presenter.Status(_scene.Gpu) + $"; character: {_body.Status}; limbs: {_body.LimbStatus}; posing: {_poser.Status}; skin: {_poser.SkinStatus}; pose sync: {_share.Status}; infirmity: {_healBlocker.Status}; movement: {_grip.Status}{(_gameHold switch { GameHold.Takes => ", left to the game's own hold", GameHold.Slows => ", slowed by the game already", _ => "" })}; shadows: {_shadows.Status}; hotbars: {_hotbars.Status}; wetness: {_wetness.Status}";
 
     /// Starts the render-scale sweep (see GpuRenderer.StartSweep); read the result with GpuStatus.
     public void StartGpuSweep() => _presenter.StartSweep();

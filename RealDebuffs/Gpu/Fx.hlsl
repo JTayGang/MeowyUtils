@@ -1227,6 +1227,13 @@ float4 PSBlit(float4 pos : SV_Position) : SV_Target
     return LayerTex.SampleLevel(Clamp_, pos.xy * Misc.w * Screen.zw, 0.0);
 }
 
+// What takes a picture away where the game's own interface lies. The game leaves how much interface covers a pixel in the alpha of its finished frame; if nearly the whole screen is covered, that alpha holds something else and says nothing.
+float4 PSClear(float4 pos : SV_Position) : SV_Target
+{
+    if (Misc.y < 0.5 || SceneTex.SampleLevel(Clamp_, float2(0.5, 0.5), 20.0).a > 0.90) return 0;
+    return float4(0.0, 0.0, 0.0, SceneTex.Load(int3(int2(pos.xy * Misc.w), 0)).a * KeyDir.w);
+}
+
 float3 Shoulder(float3 x) { return x < 0.8 ? x : 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) / 0.2)); }
 
 float4 PSCompose(float4 pos : SV_Position) : SV_Target
